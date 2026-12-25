@@ -6,7 +6,7 @@ members = ["crates/veytron-core", "crates/veytron-runtime", "crates/veytron-sdk"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/Soozism/veytron"
+repository = "https://github.com/Soozism/Veytron"
 
 [workspace.dependencies]
 veytron-core = { path = "crates/veytron-core" }
