@@ -1,0 +1,10 @@
+//! Veytron daemon and CLI library. `main.rs` is a thin clap shell over
+//! this crate so integration tests can drive the logic without a process.
+
+#![forbid(unsafe_code)]
+
+pub mod daemon;
+pub mod store;
+
+/// Native protocol versions this build speaks (from `veytron-sdk`).
+pub const PROTOCOL_VERSIONS: &[&str] = veytron_sdk::PROTOCOL_VERSIONS;

@@ -1,0 +1,17 @@
+[package]
+name = "veytron-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Public wire contract for external Veytron tools and agents"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+semver.workspace = true
+uuid.workspace = true

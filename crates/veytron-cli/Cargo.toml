@@ -1,0 +1,32 @@
+[package]
+name = "veytron-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veytron daemon and command line interface"
+
+[[bin]]
+name = "veytron"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+veytron-core.workspace = true
+veytron-runtime.workspace = true
+veytron-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+directories.workspace = true
+sha2.workspace = true
+hex.workspace = true
