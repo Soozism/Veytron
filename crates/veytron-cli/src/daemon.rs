@@ -103,8 +103,7 @@ fn process_alive(pid: u32) -> bool {
         std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
-            .unwrap_or(false)
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
     }
     #[cfg(not(any(unix, windows)))]
     {
