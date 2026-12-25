@@ -57,7 +57,7 @@ Principal احرازشده (User، Agent اصلی، Sub-agent، Workflow-run ی�
 - [policy-approval-audit.md](03-runtime/policy-approval-audit.md) — Policy جدا از Capability، Approval و Audit زنجیره‌ای
 - [scheduler.md](03-runtime/scheduler.md) — زمان‌بندی با منطقه زمانی، DST و اجرای از دست‌رفته
 - [events.md](03-runtime/events.md) — معناشناسی تحویل Event و اشتراک پایدار
-- [workflow.md](03-runtime/workflow.md) — Workflow قطعی MVP و معناشناسی پایدار آینده
+- [workflow.md](03-runtime/workflow.md) — Workflow قطعی MVP، ساخت زبان طبیعی Must-Have و معناشناسی پایدار آینده
 - [agent.md](03-runtime/agent.md) — Agentهای ثبت‌شده، Agent اصلی تعیین‌شده توسط کاربر، `agent.run` و واگذاری با مرزهای سخت
 
 ### 04-integration — یکپارچه‌سازی و توسعه‌پذیری
