@@ -19,7 +19,10 @@ semver = { version = "1.0.28", features = ["serde"] }
 sha2 = "0.11.3"
 hex = "0.4.3"
 uuid = { version = "1.30", features = ["v7", "serde"] }
-tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "io-util", "process", "fs"] }
+landlock = "0.4"
+rlimit = "0.11"
+nix = { version = "0.31", features = ["signal", "process"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4.6", features = ["derive"] }
 tracing = "0.1.45"

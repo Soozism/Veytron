@@ -3,8 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod app;
 pub mod daemon;
+pub mod egress;
+pub mod events;
+pub mod host;
 pub mod store;
 
 /// Native protocol versions this build speaks (from `veytron-sdk`).
