@@ -1,8 +1,9 @@
 //! Runtime logic for Veytron: registry snapshots, execution journal
 //! semantics and the tamper-evident audit hash chain.
 //!
-//! Infrastructure (SQLite, process host, MCP) lives behind traits in
-//! later phases; this crate depends only on `veytron-core`.
+//! Infrastructure (SQLite, process host) lives in the CLI crate; the
+//! MCP adapter (`mcp`) translates stdio MCP servers into registry
+//! providers executed through the same pipeline as built-ins.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +12,7 @@ mod builtins;
 mod catalog;
 mod executor;
 mod journal;
+pub mod mcp;
 mod policy;
 mod registry;
 mod validate;
@@ -26,7 +28,7 @@ pub use catalog::{
 pub use executor::{
     APPROVAL_TIMEOUT, ApprovalRequest, Approver, AuditSink, CancellationToken, DEFAULT_DEADLINE,
     DenyApprover, ExecutionError, ExecutionQueue, ExecutionRequest, ExecutionResult, Executor,
-    IntentEntry, JournalSink, ProviderHandler, queue_priority,
+    IntentEntry, JournalSink, ProviderError, ProviderHandler, queue_priority,
 };
 pub use policy::{
     ApprovalBinding, Decision, PolicyEngine, PolicyQuery, PolicyRule, canonical_json,

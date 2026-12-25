@@ -158,6 +158,50 @@ impl ExecutionError {
     }
 }
 
+/// Normalized provider failure: catalog kind plus a masked,
+/// human-readable detail. Providers never return raw secrets here;
+/// adapters mask provider text before constructing this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderError {
+    /// Catalog error kind.
+    pub kind: ErrorKind,
+    /// Masked detail (never a raw provider payload or secret).
+    pub message: String,
+    /// Suggested retry delay for `overloaded`/`provider_unavailable`.
+    pub retry_after_ms: Option<u64>,
+}
+
+impl ProviderError {
+    /// Failure with a masked detail message.
+    #[must_use]
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+
+    /// Failure carrying only the kind's wire name as detail.
+    #[must_use]
+    pub fn kind_only(kind: ErrorKind) -> Self {
+        Self::new(kind, kind.as_str())
+    }
+
+    /// Sets the suggested retry delay.
+    #[must_use]
+    pub const fn with_retry_after_ms(mut self, retry_after_ms: u64) -> Self {
+        self.retry_after_ms = Some(retry_after_ms);
+        self
+    }
+}
+
+impl From<ErrorKind> for ProviderError {
+    fn from(kind: ErrorKind) -> Self {
+        Self::kind_only(kind)
+    }
+}
+
 /// Dispatches one invocation to a provider (built-in, process host, MCP).
 pub trait ProviderHandler: Send + Sync {
     /// Invokes the offer; must observe `cancel` cooperatively.
@@ -166,7 +210,7 @@ pub trait ProviderHandler: Send + Sync {
         offer: &'a ProviderOffer,
         input: Value,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ErrorKind>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>>;
 }
 
 /// Write-ahead journal sink. Intent must be durable before dispatch;
@@ -488,29 +532,64 @@ where
             })?;
 
         let remaining = deadline.saturating_sub(started.elapsed());
-        let invocation = self
-            .handler
-            .invoke(offer, request.input.clone(), cancel.clone());
-        tokio::select! {
-            result = tokio::time::timeout(remaining, invocation) => match result {
-                Ok(Ok(output)) => {
-                    validate(&offer.descriptor.output_schema, &output).map_err(|reason| {
-                        (
-                            ExecutionState::Failed,
-                            ErrorKind::Internal,
-                            format!("provider output invalid: {reason}"),
-                        )
-                    })?;
-                    Ok(output)
-                }
-                Ok(Err(kind)) => Err((ExecutionState::Failed, kind, kind.as_str().to_owned())),
-                Err(_) => Err(timeout_outcome(offer)),
-            },
-            () = cancel.cancelled() => Err((
-                ExecutionState::Cancelled,
-                ErrorKind::Cancelled,
-                "cancelled by caller".to_owned(),
+        // The handler gets its own token so deadline expiry and caller
+        // cancellation both become a cooperative cancel the provider
+        // can observe (for MCP: notifications/cancelled for exactly
+        // this request), instead of silently dropping its future.
+        #[allow(clippy::items_after_statements)]
+        enum DispatchEnd {
+            Done(Result<Value, ProviderError>),
+            Cancelled,
+            TimedOut,
+        }
+        let handler_cancel = CancellationToken::new();
+        let mut invocation = Box::pin(self.handler.invoke(
+            offer,
+            request.input.clone(),
+            handler_cancel.clone(),
+        ));
+        let end = tokio::select! {
+            result = &mut invocation => DispatchEnd::Done(result),
+            () = cancel.cancelled() => DispatchEnd::Cancelled,
+            () = tokio::time::sleep(remaining) => DispatchEnd::TimedOut,
+        };
+        match end {
+            DispatchEnd::Done(Ok(output)) => {
+                validate(&offer.descriptor.output_schema, &output).map_err(|reason| {
+                    (
+                        ExecutionState::Failed,
+                        ErrorKind::InvalidOutput,
+                        format!("provider output invalid: {reason}"),
+                    )
+                })?;
+                Ok(output)
+            }
+            DispatchEnd::Done(Err(error)) => Err((
+                // An outcome the provider cannot confirm is journaled
+                // `unknown`, never as a fabricated definite failure.
+                match error.kind {
+                    ErrorKind::OutcomeUnknown => ExecutionState::Unknown,
+                    ErrorKind::Cancelled => ExecutionState::Cancelled,
+                    _ => ExecutionState::Failed,
+                },
+                error.kind,
+                error.message,
             )),
+            DispatchEnd::Cancelled | DispatchEnd::TimedOut => {
+                handler_cancel.cancel();
+                // Brief grace for the handler to send its cancellation
+                // and settle; a late result is discarded either way.
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut invocation).await;
+                if matches!(end, DispatchEnd::Cancelled) {
+                    Err((
+                        ExecutionState::Cancelled,
+                        ErrorKind::Cancelled,
+                        "cancelled by caller".to_owned(),
+                    ))
+                } else {
+                    Err(timeout_outcome(offer))
+                }
+            }
         }
     }
 }
@@ -521,7 +600,7 @@ fn timeout_outcome(offer: &ProviderOffer) -> (ExecutionState, ErrorKind, String)
     if offer.descriptor.idempotency == Idempotency::NonIdempotent {
         (
             ExecutionState::Unknown,
-            ErrorKind::Timeout,
+            ErrorKind::OutcomeUnknown,
             "deadline exceeded; external effect unknown".to_owned(),
         )
     } else {

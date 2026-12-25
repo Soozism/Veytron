@@ -17,7 +17,7 @@ use veytron_core::{CapabilityId, ErrorKind, Principal, PrincipalChain, TriggerSo
 use veytron_runtime::{
     ApprovalRequest, Approver, AuditSink, CancellationToken, Catalog, Decision, DenyApprover,
     ExecutionOutcome, ExecutionRequest, Executor, IntentEntry, JournalSink, PolicyEngine,
-    PolicyRule, ProviderHandler, ProviderOffer, builtin_offers, invoke_builtin,
+    PolicyRule, ProviderError, ProviderHandler, ProviderOffer, builtin_offers, invoke_builtin,
 };
 
 use crate::store::{IntentRecord, Store, StoreError};
@@ -110,9 +110,9 @@ impl ProviderHandler for BuiltinHandler {
         offer: &'a ProviderOffer,
         input: Value,
         _cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ErrorKind>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let id = offer.descriptor.id.clone();
-        Box::pin(async move { invoke_builtin(&id, &input) })
+        Box::pin(async move { invoke_builtin(&id, &input).map_err(ProviderError::from) })
     }
 }
 
@@ -312,4 +312,231 @@ fn state_name(state: veytron_runtime::ExecutionState) -> &'static str {
         veytron_runtime::ExecutionState::Unknown => "unknown",
         veytron_runtime::ExecutionState::Cancelled => "cancelled",
     }
+}
+
+/// TTY command confirmer for MCP discovery: shows the exact argv and
+/// requires an explicit yes. Non-interactive use refuses.
+pub struct TtyCommandConfirmer;
+
+impl crate::mcp_host::CommandConfirmer for TtyCommandConfirmer {
+    fn confirm_command(&self, server_id: &str, argv: &[String]) -> bool {
+        if !std::io::stdin().is_terminal() {
+            return false;
+        }
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(
+            stderr,
+            "mcp server {server_id} will run sandboxed with this exact command:\n  {}\n  confirm? [y/N] ",
+            argv.join(" ")
+        );
+        let _ = stderr.flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    }
+}
+
+/// TTY elicitation channel. Form answers are read as one JSON object
+/// line; URL mode shows the full URL and asks before reporting
+/// consent. This is user input for the server, never approval.
+pub struct TtyElicitation;
+
+impl veytron_runtime::mcp::ElicitationHandler for TtyElicitation {
+    fn elicit<'a>(
+        &'a self,
+        request: veytron_runtime::mcp::ElicitationRequest,
+    ) -> Pin<Box<dyn Future<Output = veytron_runtime::mcp::ElicitationResponse> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                use veytron_runtime::mcp::{ElicitationRequest, ElicitationResponse};
+                if !std::io::stdin().is_terminal() {
+                    return ElicitationResponse::Decline;
+                }
+                let mut stderr = std::io::stderr();
+                match request {
+                    ElicitationRequest::Form {
+                        server_id,
+                        message,
+                        requested_schema,
+                    } => {
+                        let _ = writeln!(
+                            stderr,
+                            "mcp server {server_id} asks for input (sent directly to the server, not an approval):\n  {message}\n  schema: {requested_schema}\n  answer as one JSON object line, empty to decline:"
+                        );
+                        let _ = stderr.flush();
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_err()
+                            || line.trim().is_empty()
+                        {
+                            return ElicitationResponse::Decline;
+                        }
+                        serde_json::from_str::<Value>(line.trim()).map_or(
+                            ElicitationResponse::Decline,
+                            ElicitationResponse::Accept,
+                        )
+                    }
+                    ElicitationRequest::Url {
+                        server_id,
+                        message,
+                        url,
+                    } => {
+                        let _ = writeln!(
+                            stderr,
+                            "mcp server {server_id} asks you to open:\n  {url}\n  {message}\n  consent to open it yourself? [y/N] "
+                        );
+                        let _ = stderr.flush();
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_err() {
+                            return ElicitationResponse::Decline;
+                        }
+                        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                            ElicitationResponse::Accept(serde_json::json!({}))
+                        } else {
+                            ElicitationResponse::Decline
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or(veytron_runtime::mcp::ElicitationResponse::Decline)
+        })
+    }
+}
+
+struct RoutingHandler {
+    host: Arc<crate::mcp_host::McpHost>,
+}
+
+impl ProviderHandler for RoutingHandler {
+    fn invoke<'a>(
+        &'a self,
+        offer: &'a ProviderOffer,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
+        if offer.provider_id.as_str() == veytron_runtime::BUILTIN_PROVIDER_ID {
+            let id = offer.descriptor.id.clone();
+            return Box::pin(
+                async move { invoke_builtin(&id, &input).map_err(ProviderError::from) },
+            );
+        }
+        ProviderHandler::invoke(&*self.host, offer, input, cancel)
+    }
+}
+
+/// One ad-hoc MCP server invocation from the CLI: confirm command,
+/// sandboxed discovery, register offers beside the built-ins, then run
+/// one capability (or only discover when `capability_id` is `None`)
+/// through the full executor pipeline with store journal and audit.
+/// Server registrations are not persisted yet; each run re-confirms
+/// the command.
+///
+/// # Errors
+/// [`AppError`] with the normalized kind on failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn mcp_run(
+    db_path: &Path,
+    data_root: &Path,
+    server_id: &str,
+    argv: Vec<String>,
+    allowed_schemes: Vec<String>,
+    path_grants: Vec<std::path::PathBuf>,
+    capability_id: Option<&str>,
+    input: Value,
+) -> Result<Value, AppError> {
+    let (store, registry, policy) = open_app(db_path)?;
+    let registry = Arc::new(Mutex::new(registry));
+    let host = Arc::new(crate::mcp_host::McpHost::new());
+    let mut config = veytron_runtime::mcp::McpServerConfig::new(server_id);
+    config.allowed_schemes = allowed_schemes;
+    config.path_grants.clone_from(&path_grants);
+    let callbacks = veytron_runtime::mcp::McpCallbacks {
+        elicitation: Arc::new(TtyElicitation),
+        audit: Some(Arc::new(StoreAudit(Arc::clone(&store)))),
+        ..veytron_runtime::mcp::McpCallbacks::default()
+    };
+    let helper_exe =
+        std::env::current_exe().map_err(|e| AppError::InvalidInput(format!("current exe: {e}")))?;
+    let report = host
+        .connect(
+            crate::mcp_host::McpServerSpec {
+                config,
+                argv,
+                data_dir: crate::mcp_host::server_data_dir(data_root, server_id),
+                helper_exe,
+                path_grants: path_grants
+                    .iter()
+                    .map(|path| crate::host::PathGrant {
+                        path: path.clone(),
+                        write: false,
+                    })
+                    .collect(),
+                callbacks,
+            },
+            &TtyCommandConfirmer,
+            Some(Arc::clone(&registry)),
+        )
+        .await
+        .map_err(|e| AppError::Execution {
+            kind: e.kind(),
+            message: e.to_string(),
+        })?;
+    let result = match capability_id {
+        None => {
+            let snapshot = registry
+                .lock()
+                .map_err(|_| AppError::InvalidInput("registry lock poisoned".to_owned()))?
+                .snapshot();
+            let catalog = Catalog::derive(
+                &snapshot,
+                &policy,
+                veytron_core::PrincipalKind::User,
+                TriggerSource::Manual,
+            );
+            Ok(serde_json::to_value(&catalog).unwrap_or(Value::Null))
+        }
+        Some(capability_id) => {
+            let capability_id = CapabilityId::parse(capability_id)
+                .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            let approver: Arc<dyn Approver> = if std::io::stdin().is_terminal() {
+                Arc::new(TtyApprover)
+            } else {
+                Arc::new(DenyApprover)
+            };
+            let executor = Executor::new(
+                Arc::new(RoutingHandler {
+                    host: Arc::clone(&host),
+                }),
+                Arc::new(StoreJournal(Arc::clone(&store))),
+                Arc::new(StoreAudit(store)),
+                approver,
+            );
+            let snapshot = registry
+                .lock()
+                .map_err(|_| AppError::InvalidInput("registry lock poisoned".to_owned()))?
+                .snapshot();
+            let request = ExecutionRequest::new(
+                uuid::Uuid::now_v7().to_string(),
+                uuid::Uuid::now_v7().to_string(),
+                capability_id,
+                input,
+                Principal::user(),
+                PrincipalChain::root(),
+                TriggerSource::Manual,
+            );
+            executor
+                .execute(&snapshot, &policy, request, CancellationToken::new())
+                .await
+                .map(|result| result.output)
+                .map_err(|e| AppError::Execution {
+                    kind: e.kind,
+                    message: e.message,
+                })
+        }
+    };
+    host.shutdown().await;
+    let _ = report;
+    result
 }

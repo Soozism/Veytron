@@ -29,6 +29,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 anyhow = "1.0"
 directories = "6.0"
+rmcp = { version = "=3.17.0", default-features = false, features = ["client", "transport-async-rw"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Runtime logic for Veytron: registry, journal, audit chain"
+description = "Runtime logic for Veytron: registry, policy, executor, MCP adapter"
 
 [lints]
 workspace = true
@@ -18,3 +18,4 @@ sha2.workspace = true
 hex.workspace = true
 tokio.workspace = true
 semver.workspace = true
+rmcp.workspace = true
