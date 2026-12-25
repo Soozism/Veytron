@@ -8,7 +8,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
-use veytron_runtime::{AuditEntry, GENESIS_HASH};
+use veytron_core::{CapabilityId, PrincipalKind, ProviderId};
+use veytron_runtime::{
+    AuditEntry, Decision, GENESIS_HASH, PolicyEngine, PolicyRule, ProviderOffer, Registry,
+};
 
 /// Default single-user owner id until sync exists.
 pub const LOCAL_OWNER: &str = "local-owner";
@@ -39,9 +42,47 @@ pub enum StoreError {
 }
 
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    "CREATE TABLE execution_journal (
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        2,
+        "CREATE TABLE registry_offers (
+            provider_id TEXT NOT NULL,
+            capability_id TEXT NOT NULL,
+            descriptor_json TEXT NOT NULL,
+            trust_tier TEXT NOT NULL,
+            lifecycle TEXT NOT NULL,
+            health TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (provider_id, capability_id)
+        );
+        CREATE TABLE registry_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            registry_version INTEGER NOT NULL DEFAULT 0,
+            policy_version INTEGER NOT NULL DEFAULT 0,
+            grant_version INTEGER NOT NULL DEFAULT 0,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        INSERT INTO registry_meta(id, owner_id, device_id)
+            VALUES (1, 'local-owner', 'local-device');
+        CREATE TABLE policy_rules (
+            capability_id TEXT NOT NULL,
+            principal_kind TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (capability_id, principal_kind)
+        );
+        ALTER TABLE execution_journal ADD COLUMN provider_id TEXT;
+        ALTER TABLE execution_journal ADD COLUMN registry_version INTEGER;
+        ALTER TABLE execution_journal ADD COLUMN resolution_json TEXT;
+        ALTER TABLE execution_journal ADD COLUMN policy_decision TEXT;
+        ALTER TABLE execution_journal ADD COLUMN principal_chain_json TEXT;",
+    ),
+    (
+        1,
+        "CREATE TABLE execution_journal (
             execution_id TEXT PRIMARY KEY,
             correlation_id TEXT NOT NULL,
             capability_id TEXT NOT NULL,
@@ -87,7 +128,8 @@ const MIGRATIONS: &[(i64, &str)] = &[(
             owner_id TEXT NOT NULL,
             device_id TEXT NOT NULL
         );",
-)];
+    ),
+];
 
 /// The SQLite-backed store. One writer connection; callers serialize
 /// access (writer-actor facade arrives with the executor phase).
@@ -136,7 +178,9 @@ impl Store {
                 applied_at_unix_ms INTEGER NOT NULL
             );",
         )?;
-        for (version, sql) in MIGRATIONS {
+        let mut ordered: Vec<&(i64, &str)> = MIGRATIONS.iter().collect();
+        ordered.sort_by_key(|(version, _)| *version);
+        for (version, sql) in ordered {
             let applied: Option<i64> = self
                 .conn
                 .query_row(
@@ -330,6 +374,208 @@ impl Store {
         Ok(entries)
     }
 
+    /// Records intent with resolution and policy inputs for replay.
+    ///
+    /// # Errors
+    /// [`StoreError`] on insert failure.
+    pub fn record_intent_full(&self, record: &IntentRecord<'_>) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO execution_journal(
+                execution_id, correlation_id, capability_id, principal_kind,
+                principal_id, trigger_source, input_hash, state,
+                created_at_unix_ms, owner_id, device_id, provider_id,
+                registry_version, resolution_json, policy_decision,
+                principal_chain_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'intent', ?8, ?9, ?10,
+                     ?11, ?12, ?13, ?14, ?15)",
+            params![
+                record.execution_id,
+                record.correlation_id,
+                record.capability_id,
+                record.principal_kind,
+                record.principal_id,
+                record.trigger_source,
+                record.input_hash,
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+                record.provider_id,
+                record.registry_version,
+                record.resolution_json,
+                record.policy_decision,
+                record.principal_chain_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persists one registry offer and bumps the registry version in the
+    /// same transaction (write-through: SQLite first, snapshot after).
+    /// Returns the new registry version.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn upsert_offer(&mut self, offer: &ProviderOffer) -> Result<u64, StoreError> {
+        let descriptor_json = serde_json::to_string(&offer.descriptor)
+            .map_err(|e| StoreError::InvalidOutcome(e.to_string()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO registry_offers(provider_id, capability_id, descriptor_json,
+                trust_tier, lifecycle, health, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(provider_id, capability_id) DO UPDATE SET
+                descriptor_json = excluded.descriptor_json,
+                trust_tier = excluded.trust_tier,
+                lifecycle = excluded.lifecycle,
+                health = excluded.health",
+            params![
+                offer.provider_id.as_str(),
+                offer.descriptor.id.as_str(),
+                descriptor_json,
+                format!("{:?}", offer.trust_tier).to_lowercase(),
+                offer.lifecycle.as_str(),
+                format!("{:?}", offer.health).to_lowercase(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE registry_meta SET registry_version = registry_version + 1 WHERE id = 1",
+            [],
+        )?;
+        let version: i64 = tx.query_row(
+            "SELECT registry_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(version).unwrap_or(0))
+    }
+
+    /// Rebuilds the in-memory registry from SQLite (startup path).
+    ///
+    /// # Errors
+    /// [`StoreError`] on read or descriptor parse failure.
+    pub fn load_registry(&self) -> Result<Registry, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider_id, descriptor_json, trust_tier, lifecycle, health
+             FROM registry_offers ORDER BY capability_id, provider_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut offers = Vec::new();
+        for row in rows {
+            let (provider_id, descriptor_json, trust, lifecycle, health) = row?;
+            let descriptor = serde_json::from_str(&descriptor_json)
+                .map_err(|e| StoreError::InvalidOutcome(e.to_string()))?;
+            let offer = ProviderOffer {
+                provider_id: ProviderId::new(provider_id)
+                    .map_err(|e| StoreError::InvalidOutcome(e.to_string()))?,
+                descriptor,
+                trust_tier: parse_trust(&trust),
+                lifecycle: parse_lifecycle(&lifecycle),
+                health: parse_health(&health),
+            };
+            offers.push(offer);
+        }
+        Registry::restore(self.registry_version()?, offers)
+            .map_err(|e| StoreError::InvalidOutcome(e.to_string()))
+    }
+
+    /// Persisted registry version.
+    ///
+    /// # Errors
+    /// [`StoreError`] on query failure.
+    pub fn registry_version(&self) -> Result<u64, StoreError> {
+        let version: i64 = self.conn.query_row(
+            "SELECT registry_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(version).unwrap_or(0))
+    }
+
+    /// Persists a policy override and bumps the policy version atomically.
+    /// Returns the new policy version.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn set_policy_rule(&mut self, rule: &PolicyRule) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(capability_id, principal_kind) DO UPDATE SET decision = excluded.decision",
+            params![
+                rule.capability_id.as_str(),
+                principal_kind_name(rule.principal),
+                rule.decision.as_str(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+            [],
+        )?;
+        let version: i64 = tx.query_row(
+            "SELECT policy_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(version).unwrap_or(0))
+    }
+
+    /// Loads the policy engine (default matrix plus persisted overrides).
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn load_policy(&self) -> Result<PolicyEngine, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT capability_id, principal_kind, decision FROM policy_rules
+             ORDER BY capability_id, principal_kind",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut rules = Vec::new();
+        for row in rows {
+            let (capability_id, principal, decision) = row?;
+            rules.push(PolicyRule {
+                capability_id: CapabilityId::parse(&capability_id)
+                    .map_err(|e| StoreError::InvalidOutcome(e.to_string()))?,
+                principal: parse_principal_kind(&principal),
+                decision: parse_decision(&decision),
+            });
+        }
+        let (policy_version, grant_version): (i64, i64) = self.conn.query_row(
+            "SELECT policy_version, grant_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(PolicyEngine::restore(
+            u64::try_from(policy_version).unwrap_or(0),
+            u64::try_from(grant_version).unwrap_or(0),
+            &rules,
+        ))
+    }
+
     /// Counts journal records in a given state.
     ///
     /// # Errors
@@ -361,6 +607,70 @@ pub struct IntentRecord<'a> {
     pub trigger_source: &'a str,
     /// Hash of canonical input.
     pub input_hash: &'a str,
+    /// Provider chosen by the resolver.
+    pub provider_id: Option<&'a str>,
+    /// Registry version resolved against.
+    pub registry_version: Option<i64>,
+    /// Serialized resolution inputs for replay.
+    pub resolution_json: Option<&'a str>,
+    /// Policy decision wire name.
+    pub policy_decision: Option<&'a str>,
+    /// Serialized principal chain.
+    pub principal_chain_json: Option<&'a str>,
+}
+
+fn principal_kind_name(kind: PrincipalKind) -> &'static str {
+    match kind {
+        PrincipalKind::User => "user",
+        PrincipalKind::Agent => "agent",
+        PrincipalKind::WorkflowRun => "workflow-run",
+        PrincipalKind::Tool => "tool",
+    }
+}
+
+fn parse_principal_kind(raw: &str) -> PrincipalKind {
+    match raw {
+        "agent" => PrincipalKind::Agent,
+        "workflow-run" => PrincipalKind::WorkflowRun,
+        "tool" => PrincipalKind::Tool,
+        _ => PrincipalKind::User,
+    }
+}
+
+fn parse_decision(raw: &str) -> Decision {
+    match raw {
+        "allow" => Decision::Allow,
+        "deny" => Decision::Deny,
+        _ => Decision::Ask,
+    }
+}
+
+fn parse_trust(raw: &str) -> veytron_core::TrustTier {
+    match raw {
+        "t0" => veytron_core::TrustTier::T0,
+        "t1" => veytron_core::TrustTier::T1,
+        "t2" => veytron_core::TrustTier::T2,
+        _ => veytron_core::TrustTier::T3,
+    }
+}
+
+fn parse_lifecycle(raw: &str) -> veytron_core::Lifecycle {
+    match raw {
+        "starting" => veytron_core::Lifecycle::Starting,
+        "ready" => veytron_core::Lifecycle::Ready,
+        "stopping" => veytron_core::Lifecycle::Stopping,
+        "failed" => veytron_core::Lifecycle::Failed,
+        "quarantined" => veytron_core::Lifecycle::Quarantined,
+        _ => veytron_core::Lifecycle::Stopped,
+    }
+}
+
+fn parse_health(raw: &str) -> veytron_core::Health {
+    match raw {
+        "degraded" => veytron_core::Health::Degraded,
+        "unhealthy" => veytron_core::Health::Unhealthy,
+        _ => veytron_core::Health::Healthy,
+    }
 }
 
 /// Current unix time in milliseconds.

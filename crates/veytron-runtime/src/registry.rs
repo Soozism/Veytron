@@ -38,6 +38,11 @@ impl RegistrySnapshot {
         self.offers.get(capability).map_or(&[], Vec::as_slice)
     }
 
+    /// Every offer in the snapshot, capability order then provider order.
+    pub fn all_offers(&self) -> impl Iterator<Item = &ProviderOffer> {
+        self.offers.values().flat_map(|offers| offers.iter())
+    }
+
     /// Number of distinct capabilities in the snapshot.
     #[must_use]
     pub fn capability_count(&self) -> usize {
@@ -64,6 +69,20 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Restores a registry from persisted offers at a persisted version
+    /// without bumping the version per offer.
+    ///
+    /// # Errors
+    /// [`DomainError`] when an offer is invalid.
+    pub fn restore(version: u64, offers: Vec<ProviderOffer>) -> Result<Self, DomainError> {
+        let mut registry = Self::new();
+        for offer in offers {
+            registry.register(offer)?;
+        }
+        registry.version = version;
+        Ok(registry)
     }
 
     /// Registers (or replaces, same provider+capability) an offer.

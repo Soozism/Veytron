@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Who is calling, authenticated by the runtime. Policy applies to the
 /// principal together with the trigger source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PrincipalKind {
     /// The user, via an interactive channel.

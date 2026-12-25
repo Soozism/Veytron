@@ -1,0 +1,628 @@
+//! The single execution pipeline (docs/03-runtime/execution-engine.md §2):
+//! resolve, validate input, policy, approval, journal intent, execute with
+//! deadline and cancellation, validate output, journal outcome. Built-ins
+//! pass through the same pipeline; there is no internal shortcut.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tokio::sync::{Notify, Semaphore};
+use veytron_core::{
+    CapabilityId, ErrorKind, Idempotency, Principal, PrincipalChain, TriggerSource,
+};
+
+use crate::catalog::{ResolveRequest, resolve};
+use crate::journal::{ExecutionOutcome, ExecutionState};
+use crate::policy::{ApprovalBinding, Decision, PolicyEngine, canonical_json, payload_hash};
+use crate::registry::{ProviderOffer, RegistrySnapshot};
+use crate::validate::validate;
+
+/// Default execution deadline; approval wait is separate and excluded.
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
+/// Approval wait cap; silence means denial.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Global concurrent execution cap.
+pub const MAX_CONCURRENT: usize = 32;
+/// Per-provider concurrent execution cap.
+pub const MAX_PER_PROVIDER: usize = 4;
+
+/// Cooperative cancellation for one invocation. Cancelling never kills a
+/// shared long-lived provider; it only abandons this invocation and its
+/// late response is discarded.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    inner: Arc<CancellationInner>,
+}
+
+#[derive(Debug, Default)]
+struct CancellationInner {
+    cancelled: Mutex<bool>,
+    notify: Notify,
+}
+
+impl CancellationToken {
+    /// Fresh, uncancelled token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation.
+    pub fn cancel(&self) {
+        if let Ok(mut flag) = self.inner.cancelled.lock() {
+            *flag = true;
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    /// True once cancellation was requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.lock().is_ok_and(|flag| *flag)
+    }
+
+    /// Resolves when cancellation is requested.
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            self.inner.notify.notified().await;
+        }
+    }
+}
+
+/// One invocation request. The principal and chain are authenticated by
+/// the runtime channel before this struct is built.
+#[derive(Debug, Clone)]
+pub struct ExecutionRequest {
+    /// Unique execution id.
+    pub execution_id: String,
+    /// Correlation id of the whole chain.
+    pub correlation_id: String,
+    /// Capability requested.
+    pub capability_id: CapabilityId,
+    /// Contract MAJOR version requested.
+    pub major_version: u64,
+    /// JSON input.
+    pub input: Value,
+    /// Authenticated direct caller.
+    pub principal: Principal,
+    /// Full chain from the user to the caller.
+    pub chain: PrincipalChain,
+    /// What started the invocation.
+    pub trigger: TriggerSource,
+    /// Caller deadline; capped by the contract timeout, never above it.
+    pub deadline: Duration,
+    /// Resolver constraints.
+    pub constraints: ResolveRequest,
+}
+
+impl ExecutionRequest {
+    /// Request with default deadline and no extra constraints.
+    #[must_use]
+    pub fn new(
+        execution_id: String,
+        correlation_id: String,
+        capability_id: CapabilityId,
+        input: Value,
+        principal: Principal,
+        chain: PrincipalChain,
+        trigger: TriggerSource,
+    ) -> Self {
+        Self {
+            execution_id,
+            correlation_id,
+            capability_id,
+            major_version: 1,
+            input,
+            principal,
+            chain,
+            trigger,
+            deadline: DEFAULT_DEADLINE,
+            constraints: ResolveRequest::default(),
+        }
+    }
+}
+
+/// Successful execution result.
+#[derive(Debug, Clone)]
+pub struct ExecutionResult {
+    /// Provider output JSON.
+    pub output: Value,
+    /// Provider that executed.
+    pub provider_id: String,
+    /// Registry version resolved against.
+    pub registry_version: u64,
+}
+
+/// Normalized execution failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionError {
+    /// Catalog error kind.
+    pub kind: ErrorKind,
+    /// Human-readable reason.
+    pub message: String,
+}
+
+impl ExecutionError {
+    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// Dispatches one invocation to a provider (built-in, process host, MCP).
+pub trait ProviderHandler: Send + Sync {
+    /// Invokes the offer; must observe `cancel` cooperatively.
+    fn invoke<'a>(
+        &'a self,
+        offer: &'a ProviderOffer,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ErrorKind>> + Send + 'a>>;
+}
+
+/// Write-ahead journal sink. Intent must be durable before dispatch;
+/// failure to record intent means no execution.
+pub trait JournalSink: Send + Sync {
+    /// Records intent plus resolution and policy inputs for replay.
+    ///
+    /// # Errors
+    /// Message when the intent could not be made durable.
+    fn record_intent(&self, intent: &IntentEntry<'_>) -> Result<(), String>;
+    /// Records the terminal outcome.
+    ///
+    /// # Errors
+    /// Message when the outcome could not be recorded.
+    fn record_outcome(&self, execution_id: &str, outcome: &ExecutionOutcome) -> Result<(), String>;
+}
+
+/// Intent fields handed to the journal.
+#[derive(Debug)]
+pub struct IntentEntry<'a> {
+    /// The request being executed.
+    pub request: &'a ExecutionRequest,
+    /// Hash of the canonical input (raw input is not journaled).
+    pub input_hash: &'a str,
+    /// Provider chosen by the resolver.
+    pub provider_id: &'a str,
+    /// Registry version resolved against.
+    pub registry_version: u64,
+    /// Serialized resolution (candidates, scores) for replay.
+    pub resolution_json: &'a str,
+    /// Policy decision applied.
+    pub policy_decision: Decision,
+}
+
+/// Audit sink for policy and approval decisions. A decision without an
+/// audit record is not complete; audit failure blocks execution.
+pub trait AuditSink: Send + Sync {
+    /// Appends one audit event.
+    ///
+    /// # Errors
+    /// Message when the audit record could not be written.
+    fn record(&self, kind: &str, correlation_id: &str, detail_json: &str) -> Result<(), String>;
+}
+
+/// Interactive approval channel. Implementations must only return true
+/// from a real user interaction bound to `binding_hash`; non-interactive
+/// channels return false.
+pub trait Approver: Send + Sync {
+    /// Asks the user to approve exactly this invocation.
+    fn approve(&self, request: &ApprovalRequest) -> bool;
+}
+
+/// What the user is shown before approving.
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    /// Capability id.
+    pub capability_id: String,
+    /// Provider id.
+    pub provider_id: String,
+    /// Side-effect class wire name.
+    pub side_effect: String,
+    /// Principal chain display, root to caller.
+    pub chain_display: String,
+    /// Hash binding this approval to the exact invocation.
+    pub binding_hash: String,
+}
+
+/// Approver that always denies: the non-interactive default.
+#[derive(Debug, Default)]
+pub struct DenyApprover;
+
+impl Approver for DenyApprover {
+    fn approve(&self, _request: &ApprovalRequest) -> bool {
+        false
+    }
+}
+
+/// The executor: one pipeline for every caller.
+pub struct Executor<H, J, A> {
+    handler: Arc<H>,
+    journal: Arc<J>,
+    audit: Arc<A>,
+    approver: Arc<dyn Approver>,
+    global_permits: Arc<Semaphore>,
+    provider_permits: Mutex<BTreeMap<String, Arc<Semaphore>>>,
+}
+
+impl<H, J, A> Executor<H, J, A>
+where
+    H: ProviderHandler,
+    J: JournalSink,
+    A: AuditSink,
+{
+    /// Builds an executor over handler, journal and audit sinks.
+    pub fn new(
+        handler: Arc<H>,
+        journal: Arc<J>,
+        audit: Arc<A>,
+        approver: Arc<dyn Approver>,
+    ) -> Self {
+        Self {
+            handler,
+            journal,
+            audit,
+            approver,
+            global_permits: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            provider_permits: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn provider_semaphore(&self, provider_id: &str) -> Arc<Semaphore> {
+        let mut map = self
+            .provider_permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(provider_id.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_PER_PROVIDER)))
+            .clone()
+    }
+
+    /// Runs one invocation through the full pipeline.
+    ///
+    /// # Errors
+    /// [`ExecutionError`] with the normalized kind of the failing step.
+    pub async fn execute(
+        &self,
+        snapshot: &RegistrySnapshot,
+        policy: &PolicyEngine,
+        request: ExecutionRequest,
+        cancel: CancellationToken,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        let started = Instant::now();
+        let mut constraints = request.constraints.clone();
+        constraints.major_version = request.major_version;
+        constraints.capability_id = Some(request.capability_id.clone());
+        let (resolution, offer) = resolve(
+            snapshot,
+            policy,
+            request.principal.kind,
+            request.trigger,
+            &constraints,
+            &request.capability_id,
+        )
+        .map_err(|e| ExecutionError::new(e.kind, e.message))?;
+
+        validate(&offer.descriptor.input_schema, &request.input)
+            .map_err(|reason| ExecutionError::new(ErrorKind::InvalidInput, reason))?;
+
+        let canonical_input = canonical_json(&request.input);
+        let input_hash = payload_hash(&canonical_input);
+        let decision = resolution.decision;
+        self.audit
+            .record(
+                "policy_decision",
+                &request.correlation_id,
+                &serde_json::json!({
+                    "capability_id": request.capability_id.as_str(),
+                    "provider_id": offer.provider_id.as_str(),
+                    "principal_kind": format!("{:?}", request.principal.kind),
+                    "principal_id": request.principal.id,
+                    "chain": request.chain.principals.iter()
+                        .map(|p| format!("{:?}:{}", p.kind, p.id)).collect::<Vec<_>>(),
+                    "decision": decision.as_str(),
+                    "policy_version": policy.version(),
+                    "registry_version": resolution.registry_version,
+                })
+                .to_string(),
+            )
+            .map_err(|e| ExecutionError::new(ErrorKind::Internal, format!("audit failed: {e}")))?;
+
+        if decision == Decision::Deny {
+            return Err(ExecutionError::new(
+                ErrorKind::PolicyDenied,
+                "policy denies this invocation",
+            ));
+        }
+        if decision == Decision::Ask {
+            self.request_approval(policy, &request, &offer, &canonical_input)
+                .await?;
+        }
+
+        let resolution_json = serde_json::to_string(&resolution).unwrap_or_default();
+        self.journal
+            .record_intent(&IntentEntry {
+                request: &request,
+                input_hash: &input_hash,
+                provider_id: offer.provider_id.as_str(),
+                registry_version: resolution.registry_version,
+                resolution_json: &resolution_json,
+                policy_decision: decision,
+            })
+            .map_err(|e| {
+                ExecutionError::new(ErrorKind::Internal, format!("journal intent failed: {e}"))
+            })?;
+
+        let outcome = self.dispatch(&offer, &request, cancel, started).await;
+        let (state, error_kind, output) = match &outcome {
+            Ok(value) => (ExecutionState::Succeeded, None, Some(value.clone())),
+            Err((state, kind, _)) => (*state, Some(*kind), None),
+        };
+        let output_hash = output
+            .as_ref()
+            .map(|value| payload_hash(&canonical_json(value)));
+        self.journal
+            .record_outcome(
+                &request.execution_id,
+                &ExecutionOutcome {
+                    state,
+                    error_kind,
+                    output_hash,
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                },
+            )
+            .map_err(|e| {
+                ExecutionError::new(ErrorKind::Internal, format!("journal outcome failed: {e}"))
+            })?;
+
+        match outcome {
+            Ok(output) => Ok(ExecutionResult {
+                output,
+                provider_id: offer.provider_id.as_str().to_owned(),
+                registry_version: resolution.registry_version,
+            }),
+            Err((_, kind, message)) => Err(ExecutionError::new(kind, message)),
+        }
+    }
+
+    async fn request_approval(
+        &self,
+        policy: &PolicyEngine,
+        request: &ExecutionRequest,
+        offer: &ProviderOffer,
+        canonical_input: &str,
+    ) -> Result<(), ExecutionError> {
+        let binding = ApprovalBinding {
+            capability_id: &request.capability_id,
+            provider_id: &offer.provider_id,
+            canonical_input,
+            chain: &request.chain,
+            grant_version: policy.grant_version(),
+            policy_version: policy.version(),
+        };
+        let approval = ApprovalRequest {
+            capability_id: request.capability_id.as_str().to_owned(),
+            provider_id: offer.provider_id.as_str().to_owned(),
+            side_effect: format!("{:?}", offer.descriptor.side_effect).to_lowercase(),
+            chain_display: request
+                .chain
+                .principals
+                .iter()
+                .map(|p| format!("{:?}:{}", p.kind, p.id))
+                .collect::<Vec<_>>()
+                .join(" -> "),
+            binding_hash: binding.hash(),
+        };
+        let approver = Arc::clone(&self.approver);
+        let binding_hash = approval.binding_hash.clone();
+        // Approval wait has its own cap and never consumes the deadline.
+        let granted = tokio::time::timeout(
+            APPROVAL_TIMEOUT,
+            tokio::task::spawn_blocking(move || approver.approve(&approval)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        self.audit
+            .record(
+                "approval_result",
+                &request.correlation_id,
+                &serde_json::json!({
+                    "capability_id": request.capability_id.as_str(),
+                    "binding_hash": binding_hash,
+                    "approved": granted,
+                })
+                .to_string(),
+            )
+            .map_err(|e| ExecutionError::new(ErrorKind::Internal, format!("audit failed: {e}")))?;
+        if granted {
+            Ok(())
+        } else {
+            Err(ExecutionError::new(
+                ErrorKind::ApprovalRequired,
+                "user approval was not granted",
+            ))
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        offer: &ProviderOffer,
+        request: &ExecutionRequest,
+        cancel: CancellationToken,
+        started: Instant,
+    ) -> Result<Value, (ExecutionState, ErrorKind, String)> {
+        let contract_cap = Duration::from_millis(offer.descriptor.timeout_ms);
+        // Caller may ask for less than the contract cap, never more.
+        let deadline = request.deadline.min(contract_cap);
+        let _global = tokio::time::timeout(deadline, self.global_permits.acquire())
+            .await
+            .map_err(|_| timeout_outcome(offer))?
+            .map_err(|_| {
+                (
+                    ExecutionState::Failed,
+                    ErrorKind::ResourceExhausted,
+                    "executor shutting down".to_owned(),
+                )
+            })?;
+        let provider_semaphore = self.provider_semaphore(offer.provider_id.as_str());
+        let _provider = tokio::time::timeout(deadline, provider_semaphore.acquire())
+            .await
+            .map_err(|_| timeout_outcome(offer))?
+            .map_err(|_| {
+                (
+                    ExecutionState::Failed,
+                    ErrorKind::ResourceExhausted,
+                    "executor shutting down".to_owned(),
+                )
+            })?;
+
+        let remaining = deadline.saturating_sub(started.elapsed());
+        let invocation = self
+            .handler
+            .invoke(offer, request.input.clone(), cancel.clone());
+        tokio::select! {
+            result = tokio::time::timeout(remaining, invocation) => match result {
+                Ok(Ok(output)) => {
+                    validate(&offer.descriptor.output_schema, &output).map_err(|reason| {
+                        (
+                            ExecutionState::Failed,
+                            ErrorKind::Internal,
+                            format!("provider output invalid: {reason}"),
+                        )
+                    })?;
+                    Ok(output)
+                }
+                Ok(Err(kind)) => Err((ExecutionState::Failed, kind, kind.as_str().to_owned())),
+                Err(_) => Err(timeout_outcome(offer)),
+            },
+            () = cancel.cancelled() => Err((
+                ExecutionState::Cancelled,
+                ErrorKind::Cancelled,
+                "cancelled by caller".to_owned(),
+            )),
+        }
+    }
+}
+
+fn timeout_outcome(offer: &ProviderOffer) -> (ExecutionState, ErrorKind, String) {
+    // A timed-out non-idempotent effect may or may not have happened:
+    // surface `unknown`, never a fabricated failure or success.
+    if offer.descriptor.idempotency == Idempotency::NonIdempotent {
+        (
+            ExecutionState::Unknown,
+            ErrorKind::Timeout,
+            "deadline exceeded; external effect unknown".to_owned(),
+        )
+    } else {
+        (
+            ExecutionState::Failed,
+            ErrorKind::Timeout,
+            "deadline exceeded".to_owned(),
+        )
+    }
+}
+
+/// Bounded priority queue with aging (docs §6): user first, then workflow,
+/// schedule, event, agent; waiting raises priority one step every 10 s so
+/// nothing starves. Expired requests are dropped, never executed late.
+#[derive(Debug)]
+pub struct ExecutionQueue<T> {
+    capacity: usize,
+    entries: Vec<QueuedEntry<T>>,
+}
+
+#[derive(Debug)]
+struct QueuedEntry<T> {
+    priority: u8,
+    enqueued_at: Instant,
+    deadline: Instant,
+    item: T,
+}
+
+/// Queue priority by caller origin; lower is sooner.
+#[must_use]
+pub fn queue_priority(principal: veytron_core::PrincipalKind, trigger: TriggerSource) -> u8 {
+    use veytron_core::PrincipalKind::{Agent, Tool, User, WorkflowRun};
+    match (principal, trigger) {
+        (User, _) => 0,
+        (WorkflowRun, _) => 1,
+        (_, TriggerSource::Schedule) => 2,
+        (_, TriggerSource::Event) => 3,
+        (Agent | Tool, TriggerSource::Manual) => 4,
+    }
+}
+
+impl<T> ExecutionQueue<T> {
+    /// Queue holding at most `capacity` waiting requests.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Enqueues, or fails fast with `resource_exhausted` when full.
+    ///
+    /// # Errors
+    /// [`ErrorKind::ResourceExhausted`] when the queue is full.
+    pub fn push(&mut self, priority: u8, deadline: Instant, item: T) -> Result<(), ErrorKind> {
+        if self.entries.len() >= self.capacity {
+            return Err(ErrorKind::ResourceExhausted);
+        }
+        self.entries.push(QueuedEntry {
+            priority,
+            enqueued_at: Instant::now(),
+            deadline,
+            item,
+        });
+        Ok(())
+    }
+
+    /// Pops the highest effective priority entry, dropping expired ones.
+    /// Returns the dropped count alongside.
+    pub fn pop(&mut self) -> (Option<T>, usize) {
+        let now = Instant::now();
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.deadline > now);
+        let dropped = before - self.entries.len();
+        if self.entries.is_empty() {
+            return (None, dropped);
+        }
+        let mut best = 0_usize;
+        let mut best_effective = u8::MAX;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let waited_steps =
+                u8::try_from(entry.enqueued_at.elapsed().as_secs() / 10).unwrap_or(u8::MAX);
+            let effective = entry.priority.saturating_sub(waited_steps);
+            if effective < best_effective {
+                best_effective = effective;
+                best = index;
+            }
+        }
+        (Some(self.entries.remove(best).item), dropped)
+    }
+
+    /// Waiting request count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when nothing waits.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
