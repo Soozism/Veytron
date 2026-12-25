@@ -27,6 +27,8 @@ enum Command {
     },
     /// Show daemon and store status.
     Status,
+    /// Report the real sandbox level available on this machine.
+    Doctor,
     /// Inspect and run capabilities.
     Capability {
         #[command(subcommand)]
@@ -90,8 +92,26 @@ fn default_data_dir() -> PathBuf {
     )
 }
 
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(veytron_cli::host::SANDBOX_EXEC_COMMAND) {
+        // Hidden helper: `__sandbox-exec <spec-json> -- <argv...>` applies
+        // the sandbox to itself and execs the provider. Handled before
+        // clap so it stays out of help and out of the async runtime.
+        let spec_json = args.get(2).map_or("", String::as_str);
+        let separator = args.iter().position(|arg| arg == "--");
+        let provider_argv: Vec<String> =
+            separator.map_or_else(Vec::new, |index| args[index + 1..].to_vec());
+        std::process::exit(veytron_cli::host::sandbox_exec_main(
+            spec_json,
+            &provider_argv,
+        ));
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -114,6 +134,20 @@ async fn main() -> anyhow::Result<()> {
                 daemon::run(&paths).await?;
             }
         },
+        Command::Doctor => {
+            let helper_exe = std::env::current_exe()?;
+            let probe_dir = paths.data_dir.join("sandbox-probe");
+            std::fs::create_dir_all(&probe_dir)?;
+            let report = veytron_cli::host::sandbox_report(&helper_exe, &probe_dir);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "sandbox": report,
+                }))?
+            );
+        }
         Command::Status => {
             let status = daemon::status(&paths)?;
             println!("{}", serde_json::to_string_pretty(&status)?);

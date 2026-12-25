@@ -22,10 +22,10 @@ fn intent(id: &str) -> IntentRecord<'_> {
 #[test]
 fn migration_idempotent() {
     let mut store = Store::open_in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     store.migrate().unwrap();
     store.migrate().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
 }
 
 #[test]

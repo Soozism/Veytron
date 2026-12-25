@@ -31,6 +31,23 @@ pub enum StoreError {
     /// (terminal states, including `unknown`, are immutable).
     #[error("outcome rejected for execution {0}: not found or already terminal")]
     OutcomeRejected(String),
+    /// A durable-event offset fell behind the retained horizon; the
+    /// subscriber must explicitly reset instead of silently losing events.
+    #[error(
+        "offset_expired: subscriber {subscriber} topic {topic} publisher {publisher_id} offset {offset_seq} is behind retained horizon {retained_from_seq}"
+    )]
+    OffsetExpired {
+        /// Subscriber whose offset expired.
+        subscriber: String,
+        /// Topic of the expired offset.
+        topic: String,
+        /// Publisher of the expired offset.
+        publisher_id: String,
+        /// Stored offset sequence.
+        offset_seq: i64,
+        /// First sequence still retained.
+        retained_from_seq: i64,
+    },
     /// A migration failed; the database is left at the previous version.
     #[error("migration {version} failed: {source}")]
     Migration {
@@ -43,6 +60,70 @@ pub enum StoreError {
 
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        3,
+        "CREATE TABLE events (
+            event_id TEXT PRIMARY KEY,
+            topic TEXT NOT NULL,
+            publisher_id TEXT NOT NULL,
+            publisher_epoch TEXT NOT NULL,
+            publisher_seq INTEGER NOT NULL,
+            occurred_at_ms INTEGER NOT NULL,
+            received_at_ms INTEGER NOT NULL,
+            correlation_id TEXT,
+            payload_json TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            UNIQUE (publisher_id, publisher_epoch, publisher_seq)
+        );
+        CREATE INDEX idx_events_topic_publisher
+            ON events(topic, publisher_id, publisher_epoch, publisher_seq);
+        CREATE INDEX idx_events_received ON events(received_at_ms);
+        CREATE TABLE event_offsets (
+            subscriber TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            publisher_id TEXT NOT NULL,
+            offset_seq INTEGER NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (subscriber, topic, publisher_id)
+        );
+        CREATE TABLE event_dead_letters (
+            id INTEGER PRIMARY KEY,
+            subscriber TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            publisher_id TEXT NOT NULL,
+            publisher_epoch TEXT,
+            publisher_seq INTEGER NOT NULL,
+            event_id TEXT,
+            reason TEXT NOT NULL,
+            failed_at_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE TABLE event_retention (
+            topic TEXT NOT NULL,
+            publisher_id TEXT NOT NULL,
+            publisher_epoch TEXT NOT NULL,
+            purged_through_seq INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (topic, publisher_id, publisher_epoch)
+        );
+        CREATE TABLE activity_sessions (
+            id INTEGER PRIMARY KEY,
+            app TEXT NOT NULL,
+            title TEXT,
+            started_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX idx_activity_ended ON activity_sessions(ended_at_ms);",
+    ),
     (
         2,
         "CREATE TABLE registry_offers (
@@ -134,7 +215,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 /// The SQLite-backed store. One writer connection; callers serialize
 /// access (writer-actor facade arrives with the executor phase).
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Store {
