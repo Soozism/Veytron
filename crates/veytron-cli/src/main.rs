@@ -27,6 +27,50 @@ enum Command {
     },
     /// Show daemon and store status.
     Status,
+    /// Inspect and run capabilities.
+    Capability {
+        #[command(subcommand)]
+        action: CapabilityAction,
+    },
+    /// Inspect and change policy rules.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CapabilityAction {
+    /// List the catalog visible to the local user.
+    List,
+    /// Run one capability with JSON input.
+    Run {
+        /// Capability id, e.g. text.trim.generate.
+        capability_id: String,
+        /// JSON input object.
+        #[arg(long, default_value = "{}")]
+        input: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyAction {
+    /// List policy overrides.
+    List,
+    /// Set one override (interactive terminal only).
+    Set {
+        /// Capability id.
+        capability_id: String,
+        /// Principal class: user, agent, workflow-run or tool.
+        #[arg(long)]
+        principal: String,
+        /// Decision: allow, ask or deny.
+        #[arg(long)]
+        decision: String,
+        /// Confirm the change explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,6 +118,73 @@ async fn main() -> anyhow::Result<()> {
             let status = daemon::status(&paths)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Command::Capability { action } => match action {
+            CapabilityAction::List => {
+                let catalog = veytron_cli::app::capability_list(&paths.db())?;
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            }
+            CapabilityAction::Run {
+                capability_id,
+                input,
+            } => {
+                let input: serde_json::Value = serde_json::from_str(&input)?;
+                let output =
+                    veytron_cli::app::capability_run(&paths.db(), &capability_id, input).await?;
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+        },
+        Command::Policy { action } => match action {
+            PolicyAction::List => {
+                let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "policy_version": version,
+                        "rules": rules.iter().map(|r| serde_json::json!({
+                            "capability_id": r.capability_id.as_str(),
+                            "principal": format!("{:?}", r.principal),
+                            "decision": r.decision.as_str(),
+                        })).collect::<Vec<_>>(),
+                    }))?
+                );
+            }
+            PolicyAction::Set {
+                capability_id,
+                principal,
+                decision,
+                confirm,
+            } => {
+                let principal = parse_principal(&principal)?;
+                let decision = parse_decision(&decision)?;
+                let version = veytron_cli::app::policy_set(
+                    &paths.db(),
+                    &capability_id,
+                    principal,
+                    decision,
+                    confirm,
+                )?;
+                println!("policy updated (version {version})");
+            }
+        },
     }
     Ok(())
+}
+
+fn parse_principal(raw: &str) -> anyhow::Result<veytron_core::PrincipalKind> {
+    match raw {
+        "user" => Ok(veytron_core::PrincipalKind::User),
+        "agent" => Ok(veytron_core::PrincipalKind::Agent),
+        "workflow-run" => Ok(veytron_core::PrincipalKind::WorkflowRun),
+        "tool" => Ok(veytron_core::PrincipalKind::Tool),
+        other => anyhow::bail!("unknown principal class: {other}"),
+    }
+}
+
+fn parse_decision(raw: &str) -> anyhow::Result<veytron_runtime::Decision> {
+    match raw {
+        "allow" => Ok(veytron_runtime::Decision::Allow),
+        "ask" => Ok(veytron_runtime::Decision::Ask),
+        "deny" => Ok(veytron_runtime::Decision::Deny),
+        other => anyhow::bail!("unknown decision: {other}"),
+    }
 }

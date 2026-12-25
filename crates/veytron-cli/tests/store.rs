@@ -11,16 +11,21 @@ fn intent(id: &str) -> IntentRecord<'_> {
         principal_id: "local-user",
         trigger_source: "manual",
         input_hash: "abc",
+        provider_id: None,
+        registry_version: None,
+        resolution_json: None,
+        policy_decision: None,
+        principal_chain_json: None,
     }
 }
 
 #[test]
 fn migration_idempotent() {
     let mut store = Store::open_in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.schema_version().unwrap(), 2);
     store.migrate().unwrap();
     store.migrate().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.schema_version().unwrap(), 2);
 }
 
 #[test]
@@ -72,4 +77,34 @@ fn outcome_cannot_overwrite_terminal_or_unknown() {
             .record_outcome("exec-9", "intent", None, None, 1)
             .is_err()
     );
+}
+
+#[test]
+fn registry_and_policy_persist_across_reopen() {
+    use veytron_core::{CapabilityId, PrincipalKind};
+    use veytron_runtime::{Decision, PolicyRule, builtin_offers};
+    let dir = std::env::temp_dir().join(format!("veytron-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("veytron.db");
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut store = Store::open(&path).unwrap();
+        let v1 = store.upsert_offer(&builtin_offers()[0]).unwrap();
+        let v2 = store.upsert_offer(&builtin_offers()[1]).unwrap();
+        assert_eq!(v2, v1 + 1);
+        store
+            .set_policy_rule(&PolicyRule {
+                capability_id: CapabilityId::parse("text.trim.generate").unwrap(),
+                principal: PrincipalKind::Agent,
+                decision: Decision::Deny,
+            })
+            .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let registry = store.load_registry().unwrap();
+    assert_eq!(registry.snapshot().offer_count(), 2);
+    let policy = store.load_policy().unwrap();
+    assert_eq!(policy.rules().len(), 1);
+    assert_eq!(policy.rules()[0].decision, Decision::Deny);
+    let _ = std::fs::remove_dir_all(&dir);
 }
