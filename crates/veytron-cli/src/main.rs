@@ -69,6 +69,47 @@ enum Command {
         #[command(subcommand)]
         action: BudgetAction,
     },
+    /// Side-by-side update and rollback of the installed binary.
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateAction {
+    /// Show installed versions, pointer, sequence and floor.
+    Status {
+        /// Install root (default: <data-dir>/install).
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Verify TUF-lite metadata, install side by side, flip the
+    /// pointer and self-test (automatic rollback on failure).
+    Install {
+        /// Artifact binary to install.
+        #[arg(long)]
+        artifact: PathBuf,
+        /// Update metadata JSON file.
+        #[arg(long)]
+        metadata: PathBuf,
+        /// Pinned signer identity (repeatable).
+        #[arg(long = "signer")]
+        signers: Vec<String>,
+        /// Install root (default: <data-dir>/install).
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Flip the pointer back to the previous version.
+    Rollback {
+        /// Accept restoring the pre-migration backup (data written
+        /// since a contract migration would be lost).
+        #[arg(long)]
+        accept_backup_restore: bool,
+        /// Install root (default: <data-dir>/install).
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -474,6 +515,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Agent { action } => run_agent(&paths, action).await?,
         Command::Model { action } => run_model(&paths, action)?,
         Command::Budget { action } => run_budget(&paths, &action)?,
+        Command::Update { action } => run_update(&paths, &action)?,
         Command::Schedule { action } => run_schedule(&paths, action).await?,
         Command::Workflow { action } => run_workflow(&paths, action).await?,
         Command::Policy { action } => match action {
@@ -1117,6 +1159,58 @@ fn run_budget(paths: &DaemonPaths, action: &BudgetAction) -> anyhow::Result<()> 
                     }).collect::<Vec<_>>(),
                 }))?
             );
+        }
+    }
+    Ok(())
+}
+
+fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> {
+    use veytron_cli::update;
+    let root_of = |root: &Option<PathBuf>| {
+        root.clone()
+            .unwrap_or_else(|| paths.data_dir.join("install"))
+    };
+    match action {
+        UpdateAction::Status { root } => {
+            let root = root_of(root);
+            match update::read_state(&root)? {
+                Some(state) => println!("{}", serde_json::to_string_pretty(&state)?),
+                None => println!("no version installed under {}", root.display()),
+            }
+        }
+        UpdateAction::Install {
+            artifact,
+            metadata,
+            signers,
+            root,
+        } => {
+            let metadata: update::UpdateMetadata =
+                serde_json::from_str(&std::fs::read_to_string(metadata)?)?;
+            let pinned: Vec<&str> = signers.iter().map(String::as_str).collect();
+            let now_unix = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            )?;
+            let report =
+                update::install_update(&root_of(root), artifact, &metadata, &pinned, now_unix)?;
+            for line in &report.log {
+                println!("{line}");
+            }
+            println!("active version: {}", report.state.current);
+        }
+        UpdateAction::Rollback {
+            accept_backup_restore,
+            root,
+        } => {
+            std::fs::create_dir_all(&paths.data_dir)?;
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let db_schema = store.schema_version()?;
+            let report = update::rollback(&root_of(root), db_schema, *accept_backup_restore)?;
+            for line in &report.log {
+                println!("{line}");
+            }
+            println!("active version: {}", report.state.current);
         }
     }
     Ok(())

@@ -25,6 +25,7 @@ pub mod mcp_host;
 pub mod model_http;
 pub mod providers;
 pub mod store;
+pub mod update;
 
 /// Native protocol versions this build speaks (from `veytron-sdk`).
 pub const PROTOCOL_VERSIONS: &[&str] = veytron_sdk::PROTOCOL_VERSIONS;
