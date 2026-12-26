@@ -167,11 +167,58 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
         "veytron daemon ready"
     );
 
+    // Scheduler + workflow recovery: resume incomplete runs, then tick
+    // when the next occurrence is due, on a 30 s clock-check wake, or
+    // immediately when a wall/monotonic jump shows sleep/wake. Idle
+    // CPU budget: no polling loop beyond the stop-file check.
+    let automation = match crate::automation::Automation::open(
+        &paths.db(),
+        None,
+        std::sync::Arc::new(veytron_runtime::DenyApprover),
+    ) {
+        Ok(automation) => Some(automation),
+        Err(error) => {
+            tracing::error!(%error, "automation unavailable; scheduler not running");
+            None
+        }
+    };
+    if let Some(automation) = &automation {
+        let resumed = automation.resume_incomplete().await;
+        if resumed > 0 {
+            tracing::info!(resumed, "resumed incomplete workflow runs");
+        }
+        let _ = automation.reconcile_occurrences();
+        // Catch up missed occurrences from downtime right away.
+        automation.tick(now_unix_ms()).await;
+    }
+    let mono_start = std::time::Instant::now();
+    let mut last_wall_ms = now_unix_ms();
+    let mut last_mono_ms = 0_i64;
+    let mut last_tick = std::time::Instant::now();
     loop {
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(200)) => {
                 if paths.stop_file().exists() {
                     break;
+                }
+                if let Some(automation) = &automation {
+                    let wall_ms = now_unix_ms();
+                    let mono_ms = i64::try_from(mono_start.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    let jumped = veytron_runtime::clock_jump_ms(
+                        last_wall_ms, last_mono_ms, wall_ms, mono_ms, 2_000,
+                    );
+                    last_wall_ms = wall_ms;
+                    last_mono_ms = mono_ms;
+                    let due = automation
+                        .next_wake_ms()
+                        .is_some_and(|next| next <= wall_ms);
+                    if jumped.is_some() || due || last_tick.elapsed() >= Duration::from_secs(30) {
+                        if let Some(jump) = jumped {
+                            tracing::info!(jump_ms = jump, "clock jump detected; applying missed-run policies");
+                        }
+                        automation.tick(wall_ms).await;
+                        last_tick = std::time::Instant::now();
+                    }
                 }
             }
             _ = tokio::signal::ctrl_c() => break,

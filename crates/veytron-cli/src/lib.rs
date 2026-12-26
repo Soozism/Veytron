@@ -5,11 +5,14 @@
 
 pub mod activity;
 pub mod app;
+pub mod automation;
+pub mod automation_store;
 pub mod daemon;
 pub mod egress;
 pub mod events;
 pub mod host;
 pub mod mcp_host;
+pub mod providers;
 pub mod store;
 
 /// Native protocol versions this build speaks (from `veytron-sdk`).

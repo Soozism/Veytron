@@ -44,7 +44,7 @@ pub enum AppError {
 /// Shared store handle for journal/audit sinks.
 pub type SharedStore = Arc<Mutex<Store>>;
 
-struct StoreJournal(SharedStore);
+pub(crate) struct StoreJournal(pub SharedStore);
 impl JournalSink for StoreJournal {
     fn record_intent(&self, intent: &IntentEntry<'_>) -> Result<(), String> {
         let chain_json = serde_json::to_string(&intent.request.chain.principals)
@@ -68,6 +68,7 @@ impl JournalSink for StoreJournal {
                 resolution_json: Some(intent.resolution_json),
                 policy_decision: Some(intent.policy_decision.as_str()),
                 principal_chain_json: Some(&chain_json),
+                idempotency_key: intent.idempotency_key,
             })
             .map_err(|e| e.to_string())
     }
@@ -89,7 +90,7 @@ impl JournalSink for StoreJournal {
     }
 }
 
-struct StoreAudit(SharedStore);
+pub(crate) struct StoreAudit(pub SharedStore);
 impl AuditSink for StoreAudit {
     fn record(&self, kind: &str, correlation_id: &str, detail_json: &str) -> Result<(), String> {
         let mut store = self
@@ -103,16 +104,43 @@ impl AuditSink for StoreAudit {
     }
 }
 
-struct BuiltinHandler;
-impl ProviderHandler for BuiltinHandler {
+/// Routes invocations by provider: built-ins, first-party local
+/// providers, and connected MCP sessions. One executor pipeline for all.
+pub(crate) struct RuntimeHandler {
+    pub store: SharedStore,
+    pub host: Option<Arc<crate::mcp_host::McpHost>>,
+}
+
+impl ProviderHandler for RuntimeHandler {
     fn invoke<'a>(
         &'a self,
         offer: &'a ProviderOffer,
         input: Value,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
-        let id = offer.descriptor.id.clone();
-        Box::pin(async move { invoke_builtin(&id, &input).map_err(ProviderError::from) })
+        if offer.provider_id.as_str() == veytron_runtime::BUILTIN_PROVIDER_ID {
+            let id = offer.descriptor.id.clone();
+            return Box::pin(
+                async move { invoke_builtin(&id, &input).map_err(ProviderError::from) },
+            );
+        }
+        if offer.provider_id.as_str() == crate::providers::LOCAL_PROVIDER_ID {
+            let id = offer.descriptor.id.clone();
+            let store = Arc::clone(&self.store);
+            return Box::pin(async move {
+                let guard = store
+                    .lock()
+                    .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?;
+                crate::providers::invoke_local(Some(&guard), &id, &input)
+                    .map_err(ProviderError::from)
+            });
+        }
+        match &self.host {
+            Some(host) => ProviderHandler::invoke(&**host, offer, input, cancel),
+            None => {
+                Box::pin(async { Err(ProviderError::kind_only(ErrorKind::ProviderUnavailable)) })
+            }
+        }
     }
 }
 
@@ -142,7 +170,7 @@ impl Approver for TtyApprover {
 }
 
 /// Opens the store, registers built-ins (write-through) and loads policy.
-fn open_app(
+pub(crate) fn open_app(
     db_path: &Path,
 ) -> Result<(SharedStore, veytron_runtime::Registry, PolicyEngine), AppError> {
     if let Some(parent) = db_path.parent() {
@@ -152,7 +180,10 @@ fn open_app(
     let mut store = Store::open(db_path)?;
     let existing = store.load_registry()?;
     let snapshot = existing.snapshot();
-    for offer in builtin_offers() {
+    for offer in builtin_offers()
+        .into_iter()
+        .chain(crate::providers::local_offers())
+    {
         let present = snapshot
             .offers_for(&offer.descriptor.id)
             .iter()
@@ -199,7 +230,10 @@ pub async fn capability_run(
         Arc::new(DenyApprover)
     };
     let executor = Executor::new(
-        Arc::new(BuiltinHandler),
+        Arc::new(RuntimeHandler {
+            store: Arc::clone(&store),
+            host: None,
+        }),
         Arc::new(StoreJournal(Arc::clone(&store))),
         Arc::new(StoreAudit(store)),
         approver,
@@ -405,27 +439,6 @@ impl veytron_runtime::mcp::ElicitationHandler for TtyElicitation {
     }
 }
 
-struct RoutingHandler {
-    host: Arc<crate::mcp_host::McpHost>,
-}
-
-impl ProviderHandler for RoutingHandler {
-    fn invoke<'a>(
-        &'a self,
-        offer: &'a ProviderOffer,
-        input: Value,
-        cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
-        if offer.provider_id.as_str() == veytron_runtime::BUILTIN_PROVIDER_ID {
-            let id = offer.descriptor.id.clone();
-            return Box::pin(
-                async move { invoke_builtin(&id, &input).map_err(ProviderError::from) },
-            );
-        }
-        ProviderHandler::invoke(&*self.host, offer, input, cancel)
-    }
-}
-
 /// One ad-hoc MCP server invocation from the CLI: confirm command,
 /// sandboxed discovery, register offers beside the built-ins, then run
 /// one capability (or only discover when `capability_id` is `None`)
@@ -506,8 +519,9 @@ pub async fn mcp_run(
                 Arc::new(DenyApprover)
             };
             let executor = Executor::new(
-                Arc::new(RoutingHandler {
-                    host: Arc::clone(&host),
+                Arc::new(RuntimeHandler {
+                    store: Arc::clone(&store),
+                    host: Some(Arc::clone(&host)),
                 }),
                 Arc::new(StoreJournal(Arc::clone(&store))),
                 Arc::new(StoreAudit(store)),

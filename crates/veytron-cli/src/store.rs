@@ -61,6 +61,91 @@ pub enum StoreError {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        4,
+        "ALTER TABLE execution_journal ADD COLUMN idempotency_key TEXT;
+        CREATE INDEX idx_journal_idempotency ON execution_journal(idempotency_key);
+        CREATE TABLE schedules (
+            schedule_id TEXT PRIMARY KEY,
+            definition_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            next_fire_at_ms INTEGER,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE TABLE schedule_occurrences (
+            occurrence_id TEXT PRIMARY KEY,
+            schedule_id TEXT NOT NULL,
+            scheduled_at_ms INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            missed INTEGER NOT NULL DEFAULT 0,
+            dst_mark TEXT,
+            jitter_ms INTEGER NOT NULL DEFAULT 0,
+            detail TEXT,
+            created_at_ms INTEGER NOT NULL,
+            finished_at_ms INTEGER,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX idx_occurrences_schedule ON schedule_occurrences(schedule_id, scheduled_at_ms);
+        CREATE TABLE workflows (
+            workflow_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            registered_json TEXT NOT NULL,
+            registered_at_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (workflow_id, version)
+        );
+        CREATE TABLE workflow_drafts (
+            draft_id TEXT PRIMARY KEY,
+            draft_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE TABLE workflow_runs (
+            run_id TEXT PRIMARY KEY,
+            correlation_id TEXT NOT NULL,
+            workflow_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            run_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            trigger_source TEXT NOT NULL,
+            occurrence_id TEXT UNIQUE,
+            schedule_id TEXT,
+            model_cost_micros INTEGER NOT NULL DEFAULT 0,
+            started_at_ms INTEGER NOT NULL,
+            finished_at_ms INTEGER,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX idx_runs_state ON workflow_runs(state);
+        CREATE TABLE workflow_steps (
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            step_json TEXT NOT NULL,
+            output_blob BLOB,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            PRIMARY KEY (run_id, step_id)
+        );
+        CREATE TABLE agent_queue (
+            occurrence_id TEXT PRIMARY KEY,
+            schedule_id TEXT NOT NULL,
+            task TEXT NOT NULL,
+            budget_json TEXT NOT NULL,
+            fallback_agent_id TEXT,
+            status TEXT NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );",
+    ),
+    (
         3,
         "CREATE TABLE events (
             event_id TEXT PRIMARY KEY,
@@ -466,9 +551,9 @@ impl Store {
                 principal_id, trigger_source, input_hash, state,
                 created_at_unix_ms, owner_id, device_id, provider_id,
                 registry_version, resolution_json, policy_decision,
-                principal_chain_json)
+                principal_chain_json, idempotency_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'intent', ?8, ?9, ?10,
-                     ?11, ?12, ?13, ?14, ?15)",
+                     ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 record.execution_id,
                 record.correlation_id,
@@ -485,6 +570,7 @@ impl Store {
                 record.resolution_json,
                 record.policy_decision,
                 record.principal_chain_json,
+                record.idempotency_key,
             ],
         )?;
         Ok(())
@@ -698,6 +784,8 @@ pub struct IntentRecord<'a> {
     pub policy_decision: Option<&'a str>,
     /// Serialized principal chain.
     pub principal_chain_json: Option<&'a str>,
+    /// Idempotency key of the invocation, when present.
+    pub idempotency_key: Option<&'a str>,
 }
 
 fn principal_kind_name(kind: PrincipalKind) -> &'static str {

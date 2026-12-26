@@ -16,6 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 hex.workspace = true
+jiff.workspace = true
 tokio.workspace = true
 semver.workspace = true
 rmcp.workspace = true
