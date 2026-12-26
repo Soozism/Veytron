@@ -215,6 +215,21 @@ impl From<ErrorKind> for ProviderError {
     }
 }
 
+/// Authenticated invocation context handed to a provider handler.
+/// Built by the executor from the request; a provider can never claim
+/// a different principal or chain than the one recorded here.
+#[derive(Debug, Clone)]
+pub struct InvokeContext {
+    /// Authenticated direct caller.
+    pub principal: Principal,
+    /// Full chain from the user to the caller.
+    pub chain: PrincipalChain,
+    /// Correlation id of the whole chain.
+    pub correlation_id: String,
+    /// What started the invocation.
+    pub trigger: TriggerSource,
+}
+
 /// Dispatches one invocation to a provider (built-in, process host, MCP).
 pub trait ProviderHandler: Send + Sync {
     /// Invokes the offer; must observe `cancel` cooperatively.
@@ -222,6 +237,7 @@ pub trait ProviderHandler: Send + Sync {
         &'a self,
         offer: &'a ProviderOffer,
         input: Value,
+        context: InvokeContext,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>>;
 }
@@ -583,9 +599,16 @@ where
             TimedOut,
         }
         let handler_cancel = CancellationToken::new();
+        let context = InvokeContext {
+            principal: request.principal.clone(),
+            chain: request.chain.clone(),
+            correlation_id: request.correlation_id.clone(),
+            trigger: request.trigger,
+        };
         let mut invocation = Box::pin(self.handler.invoke(
             offer,
             request.input.clone(),
+            context,
             handler_cancel.clone(),
         ));
         let end = tokio::select! {

@@ -54,6 +54,120 @@ enum Command {
         #[command(subcommand)]
         action: WorkflowAction,
     },
+    /// Manage registered agents and main-agent designation.
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+    /// Manage llm.chat model providers and routing.
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
+    },
+    /// Show model token/cost accounting per principal chain.
+    Budget {
+        #[command(subcommand)]
+        action: BudgetAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentAction {
+    /// List registered agents and the current designation.
+    List,
+    /// Register an agent from a manifest JSON file (interactive +
+    /// confirm; registration never designates it as main).
+    Add {
+        /// Agent manifest JSON file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Confirm registration after reviewing the manifest.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove a registered agent (interactive + confirm).
+    Remove {
+        /// Agent id.
+        agent_id: String,
+        /// Confirm removal.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Designate the main agent (interactive + OS re-authentication;
+    /// refused honestly when re-auth is unavailable).
+    Designate {
+        /// Agent id, or `none` to clear the designation.
+        agent_id: String,
+        /// Fallback agent id, or `none` to clear the fallback.
+        #[arg(long)]
+        fallback: Option<String>,
+    },
+    /// Run the designated main agent (or a named agent) on a task.
+    Run {
+        /// Task instruction.
+        task: String,
+        /// Agent id (default: designated main agent).
+        #[arg(long)]
+        agent: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelAction {
+    /// List model providers and models (never keys).
+    List,
+    /// Register a model provider from a config JSON file; the API key
+    /// is read from the terminal and stored only in the OS keychain.
+    Add {
+        /// Provider config JSON file (no key material).
+        #[arg(long)]
+        file: PathBuf,
+        /// Read the API key from the terminal into the OS keychain.
+        #[arg(long)]
+        key_from_terminal: bool,
+        /// Confirm registration.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove a model provider and its keychain entry.
+    Remove {
+        /// Provider id.
+        provider_id: String,
+        /// Confirm removal.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Routing inspection (`model route test`).
+    Route {
+        /// Route subcommand.
+        #[command(subcommand)]
+        action: RouteAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteAction {
+    /// Dry-run deterministic routing without sending any context.
+    Test {
+        /// Require a local provider.
+        #[arg(long)]
+        local_only: bool,
+        /// Treat the (unsent) context as sensitive.
+        #[arg(long)]
+        sensitive: bool,
+        /// Pinned provider id.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Pinned model name.
+        #[arg(long)]
+        model: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BudgetAction {
+    /// Show recent model usage and totals per principal chain.
+    Show,
 }
 
 #[derive(Debug, Subcommand)]
@@ -230,6 +344,10 @@ enum McpAction {
         /// Read-only filesystem grant (repeatable).
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
+        /// Allow MCP sampling via llm.chat with this output-token cap
+        /// (default: sampling denied).
+        #[arg(long)]
+        sampling_max_tokens: Option<u32>,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -250,6 +368,10 @@ enum McpAction {
         /// Read-only filesystem grant (repeatable).
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
+        /// Allow MCP sampling via llm.chat with this output-token cap
+        /// (default: sampling denied).
+        #[arg(long)]
+        sampling_max_tokens: Option<u32>,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -349,6 +471,9 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Mcp { action } => run_mcp(&paths, action).await?,
+        Command::Agent { action } => run_agent(&paths, action).await?,
+        Command::Model { action } => run_model(&paths, action)?,
+        Command::Budget { action } => run_budget(&paths, &action)?,
         Command::Schedule { action } => run_schedule(&paths, action).await?,
         Command::Workflow { action } => run_workflow(&paths, action).await?,
         Command::Policy { action } => match action {
@@ -413,6 +538,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             server_id,
             schemes,
             path_grants,
+            sampling_max_tokens,
             argv,
         } => {
             let output = veytron_cli::app::mcp_run(
@@ -424,6 +550,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 path_grants,
                 None,
                 serde_json::json!({}),
+                sampling_max_tokens,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -434,6 +561,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             server_id,
             schemes,
             path_grants,
+            sampling_max_tokens,
             argv,
         } => {
             let input: serde_json::Value = serde_json::from_str(&input)?;
@@ -446,6 +574,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 path_grants,
                 Some(&capability_id),
                 input,
+                sampling_max_tokens,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -655,9 +784,9 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             );
         }
         WorkflowAction::Draft { instruction, edit } => {
-            // No llm.chat provider is configured yet: authoring reports
-            // a clear unavailable error and deterministic workflows keep
-            // running. The injected interface lands with the model group.
+            // Real authoring path: designated main agent, else direct
+            // llm.chat, else model_unavailable (deterministic
+            // workflows keep running either way).
             let service = automation.authoring(None);
             let base = match &edit {
                 Some(workflow_id) => Some(automation.load_workflow(workflow_id, None)?),
@@ -732,6 +861,262 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .reject_draft(&draft_id, true)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             println!("draft {draft_id} rejected");
+        }
+    }
+    Ok(())
+}
+
+fn open_agents(
+    paths: &DaemonPaths,
+) -> anyhow::Result<(
+    std::sync::Arc<veytron_cli::agent_host::AgentService>,
+    veytron_runtime::RegistrySnapshot,
+    veytron_runtime::PolicyEngine,
+    veytron_cli::app::SharedStore,
+)> {
+    let automation = automation(paths)?;
+    Ok((
+        automation.agents(),
+        automation.snapshot().clone(),
+        automation.policy().clone(),
+        automation.store(),
+    ))
+}
+
+async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<()> {
+    let (agents, snapshot, policy, store) = open_agents(paths)?;
+    match action {
+        AgentAction::List => {
+            let registry = agents.registry()?;
+            let designation = registry.designation();
+            let list: Vec<_> = registry
+                .list()
+                .iter()
+                .map(|manifest| {
+                    serde_json::json!({
+                        "id": manifest.id,
+                        "display_name": manifest.display_name,
+                        "kind": format!("{:?}", manifest.kind),
+                        "enabled": manifest.enabled,
+                        "main": designation.main_agent_id.as_deref() == Some(manifest.id.as_str()),
+                        "fallback": designation.fallback_agent_id.as_deref() == Some(manifest.id.as_str()),
+                        "model_binding": manifest.model_binding,
+                        "allowed_capabilities": manifest.allowed_capabilities,
+                        "allowed_delegatees": manifest.allowed_delegatees,
+                        "budget": manifest.budget,
+                        "locality_pin": manifest.effective_locality().as_str(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "agents": list,
+                    "main_agent_id": designation.main_agent_id,
+                    "fallback_agent_id": designation.fallback_agent_id,
+                }))?
+            );
+        }
+        AgentAction::Add { file, confirm } => {
+            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let manifest = veytron_runtime::parse_agent_manifest(&value)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!(
+                "register agent {} ({}) capabilities={:?} delegatees={:?} locality={}",
+                manifest.id,
+                manifest.display_name,
+                manifest.allowed_capabilities,
+                manifest.allowed_delegatees,
+                manifest.effective_locality().as_str()
+            );
+            agents.add_agent(&manifest, interactive(), confirm)?;
+            println!(
+                "registered agent {} (not designated main; designation is a separate user act)",
+                manifest.id
+            );
+        }
+        AgentAction::Remove { agent_id, confirm } => {
+            agents.remove_agent(&agent_id, interactive(), confirm)?;
+            println!("removed agent {agent_id}");
+        }
+        AgentAction::Designate { agent_id, fallback } => {
+            let main = (agent_id != "none").then_some(agent_id.as_str());
+            let fallback = fallback
+                .as_deref()
+                .map(|value| (value != "none").then_some(value));
+            let designation = agents.designate(
+                &veytron_core::Principal::user(),
+                interactive(),
+                main,
+                fallback,
+            )?;
+            println!(
+                "designation updated: main={:?} fallback={:?} (auth: {:?})",
+                designation.main_agent_id, designation.fallback_agent_id, designation.auth_method
+            );
+        }
+        AgentAction::Run { task, agent } => {
+            let approver: std::sync::Arc<dyn veytron_runtime::Approver> = if interactive() {
+                std::sync::Arc::new(veytron_cli::app::TtyApprover)
+            } else {
+                std::sync::Arc::new(veytron_runtime::DenyApprover)
+            };
+            let _executor = veytron_cli::app::make_executor(
+                &store,
+                None,
+                Some(std::sync::Arc::clone(&agents)),
+                approver,
+                snapshot,
+                policy,
+            );
+            let output = match agent {
+                Some(agent_id) => {
+                    agents
+                        .run_agent_as_user(
+                            &agent_id,
+                            &task,
+                            None,
+                            veytron_core::DataClassification::Personal,
+                        )
+                        .await?
+                }
+                None => {
+                    agents
+                        .run_main(&task, None, veytron_core::DataClassification::Personal)
+                        .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+    }
+    Ok(())
+}
+
+fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
+    let (agents, _snapshot, _policy, _store) = open_agents(paths)?;
+    match action {
+        ModelAction::List => {
+            let providers: Vec<_> = agents
+                .providers()?
+                .iter()
+                .map(|provider| {
+                    serde_json::json!({
+                        "id": provider.id,
+                        "kind": format!("{:?}", provider.kind),
+                        "base_url": provider.base_url,
+                        "locality": provider.locality.as_str(),
+                        "enabled": provider.enabled,
+                        "secret_backend": agents.secret_backend(),
+                        "models": provider.models,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&providers)?);
+        }
+        ModelAction::Add {
+            file,
+            key_from_terminal,
+            confirm,
+        } => {
+            let config: veytron_runtime::ModelProviderConfig =
+                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let key = if key_from_terminal {
+                if !interactive() {
+                    anyhow::bail!("API key entry requires an interactive terminal");
+                }
+                eprint!(
+                    "API key for provider {} (stored only in {}): ",
+                    config.id,
+                    agents.secret_backend()
+                );
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                let trimmed = line.trim().to_owned();
+                if trimmed.is_empty() {
+                    anyhow::bail!("empty API key");
+                }
+                Some(veytron_runtime::SecretValue::new(trimmed.into_bytes()))
+            } else {
+                None
+            };
+            agents.add_model_provider(&config, key.as_ref(), interactive(), confirm)?;
+            println!(
+                "registered model provider {} ({})",
+                config.id,
+                config.locality.as_str()
+            );
+        }
+        ModelAction::Remove {
+            provider_id,
+            confirm,
+        } => {
+            agents.remove_model_provider(&provider_id, interactive(), confirm)?;
+            println!("removed model provider {provider_id} and its keychain entry");
+        }
+        ModelAction::Route {
+            action:
+                RouteAction::Test {
+                    local_only,
+                    sensitive,
+                    provider,
+                    model,
+                },
+        } => {
+            let request = veytron_runtime::ChatRequest {
+                messages: vec![veytron_runtime::ChatMessage::user("route test")],
+                tools: Vec::new(),
+                provider_id: provider,
+                model,
+                locality_pin: if local_only {
+                    veytron_runtime::LocalityPin::LocalOnly
+                } else {
+                    veytron_runtime::LocalityPin::Any
+                },
+                classification: if sensitive {
+                    veytron_core::DataClassification::Sensitive
+                } else {
+                    veytron_core::DataClassification::Personal
+                },
+                max_output_tokens: 16,
+                min_context_window_tokens: 0,
+                stream: false,
+                max_cost_micros: None,
+            };
+            let decision = agents.route_test(&request)?;
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+    }
+    Ok(())
+}
+
+fn run_budget(paths: &DaemonPaths, action: &BudgetAction) -> anyhow::Result<()> {
+    let (agents, _snapshot, _policy, _store) = open_agents(paths)?;
+    match action {
+        BudgetAction::Show => {
+            let usage = agents.model_usage(100)?;
+            let mut totals: std::collections::BTreeMap<String, (u64, u64, u64)> =
+                std::collections::BTreeMap::new();
+            for record in &usage {
+                let chain = record.principal_chain.join(" -> ");
+                let entry = totals.entry(chain).or_default();
+                entry.0 += record.input_tokens;
+                entry.1 += record.output_tokens;
+                entry.2 += record.cost_micros;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "recent": usage,
+                    "totals_by_principal_chain": totals.iter().map(|(chain, (input, output, cost))| {
+                        serde_json::json!({
+                            "chain": chain,
+                            "input_tokens": input,
+                            "output_tokens": output,
+                            "cost_micros": cost,
+                        })
+                    }).collect::<Vec<_>>(),
+                }))?
+            );
         }
     }
     Ok(())

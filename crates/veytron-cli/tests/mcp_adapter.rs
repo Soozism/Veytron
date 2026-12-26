@@ -174,10 +174,11 @@ impl veytron_runtime::ProviderHandler for HostHandler {
         &'a self,
         offer: &'a veytron_runtime::ProviderOffer,
         input: Value,
+        context: veytron_runtime::InvokeContext,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, veytron_runtime::ProviderError>> + Send + 'a>>
     {
-        veytron_runtime::ProviderHandler::invoke(&*self.0, offer, input, cancel)
+        veytron_runtime::ProviderHandler::invoke(&*self.0, offer, input, context, cancel)
     }
 }
 
@@ -875,6 +876,12 @@ async fn list_changed_refresh_descriptor_hash_and_downgrade_voiding() {
         &*harness.host,
         &stale_offer,
         json!({"text": "x"}),
+        veytron_runtime::InvokeContext {
+            principal: veytron_core::Principal::user(),
+            chain: veytron_core::PrincipalChain::root(),
+            correlation_id: "test".into(),
+            trigger: veytron_core::TriggerSource::Manual,
+        },
         CancellationToken::new(),
     )
     .await

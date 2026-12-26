@@ -262,6 +262,7 @@ impl ProviderHandler for McpHost {
         &'a self,
         offer: &'a ProviderOffer,
         input: Value,
+        _context: veytron_runtime::InvokeContext,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let session = self.session(offer.provider_id.as_str());
