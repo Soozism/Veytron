@@ -21,10 +21,27 @@ use veytron_cli::mcp_host::{CommandConfirmer, McpHost, McpServerSpec};
 #[cfg(target_os = "linux")]
 use veytron_runtime::mcp::{McpCallbacks, McpServerConfig};
 use veytron_runtime::{
-    AgentBudget, AuthoringError, DenyApprover, DstFoldPolicy, DstGapPolicy, LlmChat,
-    LlmChatRequest, LlmChatResponse, MissedPolicy, OnUnavailable, OverlapPolicy, Registry,
-    RunState, Schedule, ScheduleKind, ScheduleState, ScheduleTarget, verify_chain,
+    AgentBudget, AgentError, AuthoringError, DenyApprover, DstFoldPolicy, DstGapPolicy, LlmChat,
+    LlmChatRequest, LlmChatResponse, MissedPolicy, OnUnavailable, OverlapPolicy, ReauthProof,
+    Reauthenticator, Registry, RunState, Schedule, ScheduleKind, ScheduleState, ScheduleTarget,
+    verify_chain,
 };
+
+/// Workflow registration is OS re-auth gated; tests inject a fake
+/// provider that verifies, standing in for Windows Hello / polkit.
+struct FakeReauth;
+impl Reauthenticator for FakeReauth {
+    fn method_name(&self) -> &'static str {
+        "fake_os_reauth"
+    }
+
+    fn reauthenticate(&self, _reason: &str) -> Result<ReauthProof, AgentError> {
+        Ok(ReauthProof {
+            method: "fake_os_reauth".into(),
+            verified_at_ms: 1,
+        })
+    }
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -68,8 +85,10 @@ fn seed_sessions(automation: &Automation, date: &str) {
 }
 
 fn open_automation(dir: &std::path::Path) -> Automation {
-    Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover))
-        .expect("automation opens")
+    let mut automation = Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover))
+        .expect("automation opens");
+    automation.set_reauth(Arc::new(FakeReauth));
+    automation
 }
 
 #[tokio::test]
@@ -273,13 +292,14 @@ async fn daily_report_with_mcp_step_through_policy() {
         let guard = store.lock().unwrap();
         guard.load_policy().unwrap()
     };
-    let automation = Automation::from_parts(
+    let mut automation = Automation::from_parts(
         store,
         registry.lock().unwrap().snapshot(),
         policy,
         Some(Arc::clone(&host)),
         Arc::new(DenyApprover),
     );
+    automation.set_reauth(Arc::new(FakeReauth));
     automation
         .register_workflow(
             daily_report_definition(
@@ -427,15 +447,7 @@ async fn authored_draft_cannot_schedule_until_approved_then_runs() {
     );
     // Approval registers it; scheduling and unattended execution work,
     // with no model call in the execution path.
-    service
-        .approve_draft(
-            "draft-1",
-            true,
-            automation.snapshot(),
-            automation.policy(),
-            2000,
-        )
-        .expect("approve");
+    automation.approve_draft("draft-1", true).expect("approve");
     automation
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),

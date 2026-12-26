@@ -16,11 +16,12 @@ use veytron_core::{
     CapabilityId, ErrorKind, Idempotency, Principal, PrincipalChain, PrincipalKind, TriggerSource,
 };
 use veytron_runtime::{
-    Approver, AuthoringService, CancellationToken, DenyApprover, EventWaiter, Executor, LlmChat,
-    Occurrence, OnUnavailable, OverlapDecision, PolicyEngine, RegisteredWorkflow, RegistrySnapshot,
-    RunRecord, RunState, Schedule, ScheduleKind, ScheduleState, ScheduleTarget, StepFailure,
-    StepInvocation, StepOutput, StepRunner, SystemClock, WorkflowDefinition, WorkflowEngine,
-    WorkflowError, local_date, overlap_decision, plan_missed, validate_definition,
+    Approver, AuthoringService, CancellationToken, DenyApprover, DraftState, EventWaiter, Executor,
+    LlmChat, Occurrence, OnUnavailable, OverlapDecision, PolicyEngine, Reauthenticator,
+    RegisteredWorkflow, RegistrySnapshot, RunRecord, RunState, Schedule, ScheduleKind,
+    ScheduleState, ScheduleTarget, StepFailure, StepInvocation, StepOutput, StepRunner,
+    SystemClock, WorkflowDefinition, WorkflowEngine, WorkflowError, local_date, overlap_decision,
+    plan_missed, validate_definition,
 };
 
 use crate::app::{
@@ -197,6 +198,7 @@ pub struct Automation {
     host: Option<Arc<McpHost>>,
     approver: Arc<dyn Approver>,
     agents: Arc<crate::agent_host::AgentService>,
+    reauth: Arc<dyn Reauthenticator>,
 }
 
 impl Automation {
@@ -239,6 +241,7 @@ impl Automation {
             host,
             approver,
             agents,
+            reauth: Arc::new(crate::reauth::OsReauthenticator::new()),
         }
     }
 
@@ -252,6 +255,29 @@ impl Automation {
     /// a fake re-authenticator).
     pub fn set_agents(&mut self, agents: Arc<crate::agent_host::AgentService>) {
         self.agents = agents;
+    }
+
+    /// Replaces the OS re-authenticator gating workflow registration
+    /// and draft approval (tests inject a fake provider).
+    pub fn set_reauth(&mut self, reauth: Arc<dyn Reauthenticator>) {
+        self.reauth = reauth;
+    }
+
+    /// Runs audited OS re-authentication for one grant, mapping
+    /// refusal to an application error that persists nothing.
+    fn reauthenticate(&self, correlation_id: &str, reason: &str) -> Result<String, AppError> {
+        let audited = crate::reauth::AuditedReauthenticator::new(
+            Arc::clone(&self.reauth),
+            Arc::clone(&self.store),
+            correlation_id,
+        );
+        audited
+            .reauthenticate(reason)
+            .map(|proof| proof.method)
+            .map_err(|error| AppError::Execution {
+                kind: error.kind(),
+                message: error.to_string(),
+            })
     }
 
     /// Reloads registry offers and policy from the store, e.g. after
@@ -352,12 +378,15 @@ impl Automation {
     }
 
     /// Validates and registers a workflow definition. Registration is
-    /// an interactive user act: `interactive` must be true, and the
-    /// approved sensitive scope is derived and stored with the version.
+    /// an interactive user act granting unattended execution scope:
+    /// `interactive` must be true and OS re-authentication must
+    /// succeed, after validation and before anything is persisted.
+    /// The approved sensitive scope is derived and stored with the
+    /// version.
     ///
     /// # Errors
-    /// [`AppError`] on validation, non-interactive registration, or a
-    /// duplicate version.
+    /// [`AppError`] on validation, non-interactive registration,
+    /// refused re-authentication, or a duplicate version.
     pub fn register_workflow(
         &self,
         definition: WorkflowDefinition,
@@ -375,6 +404,13 @@ impl Automation {
             TriggerSource::Schedule,
         )
         .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let auth_method = self.reauthenticate(
+            &definition.id,
+            &format!(
+                "register workflow {} version {}",
+                definition.id, definition.version
+            ),
+        )?;
         let registered = RegisteredWorkflow {
             definition,
             approved_scope: scope,
@@ -396,6 +432,76 @@ impl Automation {
                 "non_deterministic": registered.definition.non_deterministic(),
                 "scope_steps": registered.approved_scope.steps.len(),
                 "channel": "interactive_cli",
+                "auth_method": auth_method,
+            }),
+        );
+        Ok(registered)
+    }
+
+    /// Approves a pending workflow draft and registers it. Draft
+    /// approval grants the same unattended scope as direct
+    /// registration, so it is gated identically: interactive channel
+    /// plus successful OS re-authentication, checked after the draft
+    /// is known pending and before registration. Refusal leaves the
+    /// draft pending and registers nothing.
+    ///
+    /// # Errors
+    /// [`AppError`] on non-interactive approval, unknown or
+    /// non-pending draft, refused re-authentication, or validation
+    /// failure at approval time.
+    pub fn approve_draft(
+        &self,
+        draft_id: &str,
+        interactive: bool,
+    ) -> Result<RegisteredWorkflow, AppError> {
+        if !interactive {
+            return Err(AppError::InvalidInput(
+                "draft approval requires an interactive user channel".to_owned(),
+            ));
+        }
+        {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+            let draft = guard
+                .load_draft(draft_id)?
+                .ok_or_else(|| AppError::InvalidInput(format!("draft {draft_id} not found")))?;
+            if draft.state != DraftState::PendingApproval {
+                return Err(AppError::InvalidInput(format!(
+                    "draft {draft_id} is {}, not pending approval",
+                    draft.state.as_str()
+                )));
+            }
+            // Validate against current registry/policy before
+            // prompting, so the user is never asked to verify a
+            // grant that approval would then refuse; approval
+            // re-validates again before registering.
+            validate_definition(
+                &draft.definition,
+                &self.snapshot,
+                &self.policy,
+                TriggerSource::Schedule,
+            )
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        }
+        let auth_method =
+            self.reauthenticate(draft_id, &format!("approve workflow draft {draft_id}"))?;
+        let registered = self
+            .authoring(None)
+            .approve_draft(draft_id, true, &self.snapshot, &self.policy, now_unix_ms())
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        self.audit(
+            "workflow_registered",
+            &registered.definition.id,
+            &json!({
+                "workflow_id": registered.definition.id,
+                "version": registered.definition.version.to_string(),
+                "non_deterministic": registered.definition.non_deterministic(),
+                "scope_steps": registered.approved_scope.steps.len(),
+                "channel": "interactive_cli",
+                "auth_method": auth_method,
+                "draft_id": draft_id,
             }),
         );
         Ok(registered)

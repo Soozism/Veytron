@@ -47,3 +47,4 @@ nix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-future.workspace = true

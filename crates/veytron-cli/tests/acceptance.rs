@@ -46,8 +46,9 @@ async fn acceptance_deterministic_no_agent() {
     std::fs::create_dir_all(&reports).unwrap();
     // No agent service is attached and no main agent is designated:
     // deterministic execution must be complete on its own.
-    let automation = Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover))
+    let mut automation = Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover))
         .expect("automation opens");
+    automation.set_reauth(Arc::new(FakeReauth));
 
     let (day_start, _) =
         veytron_runtime::local_date_range_ms("Asia/Tehran", "2026-12-26").expect("date range");

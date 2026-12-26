@@ -36,7 +36,13 @@ MVP blocker, not built here).
   autostart fallback, and the installer prints `veytron doctor` so
   the sandbox level actually available (Landlock baseline, degraded
   primitives named) is labeled honestly, never hidden.
-- The `.deb` installs `/usr/bin/veytron` plus a systemd user unit.
+- The `.deb` installs `/usr/bin/veytron`, a systemd user unit, and the
+  polkit action `org.veytron.reauth` to
+  `/usr/share/polkit-1/actions/` (required for OS re-authentication
+  of security grants on Linux; see `docs/dev/decisions-os-reauth.md`).
+  The per-user tarball ships the same file under `share/`; installing
+  it system-wide needs an admin command, which the installer prints
+  when the action is absent.
 - Archive signing (minisign/TUF-lite metadata) is a release-pipeline
   step with the offline release key; the hashes in `SHA256SUMS` are
   what the update metadata pins. Unsigned local builds are for

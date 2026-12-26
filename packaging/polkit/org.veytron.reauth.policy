@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+        "https://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Veytron OS re-authentication action.
+
+  Install system-wide (polkit reads no per-user action directory):
+    sudo install -m 0644 org.veytron.reauth.policy \
+        /usr/share/polkit-1/actions/org.veytron.reauth.policy
+
+  auth_self requires the requesting user to authenticate as
+  themselves. The _keep variants are deliberately not used: no
+  credential caching, every grant prompts again.
+-->
+<policyconfig>
+  <vendor>Veytron</vendor>
+  <vendor_url>https://github.com/Soozism/Veytron</vendor_url>
+
+  <action id="org.veytron.reauth">
+    <description>Confirm a Veytron security grant</description>
+    <message>Authentication is required to confirm a Veytron security grant (main-agent designation, policy change, or workflow registration).</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

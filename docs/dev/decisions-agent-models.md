@@ -39,14 +39,10 @@ sub-budgets, and wiring workflow authoring plus MCP sampling to real
   (`main_agent_designation_refused`), successes are persisted with
   the audit entry in one transaction
   (`main_agent_designation_changed`, with the auth method).
-- **OS re-auth is fail-closed in this build.** No cross-platform OS
-  re-auth integration exists yet, so the shipped
-  `UnavailableReauthenticator` refuses designation honestly with
-  `permission_denied` instead of faking it with a terminal prompt.
-  The designation path itself (validation, fallback, audit,
-  persistence) is complete and covered with an injected
-  re-authenticator; wiring Windows Hello / Touch ID / polkit is the
-  remaining platform work.
+- **OS re-auth is platform-backed and fail-closed.** The shipped CLI
+  wires `OsReauthenticator` (Windows Hello on Windows, polkit on
+  Linux, honest refusal elsewhere) instead of faking verification
+  with a terminal prompt; see `decisions-os-reauth.md`.
 - **Fallback designation** follows the Baseline docs: the user may
   designate one fallback agent; it serves only when the main agent
   is missing or disabled, is never auto-substituted otherwise, and
@@ -111,10 +107,10 @@ sub-budgets, and wiring workflow authoring plus MCP sampling to real
 
 ## Deviations and limits
 
-- OS re-authentication is not yet integrated per platform (see
-  above); designation therefore cannot succeed in the shipped CLI
-  until that lands. Everything downstream of a successful proof is
-  implemented and tested.
+- OS re-authentication platform limits (Hello-only on Windows,
+  polkit action install on Linux, no macOS integration yet, Windows
+  behavior unverified on real hardware) are recorded in
+  `decisions-os-reauth.md`.
 - External-process agents can be registered but not executed; the
   built-in loop is the only runner, matching the issue scope.
 - Streaming responses are assembled (text, tool calls, usage,

@@ -11,8 +11,8 @@
   the capability contract), not `read`: they read no state. Allowlist:
   `text.trim.generate`, `text.case.generate`, `json.canonical.generate`.
 - Policy changes are interactive-TTY-only with explicit confirmation and
-  audit. OS re-authentication is not yet available cross-platform; it is
-  a known gap to close with the platform security work, not faked here.
+  audit; widening changes (`allow`/`ask`) additionally require OS
+  re-authentication (see `decisions-os-reauth.md`).
 - Capability execution currently runs in the CLI process against the
   daemon store; the pipeline, policy, journal and audit are the same
   ones the daemon IPC channel will use.
