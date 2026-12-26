@@ -1,7 +1,14 @@
 //! Veytron daemon and CLI library. `main.rs` is a thin clap shell over
 //! this crate so integration tests can drive the logic without a process.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+// Windows `AppContainer` confinement is raw Win32 FFI; it is the one
+// module allowed unsafe code, under its own explicit allow, and the
+// workspace lint stays `deny` so nothing else can slip unsafe in
+// without the same deliberate step.
+#[cfg(windows)]
+pub(crate) mod host_windows;
 
 pub mod activity;
 pub mod agent_host;

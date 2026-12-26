@@ -17,6 +17,14 @@
 //! plus rlimits and then `exec`s the provider argv, so the provider
 //! inherits the restrictions and the process identity (pid, process
 //! group) the host supervises.
+//!
+//! Windows confinement is applied in-process by `host_windows`:
+//! a per-provider `AppContainer` profile with zero capability SIDs
+//! (no network, no device access), explicit ACL grants for exactly
+//! the approved paths, and a Job Object carrying the resource
+//! ceilings and process-tree kill. Any failure in that sequence
+//! fails the launch closed; there is no unsandboxed fallback for
+//! third-party providers on Windows, whatever the degraded policy.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +49,7 @@ pub const SANDBOX_EXEC_COMMAND: &str = "__sandbox-exec";
 /// Stderr retained per provider; older bytes are dropped and counted.
 const STDERR_CAP_BYTES: usize = 64 * 1024;
 /// Minimal PATH handed to providers; the parent's PATH is not inherited.
+#[cfg(not(windows))]
 const PROVIDER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// One filesystem grant: `path` (a file or directory tree) readable,
@@ -237,8 +246,30 @@ pub struct ResourceLimits {
     pub address_space_bytes: u64,
     /// `RLIMIT_CPU`: CPU seconds before the kernel kills the process.
     pub cpu_seconds: u64,
-    /// `RLIMIT_NOFILE`: open file descriptors.
+    /// `RLIMIT_NOFILE`: open file descriptors. Windows Job Objects
+    /// have no descriptor cap; the sandbox report says so instead of
+    /// pretending this ceiling is enforced there.
     pub open_files: u64,
+    /// Maximum processes in the provider tree (Windows Job Object
+    /// active-process limit). Linux has no equivalent ceiling here:
+    /// `RLIMIT_NPROC` is per-user, not per-provider, so it is not
+    /// applied there.
+    #[serde(default = "default_max_processes")]
+    pub max_processes: u32,
+    /// Sustained CPU ceiling as a percentage of one core (Windows
+    /// Job Object CPU rate hard cap, scaled by processor count).
+    /// Linux enforces `cpu_seconds` instead; a rate cap there needs
+    /// cgroups v2 delegation, which is not applied.
+    #[serde(default = "default_cpu_rate_percent_of_core")]
+    pub cpu_rate_percent_of_core: u32,
+}
+
+fn default_max_processes() -> u32 {
+    16
+}
+
+fn default_cpu_rate_percent_of_core() -> u32 {
+    50
 }
 
 impl Default for ResourceLimits {
@@ -247,6 +278,8 @@ impl Default for ResourceLimits {
             address_space_bytes: 1024 * 1024 * 1024,
             cpu_seconds: 120,
             open_files: 256,
+            max_processes: default_max_processes(),
+            cpu_rate_percent_of_core: default_cpu_rate_percent_of_core(),
         }
     }
 }
@@ -255,6 +288,13 @@ impl Default for ResourceLimits {
 /// to the helper as JSON; contains grants and paths, never secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSpec {
+    /// Registered provider id. On Windows it scopes the
+    /// `AppContainer` profile identity (with the data dir), so ACL
+    /// grants for one provider never authorize another provider.
+    /// Empty is allowed for direct host calls; the data dir alone
+    /// then scopes the identity.
+    #[serde(default)]
+    pub provider_id: String,
     /// The provider's own data directory: working directory and the
     /// one always-writable tree.
     pub data_dir: PathBuf,
@@ -285,6 +325,7 @@ impl SandboxSpec {
     #[must_use]
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
+            provider_id: String::new(),
             data_dir,
             package_dir: None,
             entrypoint: None,
@@ -441,10 +482,31 @@ impl RestartPolicy {
 /// `LANG`, and proxy variables only when a network grant exists and a
 /// proxy address is given. Nothing is inherited, so no secret from the
 /// daemon's environment can leak into a provider.
-fn provider_env(grants: &GrantSet, proxy_url: Option<&str>) -> Vec<(String, String)> {
-    let mut env = vec![("PATH".to_owned(), PROVIDER_PATH.to_owned())];
-    let lang = std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_owned());
-    env.push(("LANG".to_owned(), lang));
+pub(crate) fn provider_env(
+    grants: &GrantSet,
+    proxy_url: Option<&str>,
+    data_dir: &Path,
+) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|root| Path::new(root).is_absolute())
+            .unwrap_or_else(|| r"C:\Windows".to_owned());
+        windows_provider_env(grants, proxy_url, data_dir, &system_root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        let mut env = vec![("PATH".to_owned(), PROVIDER_PATH.to_owned())];
+        let lang = std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_owned());
+        env.push(("LANG".to_owned(), lang));
+        push_proxy_env(&mut env, grants, proxy_url);
+        env
+    }
+}
+
+fn push_proxy_env(env: &mut Vec<(String, String)>, grants: &GrantSet, proxy_url: Option<&str>) {
     if !grants.network.is_empty()
         && let Some(url) = proxy_url
     {
@@ -454,33 +516,294 @@ fn provider_env(grants: &GrantSet, proxy_url: Option<&str>) -> Vec<(String, Stri
         env.push(("NO_PROXY".to_owned(), String::new()));
         env.push(("no_proxy".to_owned(), String::new()));
     }
+}
+
+/// Windows provider environment. Win32 runtimes expect `SystemRoot`
+/// and a temp/profile location; every writable location points
+/// inside the provider's own data dir, which is the one tree the
+/// `AppContainer` ACL grants write access to, so nothing here widens
+/// the sandbox. `PATH` is the system directories only, never the
+/// daemon's inherited `PATH`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_provider_env(
+    grants: &GrantSet,
+    proxy_url: Option<&str>,
+    data_dir: &Path,
+    system_root: &str,
+) -> Vec<(String, String)> {
+    let root = system_root.trim_end_matches(['\\', '/']);
+    let data = data_dir.to_string_lossy().into_owned();
+    let tmp = format!(r"{}\tmp", data.trim_end_matches(['\\', '/']));
+    let mut env = vec![
+        ("PATH".to_owned(), format!(r"{root}\System32;{root}")),
+        ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ("SystemRoot".to_owned(), root.to_owned()),
+        ("windir".to_owned(), root.to_owned()),
+        ("TEMP".to_owned(), tmp.clone()),
+        ("TMP".to_owned(), tmp),
+        ("LOCALAPPDATA".to_owned(), data.clone()),
+        ("APPDATA".to_owned(), data.clone()),
+        ("USERPROFILE".to_owned(), data),
+    ];
+    push_proxy_env(&mut env, grants, proxy_url);
     env
+}
+
+/// Deterministic `AppContainer` profile name for one provider
+/// instance. The profile identity scopes every ACL grant, so it must
+/// be stable for the same provider and data dir (grants stay valid
+/// across restarts) and distinct for any other provider or data dir
+/// (one provider's grants never authorize another). The name itself
+/// carries no provider id: profile names are visible to other
+/// processes of the same user, and the id is not theirs to learn.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn appcontainer_profile_name(provider_id: &str, data_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"veytron-appcontainer-v1\0");
+    hasher.update(provider_id.as_bytes());
+    hasher.update(b"\0");
+    // Lowercase: Windows paths are case-insensitive, so the same
+    // data dir spelled with different case is the same identity.
+    hasher.update(data_dir.to_string_lossy().to_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    format!("veytron.{}", hex::encode(&digest[..16]))
+}
+
+/// Quotes one argument for a Windows command line, as the inverse of
+/// `CommandLineToArgvW` parsing: quote when the argument is empty or
+/// contains space, tab or quote; double backslashes before a quote
+/// or at the end of a quoted argument; escape embedded quotes.
+/// Arguments are data, never shell text: there is no shell.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+/// Builds the full Windows command line from argv. `argv[0]` is the
+/// resolved executable path, quoted by the same rule.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_command_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| windows_quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Job Object CPU rate hard cap, in hundredths of a percent of total
+/// system capacity, for a ceiling expressed as a percentage of one
+/// core. Clamped to the API range (1..=10000); a zero or absurd
+/// request still yields a cap, never an uncapped job.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn job_cpu_rate_hundredths(percent_of_core: u32, processors: u32) -> u32 {
+    let processors = processors.max(1);
+    (percent_of_core.saturating_mul(100) / processors).clamp(1, 10_000)
+}
+
+/// A spawned provider process with piped stdio, whatever mechanism
+/// the platform used to confine it. On Linux and other Unix it wraps
+/// the Tokio child (the sandbox helper `exec`s the provider, so the
+/// child is the provider); on Windows it wraps the raw process and
+/// Job Object handles from `CreateProcessW`, which Tokio cannot
+/// adopt. Callers see one shape either way.
+pub struct SandboxedChild {
+    /// Piped stdin: the protocol channel to the provider.
+    pub stdin: Option<tokio::process::ChildStdin>,
+    /// Piped stdout: the protocol channel from the provider.
+    pub stdout: Option<tokio::process::ChildStdout>,
+    /// Piped stderr: provider logs, capped by the reader.
+    pub stderr: Option<tokio::process::ChildStderr>,
+    report: Option<SandboxReport>,
+    inner: SandboxedChildInner,
+}
+
+enum SandboxedChildInner {
+    #[cfg(not(windows))]
+    Tokio(tokio::process::Child),
+    #[cfg(windows)]
+    Windows(crate::host_windows::WindowsChild),
+}
+
+impl SandboxedChild {
+    #[cfg(not(windows))]
+    fn from_tokio(mut child: tokio::process::Child, report: Option<SandboxReport>) -> Self {
+        Self {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            report,
+            inner: SandboxedChildInner::Tokio(child),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows(
+        inner: crate::host_windows::WindowsChild,
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::process::ChildStdout,
+        stderr: tokio::process::ChildStderr,
+        report: SandboxReport,
+    ) -> Self {
+        Self {
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            report: Some(report),
+            inner: SandboxedChildInner::Windows(inner),
+        }
+    }
+
+    /// OS pid of the provider process, when still known.
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        match &self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Tokio(child) => child.id(),
+            #[cfg(windows)]
+            SandboxedChildInner::Windows(child) => Some(child.pid()),
+        }
+    }
+
+    /// Sandbox level measured at spawn, when the platform reports it
+    /// synchronously (Windows). On Linux the helper reports over
+    /// stderr instead and this is `None`.
+    #[must_use]
+    pub fn sandbox_report(&self) -> Option<&SandboxReport> {
+        self.report.as_ref()
+    }
+
+    /// Non-blocking exit check.
+    ///
+    /// # Errors
+    /// OS error from the wait call.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Tokio(child) => child.try_wait(),
+            #[cfg(windows)]
+            SandboxedChildInner::Windows(child) => child.try_wait(),
+        }
+    }
+
+    /// Waits for the provider to exit and returns its status.
+    ///
+    /// # Errors
+    /// OS error from the wait call.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Tokio(child) => child.wait().await,
+            #[cfg(windows)]
+            SandboxedChildInner::Windows(child) => child.wait().await,
+        }
+    }
+
+    /// Kills the provider. On Windows this terminates the whole Job
+    /// Object tree; on Unix it kills the main process only, and tree
+    /// kill is [`kill_process_tree`]'s job.
+    ///
+    /// # Errors
+    /// OS error from the kill call.
+    // Async for the Unix arm (Tokio kill); the Windows arm is a
+    // synchronous Job Object terminate.
+    #[cfg_attr(windows, allow(clippy::unused_async, clippy::unused_async_trait_impl))]
+    pub async fn kill(&mut self) -> std::io::Result<()> {
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Tokio(child) => child.kill().await,
+            #[cfg(windows)]
+            SandboxedChildInner::Windows(child) => child.kill_tree(),
+        }
+    }
+
+    /// Closes stdin, collects stdout and stderr to EOF, and waits for
+    /// exit. Both pipes are drained concurrently so a provider
+    /// filling one pipe cannot deadlock the other.
+    ///
+    /// # Errors
+    /// OS error from reading a pipe or waiting.
+    pub async fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        use tokio::io::AsyncReadExt;
+
+        drop(self.stdin.take());
+        let mut stdout_pipe = self.stdout.take();
+        let mut stderr_pipe = self.stderr.take();
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                pipe.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                pipe.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (stdout, stderr) = tokio::join!(read_stdout, read_stderr);
+        let status = self.wait().await?;
+        Ok(std::process::Output {
+            status,
+            stdout: stdout?,
+            stderr: stderr?,
+        })
+    }
 }
 
 /// Spawns `argv` (no shell) confined by `spec`, with piped
 /// stdin/stdout/stderr, cleared allowlist environment and the data dir
 /// as working directory. On Linux the spawn goes through the
-/// `__sandbox-exec` helper in `helper_exe`; on platforms without a
-/// confinement implementation a third-party launch fails closed per
-/// policy instead of running unsandboxed.
+/// `__sandbox-exec` helper in `helper_exe`; on Windows it goes
+/// through the `AppContainer` + Job Object launcher; on platforms
+/// without a confinement implementation a third-party launch fails
+/// closed per policy instead of running unsandboxed.
 ///
-/// The child is placed in its own process group on Unix so the whole
-/// tree can be killed together.
+/// The child is placed in its own process group on Unix, and in its
+/// own Job Object on Windows, so the whole tree can be killed
+/// together.
 ///
 /// # Errors
 /// [`HostError::SandboxUnavailable`] when confinement is required but
-/// unavailable, [`HostError::InvalidSpec`] for a malformed spec or
-/// empty argv, [`HostError::Io`] when the spawn itself fails.
+/// unavailable or any confinement step fails, [`HostError::InvalidSpec`]
+/// for a malformed spec or empty argv, [`HostError::Io`] when the
+/// spawn itself fails.
 pub fn spawn_sandboxed(
     helper_exe: &Path,
     spec: &SandboxSpec,
     argv: &[String],
     proxy_url: Option<&str>,
-) -> Result<tokio::process::Child, HostError> {
+) -> Result<SandboxedChild, HostError> {
     if argv.is_empty() || argv[0].is_empty() {
         return Err(HostError::InvalidSpec("argv must not be empty".to_owned()));
     }
     spec.grants.validate().map_err(HostError::InvalidSpec)?;
+    validate_limits(&spec.limits)?;
     std::fs::create_dir_all(&spec.data_dir)?;
     let mut spec = spec.clone();
     // Canonicalize grant roots so a symlinked grant resolves to the
@@ -503,7 +826,7 @@ pub fn spawn_sandboxed(
     }
 
     #[cfg(target_os = "linux")]
-    let mut command = {
+    {
         let spec_json =
             serde_json::to_string(&spec).map_err(|e| HostError::InvalidSpec(e.to_string()))?;
         let mut command = tokio::process::Command::new(helper_exe);
@@ -512,56 +835,86 @@ pub fn spawn_sandboxed(
             .arg(spec_json)
             .arg("--")
             .args(argv);
-        command
-    };
-    #[cfg(not(target_os = "linux"))]
-    let mut command = {
+        spawn_tokio(command, &spec, proxy_url)
+    }
+    #[cfg(windows)]
+    {
         let _ = helper_exe;
-        if spec.third_party {
-            #[cfg(windows)]
-            {
-                // Fail closed: AppContainer confinement is not
-                // implemented yet, so a third-party provider must not
-                // run unsandboxed on Windows.
-                return Err(HostError::SandboxUnavailable(
-                    "AppContainer sandbox is not implemented on Windows; \
-                     refusing to launch a third-party provider unsandboxed"
-                        .to_owned(),
-                ));
-            }
-            #[cfg(not(windows))]
-            if spec.degraded_policy == DegradedPolicy::Deny {
-                return Err(HostError::SandboxUnavailable(
-                    "no filesystem sandbox is available on this platform; \
-                     refusing to launch a third-party provider unsandboxed"
-                        .to_owned(),
-                ));
-            }
+        crate::host_windows::spawn(&spec, argv, proxy_url)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = helper_exe;
+        if spec.third_party && spec.degraded_policy == DegradedPolicy::Deny {
+            return Err(HostError::SandboxUnavailable(
+                "no filesystem sandbox is available on this platform; \
+                 refusing to launch a third-party provider unsandboxed"
+                    .to_owned(),
+            ));
         }
         let mut command = tokio::process::Command::new(&argv[0]);
         command.args(&argv[1..]);
-        command
-    };
+        let report = SandboxReport::unavailable(
+            "provider launched without OS filesystem confinement on this \
+             platform (explicit degraded acceptance or first-party)"
+                .to_owned(),
+        );
+        spawn_tokio(command, &spec, proxy_url).map(|mut child| {
+            child.report = Some(report);
+            child
+        })
+    }
+}
 
+fn validate_limits(limits: &ResourceLimits) -> Result<(), HostError> {
+    let invalid =
+        |what: &str| HostError::InvalidSpec(format!("resource limit {what} must not be 0"));
+    if limits.address_space_bytes == 0 {
+        return Err(invalid("address_space_bytes"));
+    }
+    if limits.cpu_seconds == 0 {
+        return Err(invalid("cpu_seconds"));
+    }
+    if limits.open_files == 0 {
+        return Err(invalid("open_files"));
+    }
+    if limits.max_processes == 0 {
+        return Err(invalid("max_processes"));
+    }
+    if limits.cpu_rate_percent_of_core == 0 || limits.cpu_rate_percent_of_core > 400 {
+        return Err(HostError::InvalidSpec(
+            "resource limit cpu_rate_percent_of_core must be within 1..=400".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_tokio(
+    mut command: tokio::process::Command,
+    spec: &SandboxSpec,
+    proxy_url: Option<&str>,
+) -> Result<SandboxedChild, HostError> {
     command
         .current_dir(&spec.data_dir)
         .env_clear()
-        .envs(provider_env(&spec.grants, proxy_url))
+        .envs(provider_env(&spec.grants, proxy_url, &spec.data_dir))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(false);
     #[cfg(unix)]
     command.process_group(0);
-    Ok(command.spawn()?)
+    Ok(SandboxedChild::from_tokio(command.spawn()?, None))
 }
 
 /// Entry point of the hidden `__sandbox-exec` helper. On Linux it
 /// applies Landlock and rlimits to itself and then `exec`s the
 /// provider argv (never returning on success); in probe mode it prints
 /// the [`SandboxReport`] as JSON on stdout and exits. On other
-/// platforms it refuses: there is no confinement to apply, and
-/// pretending otherwise would be a false claim.
+/// platforms it refuses: there is no confinement to apply in a helper
+/// process there (Windows confines at `CreateProcessW` time, in the
+/// daemon), and pretending otherwise would be a false claim.
 ///
 /// Returns the process exit code for every path that does not `exec`.
 #[must_use]
@@ -587,7 +940,9 @@ pub fn sandbox_exec_main(spec_json: &str, argv: &[String]) -> i32 {
 
 /// Sandbox report for `veytron doctor`: on Linux it is measured by
 /// running the helper in probe mode against a throwaway data dir; on
-/// other platforms it states plainly that no confinement is available.
+/// Windows it is measured by creating the doctor `AppContainer`
+/// profile and a Job Object with the default ceilings; on other
+/// platforms it states plainly that no confinement is available.
 #[must_use]
 pub fn sandbox_report(helper_exe: &Path, data_dir: &Path) -> SandboxReport {
     #[cfg(target_os = "linux")]
@@ -621,12 +976,8 @@ pub fn sandbox_report(helper_exe: &Path, data_dir: &Path) -> SandboxReport {
     }
     #[cfg(windows)]
     {
-        let _ = (helper_exe, data_dir);
-        SandboxReport::unavailable(
-            "AppContainer sandbox is not implemented on Windows; \
-             third-party providers are refused rather than run unsandboxed"
-                .to_owned(),
-        )
+        let _ = helper_exe;
+        crate::host_windows::probe_report(data_dir)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -639,16 +990,25 @@ pub fn sandbox_report(helper_exe: &Path, data_dir: &Path) -> SandboxReport {
     }
 }
 
-/// Kills the provider's whole process group (Unix): SIGTERM, or
-/// SIGKILL when `force`. Children that deliberately created their own
-/// session escape the group; that is a documented limitation of
-/// process-group supervision, mitigated on Linux by the sandbox
-/// denying the provider any wider reach. On Windows this is a no-op
-/// until Job Object supervision lands with `AppContainer` support.
+/// Kills the provider's whole process tree. Unix: SIGTERM to the
+/// process group, or SIGKILL when `force`; children that deliberately
+/// created their own session escape the group, a documented
+/// limitation of process-group supervision. Windows: terminates the
+/// provider's Job Object, which contains every descendant (breakaway
+/// is never granted); there is no graceful signal for a console-less
+/// tree, so `force` makes no difference there — graceful stop is the
+/// protocol shutdown / stdio close that precedes this call. A pid
+/// this host did not spawn is left alone on Windows rather than
+/// risking a reused pid.
 pub fn kill_process_tree(pid: u32, force: bool) {
     #[cfg(unix)]
     kill_process_tree_unix(pid, force);
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = force;
+        crate::host_windows::kill_tree(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (pid, force);
 }
 
@@ -1025,7 +1385,7 @@ pub struct ProviderHost {
     aliases: Arc<Mutex<HashMap<Uuid, Uuid>>>,
     stderr: Arc<Mutex<StderrState>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
-    child: Mutex<Option<tokio::process::Child>>,
+    child: Mutex<Option<SandboxedChild>>,
     report: SandboxReport,
     negotiated_version: String,
     describe_result: serde_json::Value,
@@ -1043,13 +1403,21 @@ impl ProviderHost {
     /// but not enforced, [`HostError::ProviderUnavailable`] when the
     /// provider dies during startup, [`HostError::Protocol`] on
     /// handshake violations.
-    pub async fn start(spec: ProviderSpec) -> Result<Self, HostError> {
+    pub async fn start(mut spec: ProviderSpec) -> Result<Self, HostError> {
+        // The sandbox identity is scoped to this provider; a caller
+        // that set it explicitly in the sandbox spec keeps theirs.
+        if spec.sandbox.provider_id.is_empty() {
+            spec.sandbox.provider_id.clone_from(&spec.provider_id);
+        }
         let mut child = spawn_sandboxed(
             &spec.helper_exe,
             &spec.sandbox,
             &spec.argv,
             spec.proxy_url.as_deref(),
         )?;
+        // Windows measures confinement at spawn and reports it on
+        // the child; Linux reports over stderr from the helper.
+        let spawn_report = child.sandbox_report().cloned();
         let pid = child.id().unwrap_or(0);
         let stdin = child
             .stdin
@@ -1086,7 +1454,9 @@ impl ProviderHost {
             stderr,
             alive,
             child: Mutex::new(Some(child)),
-            report: SandboxReport::unavailable("sandbox report not yet received".to_owned()),
+            report: spawn_report.unwrap_or_else(|| {
+                SandboxReport::unavailable("sandbox report not yet received".to_owned())
+            }),
             negotiated_version: String::new(),
             describe_result: serde_json::Value::Null,
             shutdown_drain: spec.shutdown_drain,
@@ -1109,8 +1479,13 @@ impl ProviderHost {
             });
         }
         // The helper reports the enforced level on stderr before exec;
-        // collect it now that the provider is answering.
+        // collect it now that the provider is answering. A report
+        // measured at spawn (Windows) already settled the level.
         for _ in 0..25 {
+            if host.report.level != SandboxLevel::Unavailable || !host.report.primitives.is_empty()
+            {
+                break;
+            }
             let report = host
                 .stderr
                 .lock()
@@ -1723,5 +2098,133 @@ mod tests {
             policy.record_crash(t0 + 700_000),
             RestartDecision::RestartAfter(Duration::from_secs(1))
         );
+    }
+    #[test]
+    fn windows_command_line_quoting() {
+        // Inverse of CommandLineToArgvW: plain args stay plain,
+        // spaces and quotes force quoting, backslashes double only
+        // before a quote or the closing quote.
+        assert_eq!(windows_quote_arg("plain"), "plain");
+        assert_eq!(
+            windows_quote_arg(r"C:\tools\helper.exe"),
+            r"C:\tools\helper.exe"
+        );
+        assert_eq!(windows_quote_arg(""), "\"\"");
+        assert_eq!(windows_quote_arg("two words"), "\"two words\"");
+        assert_eq!(windows_quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(windows_quote_arg(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(windows_quote_arg(r"a\\b c"), r#""a\\b c""#);
+        assert_eq!(
+            windows_command_line(&[
+                r"C:\Program Files\tool.exe".to_owned(),
+                "--name".to_owned(),
+                "a b".to_owned(),
+            ]),
+            r#""C:\Program Files\tool.exe" --name "a b""#
+        );
+    }
+
+    #[test]
+    fn appcontainer_profile_name_is_stable_and_scoped() {
+        let data = Path::new(r"C:\Users\sooz\veytron\data\tool-a");
+        let name = appcontainer_profile_name("tool-a", data);
+        assert_eq!(name, appcontainer_profile_name("tool-a", data));
+        // Windows paths are case-insensitive: same identity.
+        assert_eq!(
+            name,
+            appcontainer_profile_name("tool-a", Path::new(r"c:\users\sooz\veytron\data\tool-a"))
+        );
+        // Another provider, or the same provider with another data
+        // dir, is another identity: grants never cross providers.
+        assert_ne!(name, appcontainer_profile_name("tool-b", data));
+        assert_ne!(
+            name,
+            appcontainer_profile_name("tool-a", Path::new(r"C:\Users\sooz\veytron\data\tool-b"))
+        );
+        assert!(name.starts_with("veytron."));
+        assert!(name.len() <= 64, "profile name too long: {name}");
+        assert!(
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'),
+            "profile name has unsafe characters: {name}"
+        );
+        assert!(!name.contains("tool-a"), "profile name leaks provider id");
+    }
+
+    #[test]
+    fn windows_env_is_allowlist_with_data_dir_locations() {
+        let grants = GrantSet::default();
+        let env = windows_provider_env(&grants, None, Path::new(r"C:\data\tool-a"), r"C:\Windows");
+        let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "PATH",
+                "LANG",
+                "SystemRoot",
+                "windir",
+                "TEMP",
+                "TMP",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "USERPROFILE"
+            ]
+        );
+        let value = |key: &str| {
+            env.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+                .unwrap()
+        };
+        assert_eq!(value("PATH"), r"C:\Windows\System32;C:\Windows");
+        assert_eq!(value("TEMP"), r"C:\data\tool-a\tmp");
+        assert_eq!(value("USERPROFILE"), r"C:\data\tool-a");
+        // Proxy variables appear only with a network grant and a
+        // proxy address, exactly like the Unix environment.
+        let network = GrantSet {
+            paths: Vec::new(),
+            network: vec![NetworkGrant {
+                domain: "example.com".to_owned(),
+                port: 443,
+                allow_localhost: false,
+            }],
+        };
+        let env = windows_provider_env(
+            &network,
+            Some("http://127.0.0.1:9"),
+            Path::new(r"C:\data\tool-a"),
+            r"C:\Windows",
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "HTTPS_PROXY" && value == "http://127.0.0.1:9")
+        );
+    }
+
+    #[test]
+    fn job_cpu_rate_scales_by_processor_count() {
+        // 50% of one core on 8 processors is 6.25% of total
+        // capacity: 625 hundredths of a percent.
+        assert_eq!(job_cpu_rate_hundredths(50, 8), 625);
+        assert_eq!(job_cpu_rate_hundredths(50, 1), 5_000);
+        assert_eq!(job_cpu_rate_hundredths(400, 4), 10_000);
+        // Never uncapped, never above the API maximum.
+        assert_eq!(job_cpu_rate_hundredths(1, 64), 1);
+        assert_eq!(job_cpu_rate_hundredths(400, 1), 10_000);
+        assert_eq!(job_cpu_rate_hundredths(50, 0), 5_000);
+    }
+
+    #[test]
+    fn resource_limits_reject_zero_ceilings() {
+        assert!(validate_limits(&ResourceLimits::default()).is_ok());
+        let limits = ResourceLimits {
+            max_processes: 0,
+            ..ResourceLimits::default()
+        };
+        assert!(validate_limits(&limits).is_err());
+        let limits = ResourceLimits {
+            cpu_rate_percent_of_core: 401,
+            ..ResourceLimits::default()
+        };
+        assert!(validate_limits(&limits).is_err());
     }
 }
