@@ -11,10 +11,11 @@ and the `doctor` report. Design sources:
 ## Dependencies
 
 - `landlock` 0.4 and `rlimit` 0.11, Linux-only (`cfg(target_os =
-  "linux")`); `nix` 0.31 (`signal`, `process`), Unix-only. All are
-  safe APIs: the workspace `unsafe_code = "forbid"` rule is intact.
+  "linux")`); `nix` 0.31 (`signal`, `process`), Unix-only. Both are
+  safe APIs. `windows` 0.62 is Windows-only and is the one unsafe
+  surface: see the Windows sandbox section below.
 - Tokio features extended with `net`, `io-util`, `process`, `fs`.
-- No other new dependencies. The egress proxy, event store and
+- No other new dependencies beyond those. The egress proxy, event store and
   activity tracker are built on Tokio and the existing SQLite store.
 
 ## Grants
@@ -104,19 +105,85 @@ and the `doctor` report. Design sources:
   launches with the degraded level labeled in the report; it exists
   for explicit user acceptance, not as a silent fallback.
 
-## Windows and other platforms
+## Windows sandbox
 
-- Windows: `AppContainer` confinement is not implemented yet, so
-  launching a third-party provider fails closed with
-  `sandbox_unavailable` instead of running unsandboxed, regardless
-  of the degraded policy. `doctor` reports level `unavailable` with
-  the reason. Process-tree kill on Windows needs a Job Object and
-  arrives with the `AppContainer` work; `kill_process_tree` is a
-  documented no-op there until then.
-- Other non-Linux platforms follow the same rule under the default
-  `Deny` policy; `Warn` (or a first-party provider) launches
-  directly with the report labeled `unavailable`, never dressed up
-  as confinement. No filesystem-sandbox claim is made for macOS.
+- Confinement is applied in the daemon at `CreateProcessW` time
+  (`host_windows`), not by a helper: a per-provider `AppContainer`
+  profile with zero capability SIDs (no network including loopback,
+  no devices), explicit ACL grants, and a Job Object. Any failure
+  in the sequence fails the launch closed with
+  `sandbox_unavailable`; the degraded policy never rescues a
+  third-party Windows launch into running unsandboxed.
+- Profile identity is `veytron.<hash(provider_id, data_dir)>`:
+  stable for the same provider and data dir so ACL grants stay
+  valid across restarts, distinct for any other provider so one
+  provider's grants never authorize another. Profiles persist per
+  user after the provider stops; deleting them is not done, since
+  the ACL grants key on the profile SID.
+- ACL grants merge one allow ACE for the profile SID into the
+  existing DACL: data dir read/write, package dir and entrypoint
+  read/execute, path grants read or read/write, inheriting into
+  subtrees. A null DACL is refused rather than replaced. When the
+  existing DACL already grants the mask to the profile SID or to
+  `ALL APPLICATION PACKAGES` (system trees, `Program Files`), the
+  write is skipped: those ACLs are not ours to rewrite, and the
+  grant is already effective. The check is conservative (deny ACEs
+  for either identity veto it); anything it cannot prove falls
+  through to writing the ACE, and a failed write fails closed.
+  Granted paths must exist at launch; a grant for a not-yet-created
+  tree is refused rather than pre-approved. Grants
+  persist on disk after the provider stops, and revoking a grant
+  does not remove an ACE already written; that cleanup is a known
+  limitation. It is a regular `AppContainer`, not LPAC: `ALL
+  APPLICATION PACKAGES` access to system trees remains (that is
+  what lets ordinary Win32 runtimes load), user paths are confined
+  to the grants, and the report says both things.
+- The Job Object carries kill-on-close, active-process (16 by
+  default), process and job memory (committed memory, from
+  `address_space_bytes`), per-process and per-job user-time (from
+  `cpu_seconds`), and a CPU-rate hard cap (50% of one core by
+  default, scaled by processor count). The process is created
+  suspended and assigned to the job before it resumes, breakaway
+  is never granted, and `kill_process_tree` terminates the job:
+  the whole tree, no orphans, and daemon death closes the job
+  handle and kills the tree. There is no graceful signal for a
+  console-less tree; graceful stop is the protocol shutdown /
+  stdio close that precedes the kill. Job Objects have no
+  descriptor cap, so `open_files` is unenforced on Windows and
+  the report names that instead of claiming it.
+- Only the three stdio pipe ends are inheritable (handle-list
+  attribute); the environment is the allowlist built from scratch
+  (`PATH` system directories only, `SystemRoot`, temp and profile
+  locations pointed inside the data dir). Entrypoints must be
+  `.exe`/`.com` binaries: batch and script shims need a shell and
+  are refused. A bare entrypoint name searches the package dir,
+  the data dir, then the provider `PATH`.
+- Network grants fail closed on Windows. With no network
+  capability the provider cannot reach the egress proxy on
+  loopback either, and granting a network capability would let it
+  bypass the proxy allowlist with direct connections. Egress from
+  an `AppContainer` needs a loopback exemption or broker flow that
+  does not exist yet; until then a Windows provider that needs
+  network is refused rather than silently given direct access.
+- First-party providers skip the container and ACLs, labeled
+  `unavailable` in the report, but keep the Job Object ceilings
+  and tree kill. `doctor` on Windows creates the doctor profile
+  and a job with the default ceilings and reports what that
+  proves; per-provider reports measure the actual launch.
+- `windows` 0.62 is a Windows-only dependency. `AppContainer`
+  launch is raw Win32 FFI with no safe wrapper, so
+  `host_windows` is the one module allowed `unsafe` code under an
+  explicit allow; the workspace lint moved from `forbid` to
+  `deny`, which still rejects unsafe everywhere else. Handles and
+  SIDs are RAII-owned from the moment the OS hands them out.
+
+## Other platforms
+
+- Non-Linux, non-Windows platforms follow the fail-closed rule
+  under the default `Deny` policy; `Warn` (or a first-party
+  provider) launches directly with the report labeled
+  `unavailable`, never dressed up as confinement. No
+  filesystem-sandbox claim is made for macOS.
 
 ## Egress proxy
 

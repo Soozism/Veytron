@@ -23,7 +23,7 @@ use veytron_runtime::mcp::{DiscoveryReport, McpCallbacks, McpError, McpServerCon
 use veytron_runtime::{CancellationToken, ProviderError, ProviderHandler, ProviderOffer, Registry};
 
 use crate::host::{
-    GrantSet, HostError, PathGrant, SandboxSpec, kill_process_tree, spawn_sandboxed,
+    GrantSet, HostError, PathGrant, SandboxSpec, SandboxedChild, kill_process_tree, spawn_sandboxed,
 };
 
 /// MCP hosting failures, normalized to catalog kinds at the boundary.
@@ -92,7 +92,7 @@ pub struct McpServerSpec {
 
 struct HostedServer {
     session: McpSession,
-    child: tokio::process::Child,
+    child: SandboxedChild,
     stderr_tail: Arc<Mutex<String>>,
 }
 
@@ -129,6 +129,7 @@ impl McpHost {
             return Err(McpHostError::CommandNotConfirmed);
         }
         let mut sandbox = SandboxSpec::new(spec.data_dir.clone());
+        sandbox.provider_id.clone_from(&spec.config.server_id);
         sandbox.grants = GrantSet {
             paths: spec.path_grants.clone(),
             network: Vec::new(),
