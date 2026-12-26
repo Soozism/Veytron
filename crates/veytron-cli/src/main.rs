@@ -134,8 +134,9 @@ enum AgentAction {
         #[arg(long)]
         confirm: bool,
     },
-    /// Designate the main agent (interactive + OS re-authentication;
-    /// refused honestly when re-auth is unavailable).
+    /// Designate the main agent (interactive + OS re-authentication:
+    /// Windows Hello or polkit; refused when verification fails or
+    /// is unavailable).
     Designate {
         /// Agent id, or `none` to clear the designation.
         agent_id: String,
@@ -251,7 +252,8 @@ enum ScheduleAction {
 #[derive(Debug, Subcommand)]
 enum WorkflowAction {
     /// Validate, preview and register a workflow definition JSON file
-    /// (interactive terminal + explicit confirmation).
+    /// (interactive terminal + explicit confirmation + OS
+    /// re-authentication).
     Register {
         /// JSON workflow definition file.
         #[arg(long)]
@@ -289,7 +291,8 @@ enum WorkflowAction {
     /// List recent runs.
     Runs,
     /// Register the daily-report workflow and its workday schedule
-    /// (interactive terminal + explicit confirmation).
+    /// (interactive terminal + explicit confirmation + OS
+    /// re-authentication).
     DailyReportSetup {
         /// Directory reports are written to (approved scope).
         #[arg(long)]
@@ -320,7 +323,8 @@ enum WorkflowAction {
         /// Draft id.
         draft_id: String,
     },
-    /// Approve a draft and register it (interactive + confirm).
+    /// Approve a draft and register it (interactive + confirm + OS
+    /// re-authentication).
     DraftApprove {
         /// Draft id.
         draft_id: String,
@@ -356,7 +360,8 @@ enum CapabilityAction {
 enum PolicyAction {
     /// List policy overrides.
     List,
-    /// Set one override (interactive terminal only).
+    /// Set one override (interactive terminal; widening to allow/ask
+    /// also requires OS re-authentication).
     Set {
         /// Capability id.
         capability_id: String,
@@ -627,7 +632,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
 
 fn interactive() -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn automation(paths: &DaemonPaths) -> anyhow::Result<veytron_cli::automation::Automation> {
@@ -879,16 +884,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             if !interactive() || !confirm {
                 anyhow::bail!("draft approval requires an interactive terminal and --confirm");
             }
-            let service = automation.authoring(None);
-            let registered = service
-                .approve_draft(
-                    &draft_id,
-                    true,
-                    automation.snapshot(),
-                    automation.policy(),
-                    veytron_cli::store::now_unix_ms(),
-                )
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let registered = automation.approve_draft(&draft_id, true)?;
             println!(
                 "registered {} v{}",
                 registered.definition.id, registered.definition.version

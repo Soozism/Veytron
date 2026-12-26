@@ -442,6 +442,12 @@ pub struct ReauthProof {
 /// platform mechanism (Windows Hello / Touch ID / PAM); returning a
 /// proof without one would silently downgrade designation security.
 pub trait Reauthenticator: Send + Sync {
+    /// Stable method name recorded in audit entries for attempts made
+    /// through this authenticator (e.g. `windows_hello`, `polkit`).
+    fn method_name(&self) -> &'static str {
+        "os_reauth"
+    }
+
     /// Re-authenticates the user for `reason`.
     ///
     /// # Errors
@@ -456,6 +462,10 @@ pub trait Reauthenticator: Send + Sync {
 pub struct UnavailableReauthenticator;
 
 impl Reauthenticator for UnavailableReauthenticator {
+    fn method_name(&self) -> &'static str {
+        "unavailable"
+    }
+
     fn reauthenticate(&self, reason: &str) -> Result<ReauthProof, AgentError> {
         Err(AgentError::ReauthRequired(format!(
             "no OS re-authentication integration in this build ({reason}); \

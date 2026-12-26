@@ -29,8 +29,8 @@ use veytron_runtime::{
     CancellationToken, CapabilityInvoker, ChatMessage, ChatRequest, ChatResponse, Designation,
     ExecutionRequest, Executor, InvokeContext, LlmChat, LlmChatRequest, LlmChatResponse, Locality,
     LocalityPin, ModelError, ModelProviderConfig, ModelUsageRecord, PolicyEngine, ProviderError,
-    ProviderOffer, Reauthenticator, RegistrySnapshot, ResolveRequest, SecretStore,
-    UnavailableReauthenticator, route_chat, run_agent_loop, validate_delegation,
+    ProviderOffer, Reauthenticator, RegistrySnapshot, ResolveRequest, SecretStore, route_chat,
+    run_agent_loop, validate_delegation,
 };
 
 use crate::agent_store::DelegationRecord;
@@ -209,14 +209,14 @@ pub struct AgentService {
 }
 
 impl AgentService {
-    /// Service with the OS keychain and honest (unavailable) OS
-    /// re-authentication until a platform integration lands.
+    /// Service with the OS keychain and platform OS re-authentication
+    /// (Windows Hello / polkit; fail-closed where neither exists).
     #[must_use]
     pub fn new(store: SharedStore) -> Self {
         Self::with_parts(
             store,
             Arc::new(KeychainSecretStore),
-            Arc::new(UnavailableReauthenticator),
+            Arc::new(crate::reauth::OsReauthenticator::new()),
         )
     }
 
@@ -432,11 +432,16 @@ impl AgentService {
     ) -> Result<Designation, AppError> {
         let mut registry = self.registry()?;
         let previous = registry.designation().clone();
+        let audited_reauth = crate::reauth::AuditedReauthenticator::new(
+            Arc::clone(&self.reauth),
+            Arc::clone(&self.store),
+            "agent-designation",
+        );
         let designation = registry
             .designate(
                 actor,
                 interactive,
-                &*self.reauth,
+                &audited_reauth,
                 main_agent_id,
                 fallback_agent_id,
                 now_unix_ms(),

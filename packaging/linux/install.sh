@@ -40,6 +40,17 @@ else
     echo "autostart: XDG autostart entry written to $autostart_dir/veytron.desktop"
 fi
 
+# OS re-authentication (designation, sensitive policy changes,
+# workflow registration) uses polkit on Linux. The action file must
+# be installed system-wide; a per-user install cannot do that, so
+# name the exact step instead of failing silently later.
+if [ ! -f /usr/share/polkit-1/actions/org.veytron.reauth.policy ] && \
+   [ ! -f /etc/polkit-1/actions/org.veytron.reauth.policy ]; then
+    echo "note: polkit action org.veytron.reauth is not installed."
+    echo "  security grants will be refused until an admin runs:"
+    echo "  sudo install -m 0644 $here/share/org.veytron.reauth.policy /usr/share/polkit-1/actions/"
+fi
+
 # Honest sandbox label: report what this machine actually provides.
 "$dest/veytron" doctor || true
 echo "run: $prefix/bin/veytron daemon start"

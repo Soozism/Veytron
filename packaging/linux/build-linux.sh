@@ -38,6 +38,7 @@ cp "$binary" "$stage/$name/bin/veytron"
 cp "$root/packaging/linux/install.sh" "$stage/$name/install.sh"
 cp "$root/packaging/linux/veytron.service" "$stage/$name/share/veytron.service"
 cp "$root/packaging/linux/veytron.desktop" "$stage/$name/share/veytron.desktop"
+cp "$root/packaging/polkit/org.veytron.reauth.policy" "$stage/$name/share/org.veytron.reauth.policy"
 echo "$version" > "$stage/$name/VERSION"
 [ -f "$root/LICENSE" ] && cp "$root/LICENSE" "$stage/$name/LICENSE" || true
 chmod 0755 "$stage/$name/bin/veytron" "$stage/$name/install.sh"
@@ -48,12 +49,15 @@ echo "tarball: $dist/$name.tar.gz"
 if command -v dpkg-deb >/dev/null 2>&1; then
     deb_root="$stage/deb"
     mkdir -p "$deb_root/DEBIAN" "$deb_root/usr/bin" \
-        "$deb_root/usr/lib/systemd/user" "$deb_root/usr/share/doc/veytron"
+        "$deb_root/usr/lib/systemd/user" "$deb_root/usr/share/doc/veytron" \
+        "$deb_root/usr/share/polkit-1/actions"
     cp "$binary" "$deb_root/usr/bin/veytron"
     chmod 0755 "$deb_root/usr/bin/veytron"
     sed 's|%h/.local/lib/veytron/current/veytron|/usr/bin/veytron|' \
         "$root/packaging/linux/veytron.service" \
         > "$deb_root/usr/lib/systemd/user/veytron.service"
+    cp "$root/packaging/polkit/org.veytron.reauth.policy" \
+        "$deb_root/usr/share/polkit-1/actions/org.veytron.reauth.policy"
     [ -f "$root/LICENSE" ] && cp "$root/LICENSE" "$deb_root/usr/share/doc/veytron/copyright" || true
     cat > "$deb_root/DEBIAN/control" <<EOF
 Package: veytron

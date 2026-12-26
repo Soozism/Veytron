@@ -348,12 +348,23 @@ pub fn policy_list(db_path: &Path) -> Result<(u64, Vec<PolicyRule>), AppError> {
     Ok((policy.version(), policy.rules()))
 }
 
-/// Sets one policy override. Interactive-only: refuses without a TTY and
-/// requires explicit confirmation; the change is audited. OS re-auth is
-/// not yet available cross-platform and is tracked as a known gap.
+/// Whether a policy decision widens authority and therefore requires
+/// OS re-authentication: `allow` and `ask` grant standing authority,
+/// `deny` only tightens and stays possible without a prompt so the
+/// user can always lock a capability down.
+#[must_use]
+pub fn policy_change_requires_reauth(decision: Decision) -> bool {
+    decision != Decision::Deny
+}
+
+/// Sets one policy override. Interactive-only: refuses without a TTY
+/// and requires explicit confirmation; the change is audited.
+/// Widening changes (`allow`/`ask`) additionally require successful
+/// OS re-authentication; refusal persists nothing.
 ///
 /// # Errors
-/// [`AppError`] when non-interactive, unconfirmed or the store fails.
+/// [`AppError`] when non-interactive, unconfirmed, re-authentication
+/// is refused, or the store fails.
 pub fn policy_set(
     db_path: &Path,
     capability_id: &str,
@@ -361,7 +372,36 @@ pub fn policy_set(
     decision: Decision,
     confirmed: bool,
 ) -> Result<u64, AppError> {
-    if !std::io::stdin().is_terminal() {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    policy_set_with_reauth(
+        db_path,
+        capability_id,
+        principal,
+        decision,
+        confirmed,
+        interactive,
+        &(Arc::new(crate::reauth::OsReauthenticator::new())
+            as Arc<dyn veytron_runtime::Reauthenticator>),
+    )
+}
+
+/// [`policy_set`] with an injected re-authenticator and channel state
+/// (tests and embedding). `interactive` must come from a real
+/// terminal check by the caller.
+///
+/// # Errors
+/// [`AppError`] when non-interactive, unconfirmed, re-authentication
+/// is refused, or the store fails.
+pub fn policy_set_with_reauth(
+    db_path: &Path,
+    capability_id: &str,
+    principal: veytron_core::PrincipalKind,
+    decision: Decision,
+    confirmed: bool,
+    interactive: bool,
+    reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
+) -> Result<u64, AppError> {
+    if !interactive {
         return Err(AppError::InvalidInput(
             "policy changes require an interactive terminal".to_owned(),
         ));
@@ -374,6 +414,29 @@ pub fn policy_set(
     let capability_id =
         CapabilityId::parse(capability_id).map_err(|e| AppError::InvalidInput(e.to_string()))?;
     let (store, _registry, _policy) = open_app(db_path)?;
+    let auth_method = if policy_change_requires_reauth(decision) {
+        let audited = crate::reauth::AuditedReauthenticator::new(
+            Arc::clone(reauth),
+            Arc::clone(&store),
+            capability_id.as_str(),
+        );
+        let proof = veytron_runtime::Reauthenticator::reauthenticate(
+            &audited,
+            &format!(
+                "change policy for {} ({}) to {}",
+                capability_id.as_str(),
+                principal_kind_name(principal),
+                decision.as_str()
+            ),
+        )
+        .map_err(|error| AppError::Execution {
+            kind: error.kind(),
+            message: error.to_string(),
+        })?;
+        Some(proof.method)
+    } else {
+        None
+    };
     let mut guard = store
         .lock()
         .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
@@ -391,6 +454,7 @@ pub fn policy_set(
             "decision": decision.as_str(),
             "policy_version": version,
             "channel": "interactive_cli",
+            "auth_method": auth_method,
         })
         .to_string(),
     )?;
