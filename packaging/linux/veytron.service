@@ -1,0 +1,17 @@
+[Unit]
+Description=Veytron local-first agent runtime daemon
+After=network.target
+
+[Service]
+# Per-user install layout (packaging/linux/install.sh). For the .deb
+# layout the binary is /usr/bin/veytron; adjust ExecStart accordingly.
+ExecStart=%h/.local/lib/veytron/current/veytron daemon run
+Restart=on-failure
+RestartSec=5
+# The daemon sandboxes tool processes itself (Landlock baseline);
+# these unit settings only bound the daemon.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

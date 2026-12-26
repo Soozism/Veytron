@@ -5,3 +5,4 @@
 daemon.pid
 daemon.stop
 daemon.status.json
+/dist
