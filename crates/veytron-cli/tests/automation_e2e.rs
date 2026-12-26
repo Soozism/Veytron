@@ -7,13 +7,18 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 
 use serde_json::json;
 use veytron_cli::activity::SessionEnded;
 use veytron_cli::automation::{Automation, daily_report_definition, daily_report_schedule};
+#[cfg(target_os = "linux")]
 use veytron_cli::host::PathGrant;
+#[cfg(target_os = "linux")]
 use veytron_cli::mcp_host::{CommandConfirmer, McpHost, McpServerSpec};
+#[cfg(target_os = "linux")]
 use veytron_runtime::mcp::{McpCallbacks, McpServerConfig};
 use veytron_runtime::{
     AgentBudget, AuthoringError, DenyApprover, DstFoldPolicy, DstGapPolicy, LlmChat,
@@ -200,7 +205,9 @@ async fn scope_deviation_denied_unattended_and_writes_nothing() {
     assert_eq!(std::fs::read_dir(&reports).unwrap().count(), 0);
 }
 
+#[cfg(target_os = "linux")]
 struct YesConfirmer;
+#[cfg(target_os = "linux")]
 impl CommandConfirmer for YesConfirmer {
     fn confirm_command(&self, _server_id: &str, _argv: &[String]) -> bool {
         true
