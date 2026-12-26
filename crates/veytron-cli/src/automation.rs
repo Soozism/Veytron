@@ -23,7 +23,10 @@ use veytron_runtime::{
     WorkflowError, local_date, overlap_decision, plan_missed, validate_definition,
 };
 
-use crate::app::{AppError, RuntimeHandler, SharedStore, StoreAudit, StoreJournal, open_app};
+use crate::app::{
+    AppError, RuntimeHandler, SharedStore, StoreAudit, StoreJournal, agent_service, make_executor,
+    open_app,
+};
 use crate::automation_store::{
     AgentQueueRecord, OccurrenceRecord, StoreWorkflowJournal, StoreWorkflowStore,
 };
@@ -53,9 +56,10 @@ pub struct TickReport {
 
 /// Step runner backed by the real executor.
 struct ExecutorRunner {
-    executor: Executor<RuntimeHandler, StoreJournal, StoreAudit>,
+    executor: Arc<Executor<RuntimeHandler, StoreJournal, StoreAudit>>,
     snapshot: RegistrySnapshot,
     policy: PolicyEngine,
+    agents: Arc<crate::agent_host::AgentService>,
 }
 
 impl StepRunner for ExecutorRunner {
@@ -89,6 +93,25 @@ impl StepRunner for ExecutorRunner {
             request.idempotency_key = Some(invocation.idempotency_key.clone());
             request.scope_approved = invocation.scope_approved;
             request.scope_provider_id = invocation.scope_provider_id.clone();
+            if invocation.capability_id.as_str() == "agent.run"
+                && let Some(agent) = invocation.input.get("agent").and_then(Value::as_str)
+            {
+                // `main` resolves to the designated agent's offer at
+                // run start; when none is designated the handler
+                // returns structured agent_unavailable.
+                let pinned = if agent == "main" {
+                    self.agents.resolve_main().ok().map(|manifest| manifest.id)
+                } else {
+                    Some(agent.to_owned())
+                };
+                if let Some(pinned) = pinned {
+                    request.constraints.preferred_provider_id =
+                        veytron_core::ProviderId::new(format!("agent-{pinned}")).ok();
+                }
+            }
+            if invocation.capability_id.as_str() == "agent.run" {
+                request.deadline = std::time::Duration::from_secs(300);
+            }
             self.executor
                 .execute(
                     &self.snapshot,
@@ -97,10 +120,18 @@ impl StepRunner for ExecutorRunner {
                     CancellationToken::new(),
                 )
                 .await
-                .map(|result| StepOutput {
-                    output: result.output,
-                    execution_id,
-                    model_cost_micros: 0,
+                .map(|result| {
+                    let model_cost_micros = result
+                        .output
+                        .pointer("/usage/cost_micros")
+                        .and_then(Value::as_u64)
+                        .or_else(|| result.output.get("cost_micros").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    StepOutput {
+                        output: result.output,
+                        execution_id,
+                        model_cost_micros,
+                    }
                 })
                 .map_err(|error| StepFailure {
                     kind: error.kind,
@@ -165,6 +196,7 @@ pub struct Automation {
     policy: PolicyEngine,
     host: Option<Arc<McpHost>>,
     approver: Arc<dyn Approver>,
+    agents: Arc<crate::agent_host::AgentService>,
 }
 
 impl Automation {
@@ -199,13 +231,68 @@ impl Automation {
         host: Option<Arc<McpHost>>,
         approver: Arc<dyn Approver>,
     ) -> Self {
+        let agents = agent_service(&store);
         Self {
             store,
             snapshot,
             policy,
             host,
             approver,
+            agents,
         }
+    }
+
+    /// Agent/model service sharing this store.
+    #[must_use]
+    pub fn agents(&self) -> Arc<crate::agent_host::AgentService> {
+        Arc::clone(&self.agents)
+    }
+
+    /// Replaces the agent service (tests inject in-memory secrets and
+    /// a fake re-authenticator).
+    pub fn set_agents(&mut self, agents: Arc<crate::agent_host::AgentService>) {
+        self.agents = agents;
+    }
+
+    /// Reloads registry offers and policy from the store, e.g. after
+    /// registering agents/model providers in the same process.
+    ///
+    /// # Errors
+    /// [`AppError`] on store failure.
+    pub fn refresh(&mut self) -> Result<(), AppError> {
+        let (registry, policy) = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+            let offers = {
+                let mut offers: Vec<veytron_runtime::ProviderOffer> = guard
+                    .list_agents()?
+                    .iter()
+                    .map(crate::agent_host::agent_offer)
+                    .collect();
+                offers.extend(
+                    guard
+                        .list_model_providers()?
+                        .iter()
+                        .map(crate::agent_host::model_offer),
+                );
+                offers
+            };
+            let keep: Vec<String> = offers
+                .iter()
+                .map(|offer| offer.provider_id.as_str().to_owned())
+                .collect();
+            guard.prune_agent_model_offers(&keep)?;
+            let mut guard = guard;
+            for offer in &offers {
+                guard.upsert_offer(offer)?;
+            }
+            (guard.load_registry()?, guard.load_policy()?)
+        };
+        self.snapshot = registry.snapshot();
+        self.policy = policy;
+        Ok(())
     }
 
     /// Shared store handle.
@@ -235,14 +322,13 @@ impl Automation {
         } else {
             Arc::clone(&self.approver)
         };
-        let executor = Executor::new(
-            Arc::new(RuntimeHandler {
-                store: Arc::clone(&self.store),
-                host: self.host.clone(),
-            }),
-            Arc::new(StoreJournal(Arc::clone(&self.store))),
-            Arc::new(StoreAudit(Arc::clone(&self.store))),
+        let executor = make_executor(
+            &self.store,
+            self.host.clone(),
+            Some(Arc::clone(&self.agents)),
             approver,
+            self.snapshot.clone(),
+            self.policy.clone(),
         );
         WorkflowEngine::new(
             Arc::new(StoreWorkflowJournal(Arc::clone(&self.store))),
@@ -250,6 +336,7 @@ impl Automation {
                 executor,
                 snapshot: self.snapshot.clone(),
                 policy: self.policy.clone(),
+                agents: Arc::clone(&self.agents),
             }),
             Arc::new(StoreEventWaiter {
                 store: Arc::clone(&self.store),
@@ -786,40 +873,17 @@ impl Automation {
                 queue_ttl_seconds,
                 fallback_agent_id,
             } => {
-                // No main agent exists until the agent group lands; the
-                // occurrence is queued or failed explicitly, never lost,
-                // and deterministic schedules are unaffected.
-                match on_unavailable {
-                    OnUnavailable::Fail => Err((
-                        ErrorKind::AgentUnavailable,
-                        "no main agent designated".to_owned(),
-                    )),
-                    OnUnavailable::Queue => {
-                        let ttl_ms = i64::try_from(queue_ttl_seconds.unwrap_or(0))
-                            .unwrap_or(0)
-                            .saturating_mul(1000);
-                        let queued = {
-                            let Ok(guard) = self.store.lock() else {
-                                return;
-                            };
-                            guard
-                                .enqueue_agent_request(&AgentQueueRecord {
-                                    occurrence_id: record.occurrence_id.clone(),
-                                    schedule_id: schedule.id.clone(),
-                                    task: task.clone(),
-                                    budget_json: serde_json::to_string(budget).unwrap_or_default(),
-                                    fallback_agent_id: fallback_agent_id.clone(),
-                                    status: "queued".to_owned(),
-                                    expires_at_ms: now_ms.saturating_add(ttl_ms),
-                                })
-                                .unwrap_or(false)
-                        };
-                        if queued {
-                            report.agent_queued.push(record.occurrence_id.clone());
-                        }
-                        Ok("queued_agent".to_owned())
-                    }
-                }
+                self.run_scheduled_main_agent(
+                    record,
+                    task,
+                    *budget,
+                    *on_unavailable,
+                    *queue_ttl_seconds,
+                    fallback_agent_id.as_deref(),
+                    now_ms,
+                    report,
+                )
+                .await
             }
         };
         let (status, detail) = match &outcome {
@@ -855,6 +919,108 @@ impl Automation {
                 "missed": record.missed,
             }),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_scheduled_main_agent(
+        &self,
+        record: &OccurrenceRecord,
+        task: &str,
+        budget: veytron_runtime::AgentBudget,
+        on_unavailable: OnUnavailable,
+        queue_ttl_seconds: Option<u64>,
+        fallback_agent_id: Option<&str>,
+        now_ms: i64,
+        report: &mut TickReport,
+    ) -> Result<String, (ErrorKind, String)> {
+        // Designated main, else the schedule's explicit fallback,
+        // else the designation fallback inside resolve_main. Zero
+        // main agents queues or fails explicitly; deterministic
+        // schedules are unaffected.
+        let manifest = match self.agents.resolve_main() {
+            Ok(manifest) => Some(manifest),
+            Err(_) => fallback_agent_id.and_then(|fallback_id| {
+                self.agents
+                    .registry()
+                    .ok()
+                    .and_then(|registry| registry.get(fallback_id).cloned())
+                    .filter(|manifest| manifest.enabled)
+            }),
+        };
+        let Some(manifest) = manifest else {
+            return match on_unavailable {
+                OnUnavailable::Fail => Err((
+                    ErrorKind::AgentUnavailable,
+                    "no main agent designated or available".to_owned(),
+                )),
+                OnUnavailable::Queue => {
+                    let ttl_ms = i64::try_from(queue_ttl_seconds.unwrap_or(0))
+                        .unwrap_or(0)
+                        .saturating_mul(1000);
+                    let queued = {
+                        let Ok(guard) = self.store.lock() else {
+                            return Err((ErrorKind::Internal, "store lock poisoned".into()));
+                        };
+                        guard
+                            .enqueue_agent_request(&AgentQueueRecord {
+                                occurrence_id: record.occurrence_id.clone(),
+                                schedule_id: record.schedule_id.clone(),
+                                task: task.to_owned(),
+                                budget_json: serde_json::to_string(&budget).unwrap_or_default(),
+                                fallback_agent_id: fallback_agent_id.map(str::to_owned),
+                                status: "queued".to_owned(),
+                                expires_at_ms: now_ms.saturating_add(ttl_ms),
+                            })
+                            .unwrap_or(false)
+                    };
+                    if queued {
+                        report.agent_queued.push(record.occurrence_id.clone());
+                    }
+                    Ok("queued_agent".to_owned())
+                }
+            };
+        };
+        let executor = make_executor(
+            &self.store,
+            self.host.clone(),
+            Some(Arc::clone(&self.agents)),
+            Arc::new(DenyApprover) as Arc<dyn Approver>,
+            self.snapshot.clone(),
+            self.policy.clone(),
+        );
+        let mut request = veytron_runtime::ExecutionRequest::new(
+            uuid::Uuid::now_v7().to_string(),
+            format!("schedule:{}", record.occurrence_id),
+            CapabilityId::parse("agent.run")
+                .map_err(|error| (ErrorKind::InvalidInput, error.to_string()))?,
+            json!({
+                "agent": manifest.id,
+                "task": task,
+                "budget": {
+                    "max_tokens": budget.max_tokens,
+                    "max_cost_micros": budget.max_cost_micros,
+                    "max_steps": u32::try_from(budget.max_steps).unwrap_or(u32::MAX),
+                    "max_time_ms": budget.max_wall_time_ms,
+                },
+            }),
+            Principal::user(),
+            PrincipalChain::root(),
+            TriggerSource::Schedule,
+        );
+        request.constraints.preferred_provider_id =
+            veytron_core::ProviderId::new(format!("agent-{}", manifest.id)).ok();
+        request.deadline = std::time::Duration::from_secs(300);
+        request.idempotency_key = Some(format!("schedule:{}", record.occurrence_id));
+        executor
+            .execute(
+                &self.snapshot,
+                &self.policy,
+                request,
+                CancellationToken::new(),
+            )
+            .await
+            .map(|_| "completed".to_owned())
+            .map_err(|error| (error.kind, error.message))
     }
 
     async fn run_scheduled_workflow(
@@ -934,14 +1100,13 @@ impl Automation {
     ) -> Result<String, (ErrorKind, String)> {
         let parsed = CapabilityId::parse(capability_id)
             .map_err(|error| (ErrorKind::InvalidInput, error.to_string()))?;
-        let executor = Executor::new(
-            Arc::new(RuntimeHandler {
-                store: Arc::clone(&self.store),
-                host: self.host.clone(),
-            }),
-            Arc::new(StoreJournal(Arc::clone(&self.store))),
-            Arc::new(StoreAudit(Arc::clone(&self.store))),
+        let executor = make_executor(
+            &self.store,
+            self.host.clone(),
+            Some(Arc::clone(&self.agents)),
             Arc::new(DenyApprover) as Arc<dyn Approver>,
+            self.snapshot.clone(),
+            self.policy.clone(),
         );
         let mut request = veytron_runtime::ExecutionRequest::new(
             uuid::Uuid::now_v7().to_string(),
@@ -966,13 +1131,26 @@ impl Automation {
             .map_err(|error| (error.kind, error.message))
     }
 
-    /// Authoring service over this store; `chat` is the injected
-    /// `llm.chat` interface (`None` until a model provider exists).
+    /// Authoring service over this store. With no injected chat, the
+    /// real path is used: designated main agent when present, else a
+    /// direct `llm.chat` call, else `model_unavailable` while
+    /// deterministic workflows keep running.
     #[must_use]
     pub fn authoring(
         &self,
         chat: Option<Arc<dyn LlmChat>>,
     ) -> AuthoringService<StoreWorkflowStore> {
+        let chat = chat.or_else(|| {
+            let _executor = make_executor(
+                &self.store,
+                self.host.clone(),
+                Some(Arc::clone(&self.agents)),
+                Arc::clone(&self.approver),
+                self.snapshot.clone(),
+                self.policy.clone(),
+            );
+            Some(self.agents.authoring_chat())
+        });
         AuthoringService::new(chat, Arc::new(StoreWorkflowStore(Arc::clone(&self.store))))
     }
 

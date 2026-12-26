@@ -61,6 +61,68 @@ pub enum StoreError {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        5,
+        "ALTER TABLE agent_designation ADD COLUMN auth_method TEXT;
+        ALTER TABLE agent_designation ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE model_providers (
+            provider_id TEXT PRIMARY KEY,
+            config_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at_unix_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE TABLE model_usage (
+            id INTEGER PRIMARY KEY,
+            correlation_id TEXT NOT NULL,
+            principal_chain_json TEXT NOT NULL,
+            agent_id TEXT,
+            capability_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            locality TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            cost_micros INTEGER NOT NULL,
+            latency_ms INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            routing_json TEXT NOT NULL,
+            created_at_unix_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX idx_model_usage_correlation ON model_usage(correlation_id);
+        CREATE TABLE agent_delegations (
+            id TEXT PRIMARY KEY,
+            correlation_id TEXT NOT NULL,
+            delegator_agent_id TEXT,
+            delegate_agent_id TEXT NOT NULL,
+            principal_chain_json TEXT NOT NULL,
+            depth INTEGER NOT NULL CHECK (depth <= 3),
+            sub_budget_json TEXT NOT NULL,
+            task_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error_kind TEXT,
+            started_at_ms INTEGER NOT NULL,
+            finished_at_ms INTEGER,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE TABLE budget_ledger (
+            id INTEGER PRIMARY KEY,
+            correlation_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            agent_id TEXT,
+            resource TEXT NOT NULL,
+            movement TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            idempotency_key TEXT UNIQUE,
+            created_at_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );",
+    ),
+    (
         4,
         "ALTER TABLE execution_journal ADD COLUMN idempotency_key TEXT;
         CREATE INDEX idx_journal_idempotency ON execution_journal(idempotency_key);

@@ -16,8 +16,9 @@ use thiserror::Error;
 use veytron_core::{CapabilityId, ErrorKind, Principal, PrincipalChain, TriggerSource};
 use veytron_runtime::{
     ApprovalRequest, Approver, AuditSink, CancellationToken, Catalog, Decision, DenyApprover,
-    ExecutionOutcome, ExecutionRequest, Executor, IntentEntry, JournalSink, PolicyEngine,
-    PolicyRule, ProviderError, ProviderHandler, ProviderOffer, builtin_offers, invoke_builtin,
+    ExecutionOutcome, ExecutionRequest, Executor, IntentEntry, InvokeContext, JournalSink,
+    PolicyEngine, PolicyRule, ProviderError, ProviderHandler, ProviderOffer, builtin_offers,
+    invoke_builtin,
 };
 
 use crate::store::{IntentRecord, Store, StoreError};
@@ -44,7 +45,8 @@ pub enum AppError {
 /// Shared store handle for journal/audit sinks.
 pub type SharedStore = Arc<Mutex<Store>>;
 
-pub(crate) struct StoreJournal(pub SharedStore);
+/// Journal sink backed by the shared store.
+pub struct StoreJournal(pub SharedStore);
 impl JournalSink for StoreJournal {
     fn record_intent(&self, intent: &IntentEntry<'_>) -> Result<(), String> {
         let chain_json = serde_json::to_string(&intent.request.chain.principals)
@@ -90,7 +92,8 @@ impl JournalSink for StoreJournal {
     }
 }
 
-pub(crate) struct StoreAudit(pub SharedStore);
+/// Audit sink backed by the shared store.
+pub struct StoreAudit(pub SharedStore);
 impl AuditSink for StoreAudit {
     fn record(&self, kind: &str, correlation_id: &str, detail_json: &str) -> Result<(), String> {
         let mut store = self
@@ -106,9 +109,46 @@ impl AuditSink for StoreAudit {
 
 /// Routes invocations by provider: built-ins, first-party local
 /// providers, and connected MCP sessions. One executor pipeline for all.
-pub(crate) struct RuntimeHandler {
+pub struct RuntimeHandler {
+    /// Shared store for journal/audit and host providers.
     pub store: SharedStore,
+    /// Connected MCP sessions, when any.
     pub host: Option<Arc<crate::mcp_host::McpHost>>,
+    /// Agent/model service, when configured.
+    pub agents: Option<Arc<crate::agent_host::AgentService>>,
+}
+
+/// Builds an executor whose handler can serve agent/model offers and
+/// binds it into the agent service so the agent loop's nested calls
+/// re-enter this executor (same approver, journal and audit).
+pub fn make_executor(
+    store: &SharedStore,
+    host: Option<Arc<crate::mcp_host::McpHost>>,
+    agents: Option<Arc<crate::agent_host::AgentService>>,
+    approver: Arc<dyn Approver>,
+    snapshot: veytron_runtime::RegistrySnapshot,
+    policy: PolicyEngine,
+) -> Arc<Executor<RuntimeHandler, StoreJournal, StoreAudit>> {
+    let executor = Arc::new(Executor::new(
+        Arc::new(RuntimeHandler {
+            store: Arc::clone(store),
+            host,
+            agents: agents.clone(),
+        }),
+        Arc::new(StoreJournal(Arc::clone(store))),
+        Arc::new(StoreAudit(Arc::clone(store))),
+        approver,
+    ));
+    if let Some(agents) = agents {
+        agents.bind_executor(&executor, snapshot, policy);
+    }
+    executor
+}
+
+/// Agent service over an open store (OS keychain secrets).
+#[must_use]
+pub fn agent_service(store: &SharedStore) -> Arc<crate::agent_host::AgentService> {
+    Arc::new(crate::agent_host::AgentService::new(Arc::clone(store)))
 }
 
 impl ProviderHandler for RuntimeHandler {
@@ -116,8 +156,28 @@ impl ProviderHandler for RuntimeHandler {
         &'a self,
         offer: &'a ProviderOffer,
         input: Value,
+        context: InvokeContext,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
+        if offer.descriptor.id.as_str() == "llm.chat" || offer.descriptor.id.as_str() == "agent.run"
+        {
+            let Some(agents) = &self.agents else {
+                return Box::pin(async {
+                    Err(ProviderError::kind_only(ErrorKind::ModelUnavailable))
+                });
+            };
+            let agents = Arc::clone(agents);
+            let offer = offer.clone();
+            return Box::pin(async move {
+                if offer.descriptor.id.as_str() == "llm.chat" {
+                    Box::pin(agents.handle_llm_chat(&offer, input, context, cancel)).await
+                } else {
+                    agents
+                        .handle_agent_run(&offer, input, context, cancel)
+                        .await
+                }
+            });
+        }
         if offer.provider_id.as_str() == veytron_runtime::BUILTIN_PROVIDER_ID {
             let id = offer.descriptor.id.clone();
             return Box::pin(
@@ -136,7 +196,7 @@ impl ProviderHandler for RuntimeHandler {
             });
         }
         match &self.host {
-            Some(host) => ProviderHandler::invoke(&**host, offer, input, cancel),
+            Some(host) => ProviderHandler::invoke(&**host, offer, input, context, cancel),
             None => {
                 Box::pin(async { Err(ProviderError::kind_only(ErrorKind::ProviderUnavailable)) })
             }
@@ -180,9 +240,26 @@ pub(crate) fn open_app(
     let mut store = Store::open(db_path)?;
     let existing = store.load_registry()?;
     let snapshot = existing.snapshot();
+    let agent_model_offers: Vec<ProviderOffer> = store
+        .list_agents()?
+        .iter()
+        .map(crate::agent_host::agent_offer)
+        .chain(
+            store
+                .list_model_providers()?
+                .iter()
+                .map(crate::agent_host::model_offer),
+        )
+        .collect();
+    let keep: Vec<String> = agent_model_offers
+        .iter()
+        .map(|offer| offer.provider_id.as_str().to_owned())
+        .collect();
+    store.prune_agent_model_offers(&keep)?;
     for offer in builtin_offers()
         .into_iter()
         .chain(crate::providers::local_offers())
+        .chain(agent_model_offers)
     {
         let present = snapshot
             .offers_for(&offer.descriptor.id)
@@ -229,14 +306,14 @@ pub async fn capability_run(
         // Non-interactive mutations are denied: no TTY, no approval.
         Arc::new(DenyApprover)
     };
-    let executor = Executor::new(
-        Arc::new(RuntimeHandler {
-            store: Arc::clone(&store),
-            host: None,
-        }),
-        Arc::new(StoreJournal(Arc::clone(&store))),
-        Arc::new(StoreAudit(store)),
+    let agents = agent_service(&store);
+    let executor = make_executor(
+        &store,
+        None,
+        Some(agents),
         approver,
+        registry.snapshot(),
+        policy.clone(),
     );
     let request = ExecutionRequest::new(
         uuid::Uuid::now_v7().to_string(),
@@ -448,7 +525,7 @@ impl veytron_runtime::mcp::ElicitationHandler for TtyElicitation {
 ///
 /// # Errors
 /// [`AppError`] with the normalized kind on failure.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn mcp_run(
     db_path: &Path,
     data_root: &Path,
@@ -458,17 +535,57 @@ pub async fn mcp_run(
     path_grants: Vec<std::path::PathBuf>,
     capability_id: Option<&str>,
     input: Value,
+    sampling_max_tokens: Option<u32>,
 ) -> Result<Value, AppError> {
     let (store, registry, policy) = open_app(db_path)?;
+    let agents = agent_service(&store);
     let registry = Arc::new(Mutex::new(registry));
     let host = Arc::new(crate::mcp_host::McpHost::new());
     let mut config = veytron_runtime::mcp::McpServerConfig::new(server_id);
     config.allowed_schemes = allowed_schemes;
     config.path_grants.clone_from(&path_grants);
+    if let Some(max_tokens) = sampling_max_tokens {
+        // Explicit user allowance for this server: sampling routes
+        // through llm.chat under tool-principal policy and accounting.
+        // The grant is recorded as a policy rule the user can revoke.
+        config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
+        if let Ok(capability_id) = CapabilityId::parse("llm.chat")
+            && let Ok(mut guard) = store.lock()
+        {
+            let _ = guard.set_policy_rule(&PolicyRule {
+                capability_id,
+                principal: veytron_core::PrincipalKind::Tool,
+                decision: veytron_runtime::Decision::Allow,
+            });
+            let _ = guard.append_audit(
+                "mcp_sampling_allowed",
+                server_id,
+                &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
+            );
+        }
+    }
+    // Sampling needs an executor bound before the session can ask;
+    // bind with the pre-discovery snapshot, then rebind after.
+    let approver: Arc<dyn Approver> = if std::io::stdin().is_terminal() {
+        Arc::new(TtyApprover)
+    } else {
+        Arc::new(DenyApprover)
+    };
+    let _pre_executor = make_executor(
+        &store,
+        None,
+        Some(Arc::clone(&agents)),
+        Arc::clone(&approver),
+        registry.lock().map_or_else(
+            |_| veytron_runtime::Registry::new().snapshot(),
+            |r| r.snapshot(),
+        ),
+        policy.clone(),
+    );
     let callbacks = veytron_runtime::mcp::McpCallbacks {
         elicitation: Arc::new(TtyElicitation),
+        sampling_router: agents.sampling_router(),
         audit: Some(Arc::new(StoreAudit(Arc::clone(&store)))),
-        ..veytron_runtime::mcp::McpCallbacks::default()
     };
     let helper_exe =
         std::env::current_exe().map_err(|e| AppError::InvalidInput(format!("current exe: {e}")))?;
@@ -513,24 +630,18 @@ pub async fn mcp_run(
         Some(capability_id) => {
             let capability_id = CapabilityId::parse(capability_id)
                 .map_err(|e| AppError::InvalidInput(e.to_string()))?;
-            let approver: Arc<dyn Approver> = if std::io::stdin().is_terminal() {
-                Arc::new(TtyApprover)
-            } else {
-                Arc::new(DenyApprover)
-            };
-            let executor = Executor::new(
-                Arc::new(RuntimeHandler {
-                    store: Arc::clone(&store),
-                    host: Some(Arc::clone(&host)),
-                }),
-                Arc::new(StoreJournal(Arc::clone(&store))),
-                Arc::new(StoreAudit(store)),
-                approver,
-            );
             let snapshot = registry
                 .lock()
                 .map_err(|_| AppError::InvalidInput("registry lock poisoned".to_owned()))?
                 .snapshot();
+            let executor = make_executor(
+                &store,
+                Some(Arc::clone(&host)),
+                Some(Arc::clone(&agents)),
+                approver,
+                snapshot.clone(),
+                policy.clone(),
+            );
             let request = ExecutionRequest::new(
                 uuid::Uuid::now_v7().to_string(),
                 uuid::Uuid::now_v7().to_string(),

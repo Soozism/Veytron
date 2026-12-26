@@ -2408,6 +2408,7 @@ impl crate::executor::ProviderHandler for McpSession {
         &'a self,
         offer: &'a ProviderOffer,
         input: Value,
+        _context: crate::executor::InvokeContext,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let capability_id = offer.descriptor.id.clone();

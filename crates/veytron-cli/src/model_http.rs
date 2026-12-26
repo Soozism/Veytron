@@ -1,0 +1,679 @@
+//! Minimal HTTP/1.1 + TLS client for model providers and the
+//! OpenAI-compatible / Ollama wire formats (issues #22/#23).
+//!
+//! Deliberately narrow: one JSON POST, no redirects, no compression,
+//! response size capped, errors normalized and masked. TLS uses
+//! rustls with `WebPKI` roots; plain HTTP is only possible to loopback
+//! endpoints (enforced by provider config validation), so an API key
+//! never crosses the network unencrypted. Streaming responses (SSE
+//! for OpenAI-compatible, NDJSON for Ollama) are assembled into the
+//! same final result with a chunk count.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use veytron_core::ErrorKind;
+use veytron_runtime::{
+    CancellationToken, ChatMessage, ChatRequest, ModelError, ModelProviderConfig,
+    ModelProviderKind, ModelTrait, SecretValue, TokenUsage, ToolCall,
+};
+
+/// Response body cap; a provider streaming more is cut off.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Parsed provider endpoint.
+#[derive(Debug, Clone)]
+struct Endpoint {
+    https: bool,
+    host: String,
+    port: u16,
+    path_prefix: String,
+}
+
+fn parse_endpoint(base_url: &str) -> Result<Endpoint, ModelError> {
+    let (https, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = base_url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(ModelError::InvalidConfig(format!(
+            "base_url {base_url:?} must start with http:// or https://"
+        )));
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    if authority.contains('@') {
+        return Err(ModelError::InvalidConfig(
+            "base_url must not contain credentials".into(),
+        ));
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, rest) = stripped
+            .split_once(']')
+            .ok_or_else(|| ModelError::InvalidConfig("base_url IPv6 host is malformed".into()))?;
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(if https { 443 } else { 80 });
+        (host.to_owned(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => {
+                (host.to_owned(), port.parse().unwrap_or(443))
+            }
+            _ => (authority.to_owned(), if https { 443 } else { 80 }),
+        }
+    };
+    if host.is_empty() {
+        return Err(ModelError::InvalidConfig("base_url host is empty".into()));
+    }
+    Ok(Endpoint {
+        https,
+        host,
+        port,
+        path_prefix: path.trim_end_matches('/').to_owned(),
+    })
+}
+
+/// Encodes a capability id as a provider function name. `OpenAI`
+/// function names allow only `[A-Za-z0-9_-]`, so `.` and `_` are
+/// escaped reversibly.
+#[must_use]
+pub fn encode_tool_name(capability_id: &str) -> String {
+    capability_id.replace('_', "_u").replace('.', "_d")
+}
+
+/// Decodes a provider function name back to a capability id.
+#[must_use]
+pub fn decode_tool_name(name: &str) -> String {
+    let mut decoded = String::with_capacity(name.len());
+    let mut chars = name.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '_' {
+            match chars.next() {
+                Some('d') => decoded.push('.'),
+                Some('u') | None => decoded.push('_'),
+                Some(other) => {
+                    decoded.push('_');
+                    decoded.push(other);
+                }
+            }
+        } else {
+            decoded.push(ch);
+        }
+    }
+    decoded
+}
+
+fn openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut value = json!({
+                "role": message.role,
+                "content": message.content,
+            });
+            if !message.tool_calls.is_empty() {
+                value["tool_calls"] = Value::Array(
+                    message
+                        .tool_calls
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": encode_tool_name(&call.name),
+                                    "arguments": call.arguments.to_string(),
+                                },
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(tool_call_id) = &message.tool_call_id {
+                value["tool_call_id"] = Value::String(tool_call_id.clone());
+            }
+            value
+        })
+        .collect()
+}
+
+fn ollama_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            // Ollama has no tool_call_id; tool results use role tool.
+            let mut value = json!({
+                "role": message.role,
+                "content": message.content,
+            });
+            if !message.tool_calls.is_empty() {
+                value["tool_calls"] = Value::Array(
+                    message
+                        .tool_calls
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "function": {
+                                    "name": encode_tool_name(&call.name),
+                                    "arguments": call.arguments,
+                                },
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            value
+        })
+        .collect()
+}
+
+fn tools_json(request: &ChatRequest) -> Vec<Value> {
+    request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": encode_tool_name(&tool.name),
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Assembled provider reply before routing/accounting is attached.
+#[derive(Debug, Clone)]
+pub struct ProviderReply {
+    /// Assistant text.
+    pub text: String,
+    /// Structured tool calls (names decoded to capability ids).
+    pub tool_calls: Vec<ToolCall>,
+    /// Token usage reported by the provider.
+    pub usage: TokenUsage,
+    /// Finish reason, when reported.
+    pub finish_reason: Option<String>,
+    /// Streamed chunks assembled.
+    pub streamed_chunks: u64,
+}
+
+/// Executes one chat call against the routed provider. The secret, when
+/// present, is used only for the Authorization header and is scrubbed
+/// from any error text.
+///
+/// # Errors
+/// Normalized [`ModelError`]; raw provider bodies are never returned.
+pub async fn chat(
+    provider: &ModelProviderConfig,
+    model: &ModelTrait,
+    request: &ChatRequest,
+    secret: Option<&SecretValue>,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<ProviderReply, ModelError> {
+    let endpoint = parse_endpoint(&provider.base_url)?;
+    let (path, payload) = match provider.kind {
+        ModelProviderKind::OpenAiCompatible => {
+            let mut payload = json!({
+                "model": model.model,
+                "messages": openai_messages(&request.messages),
+                "max_tokens": request.max_output_tokens,
+                "stream": request.stream,
+            });
+            if !request.tools.is_empty() {
+                payload["tools"] = Value::Array(tools_json(request));
+            }
+            if request.stream {
+                payload["stream_options"] = json!({"include_usage": true});
+            }
+            (
+                format!("{}/chat/completions", endpoint.path_prefix),
+                payload,
+            )
+        }
+        ModelProviderKind::Ollama => {
+            let mut payload = json!({
+                "model": model.model,
+                "messages": ollama_messages(&request.messages),
+                "stream": request.stream,
+                "options": {"num_predict": request.max_output_tokens},
+            });
+            if !request.tools.is_empty() {
+                payload["tools"] = Value::Array(tools_json(request));
+            }
+            (format!("{}/api/chat", endpoint.path_prefix), payload)
+        }
+    };
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    let raw = tokio::select! {
+        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret)) => {
+            result.map_err(|_| ModelError::Provider {
+                kind: ErrorKind::Timeout,
+                message: "model provider call timed out".into(),
+            })?
+        }
+        () = cancel.cancelled() => {
+            return Err(ModelError::Provider {
+                kind: ErrorKind::Cancelled,
+                message: "model provider call cancelled".into(),
+            });
+        }
+    }?;
+    let (status, response_body) = raw;
+    if !(200..300).contains(&status) {
+        let kind = match status {
+            401 | 403 => ErrorKind::PermissionDenied,
+            404 => ErrorKind::ModelUnavailable,
+            429 => ErrorKind::RateLimited,
+            408 => ErrorKind::Timeout,
+            _ => ErrorKind::ProviderUnavailable,
+        };
+        // Status only: the body may echo request data or credentials.
+        return Err(ModelError::Provider {
+            kind,
+            message: format!("model provider {} returned HTTP {status}", provider.id),
+        });
+    }
+    let text = String::from_utf8_lossy(&response_body).into_owned();
+    let text = match secret {
+        Some(secret) => secret.scrub(&text),
+        None => text,
+    };
+    match provider.kind {
+        ModelProviderKind::OpenAiCompatible => {
+            if request.stream {
+                parse_openai_stream(&text)
+            } else {
+                parse_openai_reply(&text)
+            }
+        }
+        ModelProviderKind::Ollama => {
+            if request.stream {
+                parse_ollama_stream(&text)
+            } else {
+                parse_ollama_reply(&text)
+            }
+        }
+    }
+}
+
+async fn http_post(
+    endpoint: &Endpoint,
+    path: &str,
+    body: &[u8],
+    secret: Option<&SecretValue>,
+) -> Result<(u16, Vec<u8>), ModelError> {
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\n\
+         Connection: close\r\nContent-Length: {}\r\n",
+        endpoint.host,
+        body.len()
+    );
+    if let Some(secret) = secret {
+        use std::fmt::Write as _;
+        let _ = write!(request, "Authorization: Bearer {}\r\n", secret.expose());
+    }
+    request.push_str("\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+
+    let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|_| ModelError::Provider {
+            kind: ErrorKind::ProviderUnavailable,
+            message: format!(
+                "model provider {}:{} is unreachable",
+                endpoint.host, endpoint.port
+            ),
+        })?;
+    let raw = if endpoint.https {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // ring provider: no post-quantum requirement for model
+        // endpoints, and it avoids a native build toolchain.
+        #[allow(deprecated)]
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ModelError::InvalidConfig("TLS protocol versions unavailable".into()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(endpoint.host.clone())
+            .map_err(|_| ModelError::InvalidConfig("invalid TLS server name".into()))?;
+        let mut stream =
+            connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|_| ModelError::Provider {
+                    kind: ErrorKind::ProviderUnavailable,
+                    message: "model provider TLS handshake failed".into(),
+                })?;
+        stream.write_all(&bytes).await.map_err(io_error)?;
+        Box::pin(read_response(&mut stream)).await?
+    } else {
+        let mut stream = tcp;
+        stream.write_all(&bytes).await.map_err(io_error)?;
+        Box::pin(read_response(&mut stream)).await?
+    };
+    parse_http_response(&raw)
+}
+
+fn io_error(_error: std::io::Error) -> ModelError {
+    ModelError::Provider {
+        kind: ErrorKind::ProviderUnavailable,
+        message: "model provider connection failed".into(),
+    }
+}
+
+async fn read_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> Result<Vec<u8>, ModelError> {
+    let mut raw = Vec::new();
+    let mut buffer = [0_u8; 16_384];
+    loop {
+        let read = stream.read(&mut buffer).await.map_err(io_error)?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if raw.len() > MAX_RESPONSE_BYTES {
+            return Err(ModelError::Provider {
+                kind: ErrorKind::InvalidOutput,
+                message: "model provider response exceeds size cap".into(),
+            });
+        }
+    }
+    Ok(raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), ModelError> {
+    let split = find_subslice(raw, b"\r\n\r\n").ok_or_else(|| ModelError::Provider {
+        kind: ErrorKind::InvalidOutput,
+        message: "model provider returned a malformed HTTP response".into(),
+    })?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| ModelError::Provider {
+            kind: ErrorKind::InvalidOutput,
+            message: "model provider returned a malformed HTTP status".into(),
+        })?;
+    let body = &raw[split + 4..];
+    let chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+    });
+    if chunked {
+        Ok((status, decode_chunked(body)?))
+    } else {
+        Ok((status, body.to_vec()))
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, ModelError> {
+    let mut decoded = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = find_subslice(rest, b"\r\n").ok_or_else(|| ModelError::Provider {
+            kind: ErrorKind::InvalidOutput,
+            message: "malformed chunked response".into(),
+        })?;
+        let size_text = String::from_utf8_lossy(&rest[..line_end]).into_owned();
+        let size = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or("0"), 16)
+            .map_err(|_| ModelError::Provider {
+                kind: ErrorKind::InvalidOutput,
+                message: "malformed chunk size".into(),
+            })?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            return Err(ModelError::Provider {
+                kind: ErrorKind::InvalidOutput,
+                message: "truncated chunked response".into(),
+            });
+        }
+        decoded.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        if rest.starts_with(b"\r\n") {
+            rest = &rest[2..];
+        }
+    }
+    Ok(decoded)
+}
+
+fn invalid_output(message: &str) -> ModelError {
+    ModelError::Provider {
+        kind: ErrorKind::InvalidOutput,
+        message: message.into(),
+    }
+}
+
+fn parse_tool_calls(value: Option<&Value>) -> Result<Vec<ToolCall>, ModelError> {
+    let Some(calls) = value.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        let function = call.get("function").unwrap_or(call);
+        let name = function
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_output("tool call without a name"))?;
+        let arguments = match function.get("arguments") {
+            Some(Value::String(text)) => serde_json::from_str(text)
+                .map_err(|_| invalid_output("tool call arguments are not valid JSON"))?,
+            Some(other) => other.clone(),
+            None => json!({}),
+        };
+        parsed.push(ToolCall {
+            id: call
+                .get("id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("call-{index}"), str::to_owned),
+            name: decode_tool_name(name),
+            arguments,
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_openai_reply(text: &str) -> Result<ProviderReply, ModelError> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| invalid_output("provider reply is not JSON"))?;
+    let choice = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .ok_or_else(|| invalid_output("provider reply has no choices"))?;
+    let message = choice
+        .get("message")
+        .ok_or_else(|| invalid_output("provider reply has no message"))?;
+    Ok(ProviderReply {
+        text: message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        tool_calls: parse_tool_calls(message.get("tool_calls"))?,
+        usage: TokenUsage {
+            input_tokens: value
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: value
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        },
+        finish_reason: choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        streamed_chunks: 0,
+    })
+}
+
+fn parse_openai_stream(text: &str) -> Result<ProviderReply, ModelError> {
+    let mut content = String::new();
+    let mut calls: std::collections::BTreeMap<usize, (String, String, String)> =
+        std::collections::BTreeMap::new();
+    let mut usage = TokenUsage::default();
+    let mut finish_reason = None;
+    let mut chunks: u64 = 0;
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" || data.is_empty() {
+            continue;
+        }
+        let value: Value =
+            serde_json::from_str(data).map_err(|_| invalid_output("streamed chunk is not JSON"))?;
+        chunks += 1;
+        if let Some(prompt) = value
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+        {
+            usage.input_tokens = prompt;
+        }
+        if let Some(completion) = value
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+        {
+            usage.output_tokens = completion;
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        else {
+            continue;
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            finish_reason = Some(reason.to_owned());
+        }
+        let Some(delta) = choice.get("delta") else {
+            continue;
+        };
+        if let Some(part) = delta.get("content").and_then(Value::as_str) {
+            content.push_str(part);
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in tool_calls {
+                let index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let entry = calls.entry(index).or_default();
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    id.clone_into(&mut entry.0);
+                }
+                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                    entry.1.push_str(name);
+                }
+                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str)
+                {
+                    entry.2.push_str(arguments);
+                }
+            }
+        }
+    }
+    let mut tool_calls = Vec::new();
+    for (index, (id, name, arguments)) in calls {
+        tool_calls.push(ToolCall {
+            id: if id.is_empty() {
+                format!("call-{index}")
+            } else {
+                id
+            },
+            name: decode_tool_name(&name),
+            arguments: if arguments.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&arguments)
+                    .map_err(|_| invalid_output("streamed tool arguments are not valid JSON"))?
+            },
+        });
+    }
+    Ok(ProviderReply {
+        text: content,
+        tool_calls,
+        usage,
+        finish_reason,
+        streamed_chunks: chunks,
+    })
+}
+
+fn parse_ollama_reply(text: &str) -> Result<ProviderReply, ModelError> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| invalid_output("ollama reply is not JSON"))?;
+    ollama_reply_from(&value, 0)
+}
+
+fn ollama_reply_from(value: &Value, chunks: u64) -> Result<ProviderReply, ModelError> {
+    let message = value
+        .get("message")
+        .ok_or_else(|| invalid_output("ollama reply has no message"))?;
+    Ok(ProviderReply {
+        text: message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        tool_calls: parse_tool_calls(message.get("tool_calls"))?,
+        usage: TokenUsage {
+            input_tokens: value
+                .get("prompt_eval_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: value.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
+        },
+        finish_reason: value
+            .get("done_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        streamed_chunks: chunks,
+    })
+}
+
+fn parse_ollama_stream(text: &str) -> Result<ProviderReply, ModelError> {
+    let mut content = String::new();
+    let mut last: Option<Value> = None;
+    let mut chunks: u64 = 0;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line)
+            .map_err(|_| invalid_output("ollama stream line is not JSON"))?;
+        chunks += 1;
+        if let Some(part) = value.pointer("/message/content").and_then(Value::as_str) {
+            content.push_str(part);
+        }
+        last = Some(value);
+    }
+    let last = last.ok_or_else(|| invalid_output("ollama stream was empty"))?;
+    let mut reply = ollama_reply_from(&last, chunks)?;
+    reply.text = content;
+    Ok(reply)
+}

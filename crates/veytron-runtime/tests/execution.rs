@@ -215,6 +215,7 @@ impl ProviderHandler for BuiltinHandler {
         &'a self,
         offer: &'a ProviderOffer,
         input: Value,
+        _context: veytron_runtime::InvokeContext,
         _cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let id = offer.descriptor.id.clone();
@@ -228,6 +229,7 @@ impl ProviderHandler for SlowHandler {
         &'a self,
         _offer: &'a ProviderOffer,
         _input: Value,
+        _context: veytron_runtime::InvokeContext,
         _cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         Box::pin(async {

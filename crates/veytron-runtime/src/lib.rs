@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+mod agent;
+mod agent_loop;
 mod audit;
 mod authoring;
 mod builtins;
@@ -14,6 +16,7 @@ mod catalog;
 mod executor;
 mod journal;
 pub mod mcp;
+mod model;
 mod policy;
 mod registry;
 mod scheduler;
@@ -31,7 +34,7 @@ pub use catalog::{
 pub use executor::{
     APPROVAL_TIMEOUT, ApprovalRequest, Approver, AuditSink, CancellationToken, DEFAULT_DEADLINE,
     DenyApprover, ExecutionError, ExecutionQueue, ExecutionRequest, ExecutionResult, Executor,
-    IntentEntry, JournalSink, ProviderError, ProviderHandler, queue_priority,
+    IntentEntry, InvokeContext, JournalSink, ProviderError, ProviderHandler, queue_priority,
 };
 pub use policy::{
     ApprovalBinding, Decision, PolicyEngine, PolicyQuery, PolicyRule, canonical_json,
@@ -58,4 +61,23 @@ pub use workflow::{
     StepRunner, StepScope, StepState, SystemClock, ValidationIssue, WorkflowDefinition,
     WorkflowEngine, WorkflowError, WorkflowJournal, check_scope, resolve_value,
     validate_definition,
+};
+
+pub use agent::{
+    AgentError, AgentKind, AgentManifest, AgentRegistry, AgentToolView, Budget, BudgetLedger,
+    DEFAULT_MAX_PARALLEL, DEFAULT_TOKEN_BUDGET, DelegationRights, Designation,
+    ForbiddenAgentAction, LocalityPin, MAX_AGENT_STEPS, MAX_AGENT_TIME_MS, MAX_DELEGATION_DEPTH,
+    ModelBinding, ReauthProof, Reauthenticator, UnavailableReauthenticator, Usage, agent_tool_view,
+    guard_user_only, parse_agent_manifest, valid_agent_id, validate_delegation,
+};
+pub use agent_loop::{
+    AgentAction, AgentRunReport, AgentRunRequest, AgentRunStatus, CapabilityInvoker,
+    MAX_EXTERNAL_CONTENT_CHARS, MAX_PARALLEL_CALLS, MAX_REPEATED_CALLS, cap_chars, run_agent_loop,
+    strip_secret_fields,
+};
+pub use model::{
+    ChatMessage, ChatRequest, ChatResponse, InMemorySecretStore, LatencyClass, Locality,
+    ModelError, ModelProviderConfig, ModelProviderKind, ModelTrait, ModelUsageRecord,
+    RoutingCandidate, RoutingDecision, SecretStore, SecretValue, TokenUsage, ToolCall, ToolSpec,
+    estimate_input_tokens, is_loopback_host, route_chat, url_host,
 };
