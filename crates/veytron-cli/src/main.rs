@@ -39,6 +39,11 @@ enum Command {
         #[command(subcommand)]
         action: PolicyAction,
     },
+    /// Discover or run one stdio MCP server (command confirmed first).
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -72,6 +77,45 @@ enum PolicyAction {
         /// Confirm the change explicitly.
         #[arg(long)]
         confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Confirm the command, discover tools/resources, print the catalog.
+    Discover {
+        /// Stable server install id.
+        #[arg(long)]
+        server_id: String,
+        /// Approved resource URI scheme (repeatable).
+        #[arg(long = "scheme")]
+        schemes: Vec<String>,
+        /// Read-only filesystem grant (repeatable).
+        #[arg(long = "path-grant")]
+        path_grants: Vec<PathBuf>,
+        /// Server command after `--`.
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Discover, then run one capability through policy and approval.
+    Run {
+        /// Capability id, e.g. mcp.alpha.echo.
+        capability_id: String,
+        /// JSON input object.
+        #[arg(long, default_value = "{}")]
+        input: String,
+        /// Stable server install id.
+        #[arg(long)]
+        server_id: String,
+        /// Approved resource URI scheme (repeatable).
+        #[arg(long = "scheme")]
+        schemes: Vec<String>,
+        /// Read-only filesystem grant (repeatable).
+        #[arg(long = "path-grant")]
+        path_grants: Vec<PathBuf>,
+        /// Server command after `--`.
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
     },
 }
 
@@ -167,6 +211,7 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             }
         },
+        Command::Mcp { action } => run_mcp(&paths, action).await?,
         Command::Policy { action } => match action {
             PolicyAction::List => {
                 let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
@@ -221,4 +266,51 @@ fn parse_decision(raw: &str) -> anyhow::Result<veytron_runtime::Decision> {
         "deny" => Ok(veytron_runtime::Decision::Deny),
         other => anyhow::bail!("unknown decision: {other}"),
     }
+}
+
+async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
+    match action {
+        McpAction::Discover {
+            server_id,
+            schemes,
+            path_grants,
+            argv,
+        } => {
+            let output = veytron_cli::app::mcp_run(
+                &paths.db(),
+                &paths.data_dir,
+                &server_id,
+                argv,
+                schemes,
+                path_grants,
+                None,
+                serde_json::json!({}),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        McpAction::Run {
+            capability_id,
+            input,
+            server_id,
+            schemes,
+            path_grants,
+            argv,
+        } => {
+            let input: serde_json::Value = serde_json::from_str(&input)?;
+            let output = veytron_cli::app::mcp_run(
+                &paths.db(),
+                &paths.data_dir,
+                &server_id,
+                argv,
+                schemes,
+                path_grants,
+                Some(&capability_id),
+                input,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+    }
+    Ok(())
 }

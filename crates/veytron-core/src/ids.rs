@@ -2,8 +2,11 @@
 //!
 //! [`CapabilityId`] is validated against the naming contract in
 //! docs/02-domain/capability-contract.md §2: dot-separated lowercase
-//! segments, at least two, last segment a verb from the closed list
-//! (`llm.vision` is the single documented exception).
+//! segments, at least two, last segment a verb from the closed list.
+//! Two documented exceptions: `llm.vision`, and the `mcp.*` namespace
+//! (docs/04-integration/mcp-adapter.md §3), whose last segment is the
+//! external tool or resource name and cannot be forced into the verb
+//! list without renaming the provider's contract.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -54,7 +57,8 @@ impl CapabilityId {
             }
         }
         let last = segments[segments.len() - 1];
-        if raw != "llm.vision" && !VERBS.contains(&last) {
+        let mcp_namespace = segments.len() >= 3 && segments[0] == "mcp";
+        if raw != "llm.vision" && !mcp_namespace && !VERBS.contains(&last) {
             return Err(DomainError::InvalidCapabilityId(raw.to_owned()));
         }
         Ok(Self(raw.to_owned()))

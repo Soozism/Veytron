@@ -67,6 +67,18 @@ pub enum ErrorKind {
     BudgetExceeded,
     /// No `llm.*` provider matches the requested traits.
     ModelUnavailable,
+    /// Provider tool reported an error (masked detail accompanies it).
+    ToolError,
+    /// Request was sent but its effect is unknown (timeout/disconnect).
+    OutcomeUnknown,
+    /// Provider is not reachable; nothing was sent.
+    ProviderUnavailable,
+    /// Peer protocol version is outside the pinned supported set.
+    ProtocolUnsupported,
+    /// Provider concurrency and queue capacity are exhausted.
+    Overloaded,
+    /// Provider output violated its declared schema or size limits.
+    InvalidOutput,
 }
 
 impl ErrorKind {
@@ -91,6 +103,12 @@ impl ErrorKind {
             Self::DelegationCycle => "delegation_cycle",
             Self::BudgetExceeded => "budget_exceeded",
             Self::ModelUnavailable => "model_unavailable",
+            Self::ToolError => "tool_error",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProtocolUnsupported => "protocol_unsupported",
+            Self::Overloaded => "overloaded",
+            Self::InvalidOutput => "invalid_output",
         }
     }
 }

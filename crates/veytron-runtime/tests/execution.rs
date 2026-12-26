@@ -16,7 +16,7 @@ use veytron_core::{
 use veytron_runtime::{
     ApprovalBinding, Approver, AuditSink, CancellationToken, Catalog, Decision, DenyApprover,
     ExecutionOutcome, ExecutionQueue, ExecutionRequest, Executor, IntentEntry, JournalSink,
-    PolicyEngine, PolicyQuery, PolicyRule, ProviderHandler, ProviderOffer, Registry,
+    PolicyEngine, PolicyQuery, PolicyRule, ProviderError, ProviderHandler, ProviderOffer, Registry,
     ResolveRequest, builtin_offers, canonical_json, invoke_builtin, is_builtin, queue_priority,
     resolve,
 };
@@ -216,9 +216,9 @@ impl ProviderHandler for BuiltinHandler {
         offer: &'a ProviderOffer,
         input: Value,
         _cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ErrorKind>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let id = offer.descriptor.id.clone();
-        Box::pin(async move { invoke_builtin(&id, &input) })
+        Box::pin(async move { invoke_builtin(&id, &input).map_err(ProviderError::from) })
     }
 }
 
@@ -229,7 +229,7 @@ impl ProviderHandler for SlowHandler {
         _offer: &'a ProviderOffer,
         _input: Value,
         _cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ErrorKind>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Ok(json!({"text": "late"}))
