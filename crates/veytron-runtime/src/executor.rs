@@ -100,6 +100,16 @@ pub struct ExecutionRequest {
     pub deadline: Duration,
     /// Resolver constraints.
     pub constraints: ResolveRequest,
+    /// Idempotency key (workflow step / scheduler occurrence), journaled
+    /// with intent and reused verbatim on resume.
+    pub idempotency_key: Option<String>,
+    /// True when a registered workflow's approved sensitive scope covers
+    /// this exact invocation: an `ask` decision is satisfied by the
+    /// registration approval (audited), a `deny` never is.
+    pub scope_approved: bool,
+    /// Provider the approved scope was registered against; scope
+    /// approval only applies when resolution picks this provider.
+    pub scope_provider_id: Option<String>,
 }
 
 impl ExecutionRequest {
@@ -125,6 +135,9 @@ impl ExecutionRequest {
             trigger,
             deadline: DEFAULT_DEADLINE,
             constraints: ResolveRequest::default(),
+            idempotency_key: None,
+            scope_approved: false,
+            scope_provider_id: None,
         }
     }
 }
@@ -243,6 +256,10 @@ pub struct IntentEntry<'a> {
     pub resolution_json: &'a str,
     /// Policy decision applied.
     pub policy_decision: Decision,
+    /// Idempotency key journaled with intent, when present.
+    pub idempotency_key: Option<&'a str>,
+    /// Whether registration scope approval satisfied an `ask`.
+    pub scope_approved: bool,
 }
 
 /// Audit sink for policy and approval decisions. A decision without an
@@ -387,7 +404,28 @@ where
                 "policy denies this invocation",
             ));
         }
-        if decision == Decision::Ask {
+        let scope_applies = request.scope_approved
+            && request
+                .scope_provider_id
+                .as_deref()
+                .is_none_or(|provider| provider == offer.provider_id.as_str());
+        if decision == Decision::Ask && scope_applies {
+            self.audit
+                .record(
+                    "workflow_scope_approved",
+                    &request.correlation_id,
+                    &serde_json::json!({
+                        "capability_id": request.capability_id.as_str(),
+                        "provider_id": offer.provider_id.as_str(),
+                        "principal_id": request.principal.id,
+                        "idempotency_key": request.idempotency_key,
+                    })
+                    .to_string(),
+                )
+                .map_err(|e| {
+                    ExecutionError::new(ErrorKind::Internal, format!("audit failed: {e}"))
+                })?;
+        } else if decision == Decision::Ask {
             self.request_approval(policy, &request, &offer, &canonical_input)
                 .await?;
         }
@@ -401,6 +439,8 @@ where
                 registry_version: resolution.registry_version,
                 resolution_json: &resolution_json,
                 policy_decision: decision,
+                idempotency_key: request.idempotency_key.as_deref(),
+                scope_approved: request.scope_approved,
             })
             .map_err(|e| {
                 ExecutionError::new(ErrorKind::Internal, format!("journal intent failed: {e}"))

@@ -1,0 +1,1202 @@
+//! Scheduler + workflow service wiring: registration with approved
+//! scope, unattended scheduled execution through the executor, missed
+//! runs, overlap, main-agent queueing, and the daily-report setup.
+//!
+//! The daemon ticks this service; the CLI drives the same functions for
+//! manual runs and tests use a fake `now`. Every fire is claimed in one
+//! SQLite transaction before any execution starts.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use veytron_core::{
+    CapabilityId, ErrorKind, Idempotency, Principal, PrincipalChain, PrincipalKind, TriggerSource,
+};
+use veytron_runtime::{
+    Approver, AuthoringService, CancellationToken, DenyApprover, EventWaiter, Executor, LlmChat,
+    Occurrence, OnUnavailable, OverlapDecision, PolicyEngine, RegisteredWorkflow, RegistrySnapshot,
+    RunRecord, RunState, Schedule, ScheduleKind, ScheduleState, ScheduleTarget, StepFailure,
+    StepInvocation, StepOutput, StepRunner, SystemClock, WorkflowDefinition, WorkflowEngine,
+    WorkflowError, local_date, overlap_decision, plan_missed, validate_definition,
+};
+
+use crate::app::{AppError, RuntimeHandler, SharedStore, StoreAudit, StoreJournal, open_app};
+use crate::automation_store::{
+    AgentQueueRecord, OccurrenceRecord, StoreWorkflowJournal, StoreWorkflowStore,
+};
+use crate::mcp_host::McpHost;
+use crate::store::now_unix_ms;
+
+/// Grace window: an occurrence fired within this of its scheduled time
+/// is on-time, not missed.
+pub const MISSED_GRACE_MS: i64 = 60_000;
+
+/// Report of one scheduler tick.
+#[derive(Debug, Default, Serialize)]
+pub struct TickReport {
+    /// Occurrences fired this tick.
+    pub fired: Vec<String>,
+    /// Occurrences skipped by missed/overlap policy (journaled).
+    pub skipped: Vec<String>,
+    /// Occurrences queued by overlap policy.
+    pub queued: Vec<String>,
+    /// Main-agent requests queued.
+    pub agent_queued: Vec<String>,
+    /// Occurrences that failed (including `agent_unavailable`).
+    pub failed: Vec<String>,
+    /// Expired main-agent queue entries.
+    pub expired: Vec<String>,
+}
+
+/// Step runner backed by the real executor.
+struct ExecutorRunner {
+    executor: Executor<RuntimeHandler, StoreJournal, StoreAudit>,
+    snapshot: RegistrySnapshot,
+    policy: PolicyEngine,
+}
+
+impl StepRunner for ExecutorRunner {
+    fn invoke<'a>(
+        &'a self,
+        invocation: StepInvocation,
+    ) -> Pin<Box<dyn Future<Output = Result<StepOutput, StepFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            let execution_id = uuid::Uuid::now_v7().to_string();
+            let mut request = veytron_runtime::ExecutionRequest::new(
+                execution_id.clone(),
+                invocation.correlation_id.clone(),
+                invocation.capability_id.clone(),
+                invocation.input.clone(),
+                Principal {
+                    kind: PrincipalKind::WorkflowRun,
+                    id: invocation.run_id.clone(),
+                },
+                PrincipalChain {
+                    principals: vec![
+                        Principal::user(),
+                        Principal {
+                            kind: PrincipalKind::WorkflowRun,
+                            id: invocation.run_id.clone(),
+                        },
+                    ],
+                },
+                invocation.trigger,
+            );
+            request.major_version = invocation.major_version;
+            request.idempotency_key = Some(invocation.idempotency_key.clone());
+            request.scope_approved = invocation.scope_approved;
+            request.scope_provider_id = invocation.scope_provider_id.clone();
+            self.executor
+                .execute(
+                    &self.snapshot,
+                    &self.policy,
+                    request,
+                    CancellationToken::new(),
+                )
+                .await
+                .map(|result| StepOutput {
+                    output: result.output,
+                    execution_id,
+                    model_cost_micros: 0,
+                })
+                .map_err(|error| StepFailure {
+                    kind: error.kind,
+                    message: error.message,
+                })
+        })
+    }
+
+    fn idempotency_of(&self, capability_id: &CapabilityId, major: u64) -> Option<Idempotency> {
+        self.snapshot
+            .offers_for(capability_id)
+            .iter()
+            .find(|offer| offer.descriptor.version.major == major)
+            .map(|offer| offer.descriptor.idempotency)
+    }
+}
+
+/// Event waiter over the durable events table.
+struct StoreEventWaiter {
+    store: SharedStore,
+}
+
+impl EventWaiter for StoreEventWaiter {
+    fn wait<'a>(
+        &'a self,
+        topic: &'a str,
+        after_ms: i64,
+        deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, StepFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(deadline_ms);
+            loop {
+                let payload = {
+                    let guard = self.store.lock().map_err(|_| StepFailure {
+                        kind: ErrorKind::Internal,
+                        message: "store lock poisoned".to_owned(),
+                    })?;
+                    guard
+                        .event_payload_after(topic, after_ms)
+                        .map_err(|error| StepFailure {
+                            kind: ErrorKind::Internal,
+                            message: error.to_string(),
+                        })?
+                };
+                if payload.is_some() {
+                    return Ok(payload);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+    }
+}
+
+/// The automation service over one store/registry/policy snapshot.
+pub struct Automation {
+    store: SharedStore,
+    snapshot: RegistrySnapshot,
+    policy: PolicyEngine,
+    host: Option<Arc<McpHost>>,
+    approver: Arc<dyn Approver>,
+}
+
+impl Automation {
+    /// Opens the app store (registering built-in + local offers) and
+    /// builds the service. `approver` is the interactive channel for
+    /// manual runs; scheduled execution always uses denial for anything
+    /// outside the approved scope.
+    ///
+    /// # Errors
+    /// [`AppError`] when the store cannot be opened.
+    pub fn open(
+        db_path: &std::path::Path,
+        host: Option<Arc<McpHost>>,
+        approver: Arc<dyn Approver>,
+    ) -> Result<Self, AppError> {
+        let (store, registry, policy) = open_app(db_path)?;
+        Ok(Self::from_parts(
+            store,
+            registry.snapshot(),
+            policy,
+            host,
+            approver,
+        ))
+    }
+
+    /// Builds from already-open parts (tests, daemon, MCP sessions).
+    #[must_use]
+    pub fn from_parts(
+        store: SharedStore,
+        snapshot: RegistrySnapshot,
+        policy: PolicyEngine,
+        host: Option<Arc<McpHost>>,
+        approver: Arc<dyn Approver>,
+    ) -> Self {
+        Self {
+            store,
+            snapshot,
+            policy,
+            host,
+            approver,
+        }
+    }
+
+    /// Shared store handle.
+    #[must_use]
+    pub fn store(&self) -> SharedStore {
+        Arc::clone(&self.store)
+    }
+
+    /// Registry snapshot in use.
+    #[must_use]
+    pub fn snapshot(&self) -> &RegistrySnapshot {
+        &self.snapshot
+    }
+
+    /// Policy engine in use.
+    #[must_use]
+    pub fn policy(&self) -> &PolicyEngine {
+        &self.policy
+    }
+
+    fn engine(
+        &self,
+        unattended: bool,
+    ) -> WorkflowEngine<StoreWorkflowJournal, ExecutorRunner, StoreEventWaiter, SystemClock> {
+        let approver: Arc<dyn Approver> = if unattended {
+            Arc::new(DenyApprover)
+        } else {
+            Arc::clone(&self.approver)
+        };
+        let executor = Executor::new(
+            Arc::new(RuntimeHandler {
+                store: Arc::clone(&self.store),
+                host: self.host.clone(),
+            }),
+            Arc::new(StoreJournal(Arc::clone(&self.store))),
+            Arc::new(StoreAudit(Arc::clone(&self.store))),
+            approver,
+        );
+        WorkflowEngine::new(
+            Arc::new(StoreWorkflowJournal(Arc::clone(&self.store))),
+            Arc::new(ExecutorRunner {
+                executor,
+                snapshot: self.snapshot.clone(),
+                policy: self.policy.clone(),
+            }),
+            Arc::new(StoreEventWaiter {
+                store: Arc::clone(&self.store),
+            }),
+            Arc::new(SystemClock),
+        )
+    }
+
+    fn audit(&self, kind: &str, correlation_id: &str, detail: &Value) {
+        if let Ok(mut guard) = self.store.lock() {
+            let _ = guard.append_audit(kind, correlation_id, &detail.to_string());
+        }
+    }
+
+    /// Validates and registers a workflow definition. Registration is
+    /// an interactive user act: `interactive` must be true, and the
+    /// approved sensitive scope is derived and stored with the version.
+    ///
+    /// # Errors
+    /// [`AppError`] on validation, non-interactive registration, or a
+    /// duplicate version.
+    pub fn register_workflow(
+        &self,
+        definition: WorkflowDefinition,
+        interactive: bool,
+    ) -> Result<RegisteredWorkflow, AppError> {
+        if !interactive {
+            return Err(AppError::InvalidInput(
+                "workflow registration requires an interactive user channel".to_owned(),
+            ));
+        }
+        let scope = validate_definition(
+            &definition,
+            &self.snapshot,
+            &self.policy,
+            TriggerSource::Schedule,
+        )
+        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let registered = RegisteredWorkflow {
+            definition,
+            approved_scope: scope,
+            registered_at_ms: now_unix_ms(),
+        };
+        {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+            guard.register_workflow(&registered)?;
+        }
+        self.audit(
+            "workflow_registered",
+            &registered.definition.id,
+            &json!({
+                "workflow_id": registered.definition.id,
+                "version": registered.definition.version.to_string(),
+                "non_deterministic": registered.definition.non_deterministic(),
+                "scope_steps": registered.approved_scope.steps.len(),
+                "channel": "interactive_cli",
+            }),
+        );
+        Ok(registered)
+    }
+
+    /// Loads a registered workflow.
+    ///
+    /// # Errors
+    /// [`AppError`] when unknown or the store fails.
+    pub fn load_workflow(
+        &self,
+        workflow_id: &str,
+        version: Option<&str>,
+    ) -> Result<RegisteredWorkflow, AppError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        guard
+            .load_workflow(workflow_id, version)?
+            .ok_or_else(|| AppError::InvalidInput(format!("workflow {workflow_id} not registered")))
+    }
+
+    /// Runs a registered workflow manually (interactive approver).
+    ///
+    /// # Errors
+    /// [`AppError`] on unknown workflow or run failure.
+    pub async fn run_workflow(
+        &self,
+        workflow_id: &str,
+        version: Option<&str>,
+        input: Value,
+    ) -> Result<RunRecord, AppError> {
+        let workflow = self.load_workflow(workflow_id, version)?;
+        self.engine(false)
+            .start_run(
+                uuid::Uuid::now_v7().to_string(),
+                uuid::Uuid::now_v7().to_string(),
+                workflow,
+                input,
+                TriggerSource::Manual,
+                None,
+                None,
+            )
+            .await
+            .map_err(workflow_error)
+    }
+
+    /// Resumes an incomplete run (crash recovery).
+    ///
+    /// # Errors
+    /// [`AppError`] on unknown run or failure.
+    pub async fn resume_run(&self, run_id: &str) -> Result<RunRecord, AppError> {
+        self.engine(true)
+            .resume_run(run_id)
+            .await
+            .map_err(workflow_error)
+    }
+
+    /// Resumes every incomplete run; returns how many were resumed.
+    /// Waiting runs whose unknown step needs a user decision stay
+    /// waiting and are not counted as failures.
+    pub async fn resume_incomplete(&self) -> usize {
+        let runs = {
+            let Ok(guard) = self.store.lock() else {
+                return 0;
+            };
+            guard.incomplete_runs().unwrap_or_default()
+        };
+        let mut resumed = 0;
+        for run in runs {
+            if run.state == RunState::Waiting {
+                continue;
+            }
+            if self.resume_run(&run.run_id).await.is_ok() {
+                resumed += 1;
+            }
+        }
+        resumed
+    }
+
+    /// Creates a schedule after validating the definition and its
+    /// target. Workflow targets must name a *registered* workflow —
+    /// drafts can never be scheduled. Computes the first
+    /// `next_fire_at` from `now_ms`.
+    ///
+    /// # Errors
+    /// [`AppError`] on invalid definition or unknown target.
+    pub fn create_schedule(
+        &self,
+        mut schedule: Schedule,
+        now_ms: i64,
+    ) -> Result<Schedule, AppError> {
+        schedule
+            .validate()
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        match &schedule.target {
+            ScheduleTarget::Workflow {
+                workflow_id,
+                version,
+                ..
+            } => {
+                self.load_workflow(workflow_id, version.as_deref())?;
+            }
+            ScheduleTarget::Capability { capability_id, .. } => {
+                let parsed = CapabilityId::parse(capability_id)
+                    .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+                if self.snapshot.offers_for(&parsed).is_empty() {
+                    return Err(AppError::InvalidInput(format!(
+                        "no provider offers {capability_id}"
+                    )));
+                }
+            }
+            ScheduleTarget::MainAgent { .. } => {}
+        }
+        let next = schedule
+            .next_occurrence_after(now_ms)
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        schedule.next_fire_at_ms = next.map(|occurrence| occurrence.scheduled_at_ms);
+        if schedule.next_fire_at_ms.is_none() {
+            schedule.state = ScheduleState::Completed;
+        } else if schedule.state == ScheduleState::Completed {
+            schedule.state = ScheduleState::Enabled;
+        }
+        {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+            guard.upsert_schedule(&schedule)?;
+        }
+        self.audit(
+            "schedule_created",
+            &schedule.id,
+            &json!({
+                "schedule_id": schedule.id,
+                "next_fire_at_ms": schedule.next_fire_at_ms,
+                "missed_policy": format!("{:?}", schedule.missed_policy),
+            }),
+        );
+        Ok(schedule)
+    }
+
+    /// Enables/disables a schedule, recomputing `next_fire_at` from
+    /// `now_ms` on enable (occurrences while disabled do not catch up).
+    ///
+    /// # Errors
+    /// [`AppError`] on unknown schedule.
+    pub fn set_schedule_state(
+        &self,
+        schedule_id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<Schedule, AppError> {
+        let mut schedule = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+            guard.load_schedule(schedule_id)?.ok_or_else(|| {
+                AppError::InvalidInput(format!("schedule {schedule_id} not found"))
+            })?
+        };
+        if schedule.state == ScheduleState::Completed {
+            return Err(AppError::InvalidInput(format!(
+                "schedule {schedule_id} is completed and cannot change state"
+            )));
+        }
+        if enabled {
+            schedule.state = ScheduleState::Enabled;
+            schedule.next_fire_at_ms = schedule
+                .next_occurrence_after(now_ms)
+                .map_err(|error| AppError::InvalidInput(error.to_string()))?
+                .map(|occurrence| occurrence.scheduled_at_ms);
+            if schedule.next_fire_at_ms.is_none() {
+                schedule.state = ScheduleState::Completed;
+            }
+        } else {
+            schedule.state = ScheduleState::Disabled;
+        }
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        guard.upsert_schedule(&schedule)?;
+        Ok(schedule)
+    }
+
+    /// One scheduler tick at `now_ms`: expire agent queue, fire queued
+    /// overlap occurrences whose slot freed, then claim and fire every
+    /// due occurrence of every enabled schedule. Execution is
+    /// unattended: anything outside the approved scope is denied, not
+    /// prompted.
+    pub async fn tick(&self, now_ms: i64) -> TickReport {
+        let mut report = TickReport::default();
+        if let Ok(guard) = self.store.lock() {
+            report.expired = guard.expire_agent_queue(now_ms).unwrap_or_default();
+        }
+        for occurrence_id in &report.expired {
+            self.audit(
+                "schedule_agent_queue_expired",
+                occurrence_id,
+                &json!({"occurrence_id": occurrence_id, "error_kind": "agent_unavailable"}),
+            );
+        }
+        self.fire_queued(now_ms, &mut report).await;
+        let schedules = {
+            let Ok(guard) = self.store.lock() else {
+                return report;
+            };
+            guard.list_schedules().unwrap_or_default()
+        };
+        for schedule in schedules {
+            if schedule.state != ScheduleState::Enabled {
+                continue;
+            }
+            let Some(next_fire) = schedule.next_fire_at_ms else {
+                continue;
+            };
+            let jitter_probe = Occurrence {
+                occurrence_id: format!("{}@{}", schedule.id, next_fire),
+                scheduled_at_ms: next_fire,
+                local: String::new(),
+                dst: None,
+            };
+            if next_fire + schedule.jitter_ms_for(&jitter_probe) > now_ms {
+                continue;
+            }
+            self.tick_schedule(&schedule, now_ms, &mut report).await;
+        }
+        report
+    }
+
+    async fn fire_queued(&self, now_ms: i64, report: &mut TickReport) {
+        let queued = {
+            let Ok(guard) = self.store.lock() else {
+                return;
+            };
+            guard.queued_occurrences().unwrap_or_default()
+        };
+        for record in queued {
+            let (schedule, running) = {
+                let Ok(guard) = self.store.lock() else {
+                    return;
+                };
+                let schedule = guard.load_schedule(&record.schedule_id).ok().flatten();
+                let running = guard
+                    .count_occurrences(&record.schedule_id, &["fired"])
+                    .unwrap_or(0);
+                (schedule, running)
+            };
+            let Some(schedule) = schedule else {
+                continue;
+            };
+            if running > 0 {
+                continue;
+            }
+            if let Ok(guard) = self.store.lock() {
+                let _ = guard.update_occurrence(&record.occurrence_id, "fired", None, None);
+            }
+            self.execute_occurrence(&schedule, &record, now_ms, report)
+                .await;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // claim + audit + fire in one place
+    async fn tick_schedule(&self, schedule: &Schedule, now_ms: i64, report: &mut TickReport) {
+        let Some(next_fire) = schedule.next_fire_at_ms else {
+            return;
+        };
+        // Plan from just before the earliest un-fired occurrence.
+        let plan = match plan_missed(schedule, next_fire - 1, now_ms) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.mark_broken(schedule, &error.to_string());
+                report.failed.push(schedule.id.clone());
+                return;
+            }
+        };
+        let (running, already_queued) = {
+            let Ok(guard) = self.store.lock() else {
+                return;
+            };
+            (
+                guard
+                    .count_occurrences(&schedule.id, &["fired"])
+                    .unwrap_or(0),
+                guard
+                    .count_occurrences(&schedule.id, &["queued"])
+                    .unwrap_or(0)
+                    > 0,
+            )
+        };
+        let mut records: Vec<OccurrenceRecord> = Vec::new();
+        let mut to_fire: Vec<OccurrenceRecord> = Vec::new();
+        for occurrence in &plan.skipped {
+            records.push(Self::occurrence_record(
+                schedule,
+                occurrence,
+                "skipped",
+                now_ms,
+                Some(format!(
+                    "missed-run policy {:?}; {} skipped in total",
+                    schedule.missed_policy, plan.skipped_total
+                )),
+            ));
+            report.skipped.push(occurrence.occurrence_id.clone());
+        }
+        let mut running_now = usize::try_from(running).unwrap_or(0);
+        let mut queued_now = already_queued;
+        for occurrence in &plan.fire {
+            let decision = overlap_decision(schedule.overlap_policy, running_now, queued_now);
+            match decision {
+                OverlapDecision::Fire => {
+                    let record =
+                        Self::occurrence_record(schedule, occurrence, "fired", now_ms, None);
+                    records.push(record.clone());
+                    to_fire.push(record);
+                    running_now += 1;
+                }
+                OverlapDecision::Queue => {
+                    let record =
+                        Self::occurrence_record(schedule, occurrence, "queued", now_ms, None);
+                    records.push(record);
+                    report.queued.push(occurrence.occurrence_id.clone());
+                    queued_now = true;
+                }
+                OverlapDecision::Skip => {
+                    records.push(Self::occurrence_record(
+                        schedule,
+                        occurrence,
+                        "overlap_skipped",
+                        now_ms,
+                        Some("overlap policy".to_owned()),
+                    ));
+                    report.skipped.push(occurrence.occurrence_id.clone());
+                }
+            }
+        }
+        let new_next = plan.next.as_ref().map(|o| o.scheduled_at_ms);
+        let new_state = if new_next.is_none() {
+            ScheduleState::Completed
+        } else {
+            ScheduleState::Enabled
+        };
+        let mut updated = schedule.clone();
+        updated.next_fire_at_ms = new_next;
+        updated.state = new_state;
+        let inserted = {
+            let Ok(mut guard) = self.store.lock() else {
+                return;
+            };
+            guard
+                .claim_occurrences(
+                    &schedule.id,
+                    Some(next_fire),
+                    &records,
+                    new_next,
+                    new_state,
+                    &updated,
+                )
+                .ok()
+                .flatten()
+        };
+        let Some(inserted) = inserted else {
+            // Another tick claimed this window; firing again would
+            // duplicate occurrences.
+            return;
+        };
+        for record in &records {
+            self.audit(
+                "schedule_occurrence",
+                &record.occurrence_id,
+                &json!({
+                    "occurrence_id": record.occurrence_id,
+                    "schedule_id": record.schedule_id,
+                    "scheduled_at_ms": record.scheduled_at_ms,
+                    "status": record.status,
+                    "missed": record.missed,
+                    "dst": record.dst_mark,
+                    "jitter_ms": record.jitter_ms,
+                    "trigger": "schedule",
+                }),
+            );
+        }
+        for record in to_fire {
+            // Only newly inserted fire records execute; a pre-existing
+            // occurrence id is never re-fired.
+            if inserted.contains(&record.occurrence_id) {
+                self.execute_occurrence(schedule, &record, now_ms, report)
+                    .await;
+            }
+        }
+    }
+
+    fn occurrence_record(
+        schedule: &Schedule,
+        occurrence: &Occurrence,
+        status: &str,
+        now_ms: i64,
+        detail: Option<String>,
+    ) -> OccurrenceRecord {
+        OccurrenceRecord {
+            occurrence_id: occurrence.occurrence_id.clone(),
+            schedule_id: schedule.id.clone(),
+            scheduled_at_ms: occurrence.scheduled_at_ms,
+            status: status.to_owned(),
+            missed: occurrence.scheduled_at_ms < now_ms - MISSED_GRACE_MS,
+            dst_mark: occurrence.dst.map(|mark| mark.as_str().to_owned()),
+            jitter_ms: schedule.jitter_ms_for(occurrence),
+            detail,
+            created_at_ms: now_ms,
+            finished_at_ms: if status == "skipped" || status == "overlap_skipped" {
+                Some(now_ms)
+            } else {
+                None
+            },
+        }
+    }
+
+    fn mark_broken(&self, schedule: &Schedule, reason: &str) {
+        let mut broken = schedule.clone();
+        broken.state = ScheduleState::Broken;
+        if let Ok(guard) = self.store.lock() {
+            let _ = guard.upsert_schedule(&broken);
+        }
+        self.audit(
+            "schedule_broken",
+            &schedule.id,
+            &json!({"schedule_id": schedule.id, "reason": reason}),
+        );
+    }
+
+    async fn execute_occurrence(
+        &self,
+        schedule: &Schedule,
+        record: &OccurrenceRecord,
+        now_ms: i64,
+        report: &mut TickReport,
+    ) {
+        report.fired.push(record.occurrence_id.clone());
+        let outcome: Result<String, (ErrorKind, String)> = match &schedule.target {
+            ScheduleTarget::Workflow {
+                workflow_id,
+                version,
+                input,
+            } => {
+                self.run_scheduled_workflow(
+                    schedule,
+                    record,
+                    workflow_id,
+                    version.as_deref(),
+                    input,
+                )
+                .await
+            }
+            ScheduleTarget::Capability {
+                capability_id,
+                major_version,
+                input,
+            } => {
+                self.run_scheduled_capability(
+                    schedule,
+                    record,
+                    capability_id,
+                    *major_version,
+                    input,
+                )
+                .await
+            }
+            ScheduleTarget::MainAgent {
+                task,
+                budget,
+                on_unavailable,
+                queue_ttl_seconds,
+                fallback_agent_id,
+            } => {
+                // No main agent exists until the agent group lands; the
+                // occurrence is queued or failed explicitly, never lost,
+                // and deterministic schedules are unaffected.
+                match on_unavailable {
+                    OnUnavailable::Fail => Err((
+                        ErrorKind::AgentUnavailable,
+                        "no main agent designated".to_owned(),
+                    )),
+                    OnUnavailable::Queue => {
+                        let ttl_ms = i64::try_from(queue_ttl_seconds.unwrap_or(0))
+                            .unwrap_or(0)
+                            .saturating_mul(1000);
+                        let queued = {
+                            let Ok(guard) = self.store.lock() else {
+                                return;
+                            };
+                            guard
+                                .enqueue_agent_request(&AgentQueueRecord {
+                                    occurrence_id: record.occurrence_id.clone(),
+                                    schedule_id: schedule.id.clone(),
+                                    task: task.clone(),
+                                    budget_json: serde_json::to_string(budget).unwrap_or_default(),
+                                    fallback_agent_id: fallback_agent_id.clone(),
+                                    status: "queued".to_owned(),
+                                    expires_at_ms: now_ms.saturating_add(ttl_ms),
+                                })
+                                .unwrap_or(false)
+                        };
+                        if queued {
+                            report.agent_queued.push(record.occurrence_id.clone());
+                        }
+                        Ok("queued_agent".to_owned())
+                    }
+                }
+            }
+        };
+        let (status, detail) = match &outcome {
+            Ok(status) => (status.clone(), None),
+            Err((kind, message)) => {
+                report.failed.push(record.occurrence_id.clone());
+                let status = if *kind == ErrorKind::AgentUnavailable {
+                    "agent_unavailable"
+                } else {
+                    "failed"
+                };
+                (
+                    status.to_owned(),
+                    Some(format!("{}: {message}", kind.as_str())),
+                )
+            }
+        };
+        if let Ok(guard) = self.store.lock() {
+            let _ = guard.update_occurrence(
+                &record.occurrence_id,
+                &status,
+                detail.as_deref(),
+                Some(now_unix_ms()),
+            );
+        }
+        self.audit(
+            "schedule_occurrence_finished",
+            &record.occurrence_id,
+            &json!({
+                "occurrence_id": record.occurrence_id,
+                "status": status,
+                "detail": detail,
+                "missed": record.missed,
+            }),
+        );
+    }
+
+    async fn run_scheduled_workflow(
+        &self,
+        schedule: &Schedule,
+        record: &OccurrenceRecord,
+        workflow_id: &str,
+        version: Option<&str>,
+        input: &Value,
+    ) -> Result<String, (ErrorKind, String)> {
+        let workflow = self.load_workflow(workflow_id, version).map_err(|error| {
+            // Deleted target: schedule goes broken, never silently runs.
+            self.mark_broken(schedule, &error.to_string());
+            (ErrorKind::NotFound, error.to_string())
+        })?;
+        let mut run_input = input.clone();
+        // Inject run.date from the scheduled local date when the
+        // workflow declares it and the schedule input does not set it.
+        if run_input.get("date").is_none()
+            && workflow
+                .definition
+                .run_input_schema
+                .get("properties")
+                .and_then(|properties| properties.get("date"))
+                .is_some()
+        {
+            let timezone = match &schedule.kind {
+                ScheduleKind::Cron { timezone, .. } | ScheduleKind::Once { timezone, .. } => {
+                    timezone.clone()
+                }
+                ScheduleKind::Interval { .. } => "Asia/Tehran".to_owned(),
+            };
+            if let Ok(date) = local_date(&timezone, record.scheduled_at_ms)
+                && let Some(object) = run_input.as_object_mut()
+            {
+                object.insert("date".to_owned(), Value::String(date));
+            }
+        }
+        let correlation_id = format!("schedule:{}", record.occurrence_id);
+        let run = self
+            .engine(true)
+            .start_run(
+                uuid::Uuid::now_v7().to_string(),
+                correlation_id,
+                workflow,
+                run_input,
+                TriggerSource::Schedule,
+                Some(record.occurrence_id.clone()),
+                Some(schedule.id.clone()),
+            )
+            .await
+            .map_err(|error| match error {
+                WorkflowError::Journal(message) => (ErrorKind::Conflict, message),
+                WorkflowError::Run { kind, message } => (kind, message),
+                WorkflowError::Validation(issues) => {
+                    (ErrorKind::InvalidInput, format!("{issues:?}"))
+                }
+            })?;
+        match run.state {
+            RunState::Succeeded => Ok("completed".to_owned()),
+            RunState::Compensated => Ok("compensated".to_owned()),
+            RunState::Waiting => Ok("waiting".to_owned()),
+            _ => Err((
+                ErrorKind::Internal,
+                format!("workflow run {} ended {}", run.run_id, run.state.as_str()),
+            )),
+        }
+    }
+
+    async fn run_scheduled_capability(
+        &self,
+        _schedule: &Schedule,
+        record: &OccurrenceRecord,
+        capability_id: &str,
+        major_version: u64,
+        input: &Value,
+    ) -> Result<String, (ErrorKind, String)> {
+        let parsed = CapabilityId::parse(capability_id)
+            .map_err(|error| (ErrorKind::InvalidInput, error.to_string()))?;
+        let executor = Executor::new(
+            Arc::new(RuntimeHandler {
+                store: Arc::clone(&self.store),
+                host: self.host.clone(),
+            }),
+            Arc::new(StoreJournal(Arc::clone(&self.store))),
+            Arc::new(StoreAudit(Arc::clone(&self.store))),
+            Arc::new(DenyApprover) as Arc<dyn Approver>,
+        );
+        let mut request = veytron_runtime::ExecutionRequest::new(
+            uuid::Uuid::now_v7().to_string(),
+            format!("schedule:{}", record.occurrence_id),
+            parsed,
+            input.clone(),
+            Principal::user(),
+            PrincipalChain::root(),
+            TriggerSource::Schedule,
+        );
+        request.major_version = major_version;
+        request.idempotency_key = Some(format!("schedule:{}", record.occurrence_id));
+        executor
+            .execute(
+                &self.snapshot,
+                &self.policy,
+                request,
+                CancellationToken::new(),
+            )
+            .await
+            .map(|_| "completed".to_owned())
+            .map_err(|error| (error.kind, error.message))
+    }
+
+    /// Authoring service over this store; `chat` is the injected
+    /// `llm.chat` interface (`None` until a model provider exists).
+    #[must_use]
+    pub fn authoring(
+        &self,
+        chat: Option<Arc<dyn LlmChat>>,
+    ) -> AuthoringService<StoreWorkflowStore> {
+        AuthoringService::new(chat, Arc::new(StoreWorkflowStore(Arc::clone(&self.store))))
+    }
+
+    /// Reconciles occurrences claimed before a crash: terminal runs
+    /// close their occurrence, occurrences with no run are marked
+    /// failed explicitly and never re-fired (exactly-once). Call at
+    /// daemon startup under the daemon lock, after resuming runs.
+    #[must_use]
+    pub fn reconcile_occurrences(&self) -> usize {
+        let unfinished = {
+            let Ok(guard) = self.store.lock() else {
+                return 0;
+            };
+            guard.unfinished_occurrences().unwrap_or_default()
+        };
+        let mut reconciled = 0;
+        for record in unfinished {
+            let run = {
+                let Ok(guard) = self.store.lock() else {
+                    return reconciled;
+                };
+                guard
+                    .run_for_occurrence(&record.occurrence_id)
+                    .ok()
+                    .flatten()
+            };
+            let (status, detail) = match &run {
+                Some(run) if run.state == RunState::Succeeded => {
+                    ("completed", "reconciled after restart".to_owned())
+                }
+                Some(run) if run.state.is_terminal() => (
+                    "failed",
+                    format!("run ended {}; reconciled after restart", run.state.as_str()),
+                ),
+                Some(_) => continue,
+                None => (
+                    "failed",
+                    "crash after claim before run creation; not re-fired".to_owned(),
+                ),
+            };
+            if let Ok(guard) = self.store.lock() {
+                let _ = guard.update_occurrence(
+                    &record.occurrence_id,
+                    status,
+                    Some(&detail),
+                    Some(now_unix_ms()),
+                );
+                reconciled += 1;
+            }
+        }
+        reconciled
+    }
+
+    /// Earliest next fire across enabled schedules (daemon sleep bound).
+    #[must_use]
+    pub fn next_wake_ms(&self) -> Option<i64> {
+        let guard = self.store.lock().ok()?;
+        guard
+            .list_schedules()
+            .ok()?
+            .iter()
+            .filter(|schedule| schedule.state == ScheduleState::Enabled)
+            .filter_map(|schedule| {
+                schedule.next_fire_at_ms.map(|next| {
+                    let probe = Occurrence {
+                        occurrence_id: format!("{}@{}", schedule.id, next),
+                        scheduled_at_ms: next,
+                        local: String::new(),
+                        dst: None,
+                    };
+                    next + schedule.jitter_ms_for(&probe)
+                })
+            })
+            .min()
+    }
+}
+
+fn workflow_error(error: WorkflowError) -> AppError {
+    match error {
+        WorkflowError::Validation(issues) => AppError::InvalidInput(format!("{issues:?}")),
+        WorkflowError::Run { kind, message } => AppError::Execution { kind, message },
+        WorkflowError::Journal(message) => AppError::InvalidInput(message),
+    }
+}
+
+/// Daily-report workflow definition: activity read -> optional MCP note
+/// step -> report generation -> scoped file write with compensation.
+#[must_use]
+pub fn daily_report_definition(
+    report_dir: &str,
+    timezone: &str,
+    mcp_capability: Option<&str>,
+) -> WorkflowDefinition {
+    let mut steps = vec![json!({
+        "id": "read-sessions", "kind": "capability",
+        "capability_id": "activity.session.read", "major_version": 1,
+        "input": {"date": {"ref": "run.date"}, "timezone": timezone}
+    })];
+    let mut generate_input = json!({
+        "date": {"ref": "run.date"},
+        "sessions": {"ref": "steps.read-sessions.output.sessions"}
+    });
+    if let Some(capability) = mcp_capability {
+        steps.push(json!({
+            "id": "mcp-note", "kind": "capability",
+            "capability_id": capability, "major_version": 1,
+            "input": {"text": {"template": "daily-report {date}",
+                               "vars": {"date": {"ref": "run.date"}}}}
+        }));
+        generate_input["note"] = json!({"ref": "steps.mcp-note.output"});
+    }
+    steps.push(json!({
+        "id": "generate", "kind": "capability",
+        "capability_id": "report.daily.generate", "major_version": 1,
+        "input": generate_input
+    }));
+    steps.push(json!({
+        "id": "write", "kind": "capability",
+        "capability_id": "file.text.write", "major_version": 1,
+        "input": {
+            "path": {"template": format!("{report_dir}/{{date}}.md"),
+                     "vars": {"date": {"ref": "run.date"}}},
+            "content": {"ref": "steps.generate.output.markdown"}
+        },
+        "on_failure": "compensate",
+        "compensate": {
+            "capability_id": "file.text.delete", "major_version": 1,
+            "input": {"path": {"ref": "steps.write.input.path"}},
+            "precondition": "created_by_this_step"
+        }
+    }));
+    serde_json::from_value(json!({
+        "id": "daily-report",
+        "version": "1.0.0",
+        "title": "Daily report",
+        "run_input_schema": {
+            "type": "object",
+            "properties": {"date": {"type": "string"}},
+            "required": ["date"],
+            "additionalProperties": false
+        },
+        "steps": steps
+    }))
+    .unwrap_or_else(|_| WorkflowDefinition {
+        id: "daily-report".to_owned(),
+        version: semver::Version::new(1, 0, 0),
+        title: "Daily report".to_owned(),
+        run_input_schema: json!({"type": "object"}),
+        run_cap_ms: veytron_runtime::DEFAULT_RUN_CAP_MS,
+        steps: Vec::new(),
+    })
+}
+
+/// Daily-report schedule: workdays (Sat-Wed) 18:30 in `timezone`,
+/// `run_once` missed policy, `queue` overlap (scheduler.md §9).
+#[must_use]
+pub fn daily_report_schedule(timezone: &str) -> Schedule {
+    Schedule {
+        id: "daily-report".to_owned(),
+        owner_id: crate::store::LOCAL_OWNER.to_owned(),
+        device_id: crate::store::LOCAL_DEVICE.to_owned(),
+        kind: ScheduleKind::Cron {
+            expression: "30 18 * * 6,0,1,2,3".to_owned(),
+            timezone: timezone.to_owned(),
+        },
+        target: ScheduleTarget::Workflow {
+            workflow_id: "daily-report".to_owned(),
+            version: None,
+            input: json!({}),
+        },
+        missed_policy: veytron_runtime::MissedPolicy::RunOnce,
+        overlap_policy: veytron_runtime::OverlapPolicy::Queue,
+        dst_gap_policy: veytron_runtime::DstGapPolicy::Skip,
+        dst_fold_policy: veytron_runtime::DstFoldPolicy::First,
+        jitter_seconds: 0,
+        state: ScheduleState::Enabled,
+        next_fire_at_ms: None,
+    }
+}
+
+/// Serializable summary of a run for CLI output.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunSummary {
+    /// Run id.
+    pub run_id: String,
+    /// Workflow id and pinned version.
+    pub workflow: String,
+    /// Run state.
+    pub state: String,
+    /// Correlation id.
+    pub correlation_id: String,
+    /// Model cost of execution, micro-units (0 when deterministic).
+    pub model_cost_micros: u64,
+    /// Step states by id.
+    pub steps: Vec<Value>,
+    /// Report lines.
+    pub report: Vec<String>,
+}
+
+/// Summarizes a run record.
+#[must_use]
+pub fn summarize_run(run: &RunRecord) -> RunSummary {
+    RunSummary {
+        run_id: run.run_id.clone(),
+        workflow: format!(
+            "{}@{}",
+            run.workflow.definition.id, run.workflow.definition.version
+        ),
+        state: run.state.as_str().to_owned(),
+        correlation_id: run.correlation_id.clone(),
+        model_cost_micros: run.model_cost_micros,
+        steps: run
+            .steps
+            .values()
+            .map(|step| {
+                json!({
+                    "step_id": step.step_id,
+                    "state": step.state.as_str(),
+                    "non_deterministic": step.non_deterministic,
+                    "error_kind": step.error_kind.map(veytron_core::ErrorKind::as_str),
+                    "detail": step.detail,
+                })
+            })
+            .collect(),
+        report: run.report.clone(),
+    }
+}

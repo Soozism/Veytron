@@ -44,6 +44,143 @@ enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Manage schedules (IANA timezone, DST and missed-run policies).
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// Manage deterministic workflows and natural-language drafts.
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// Create a schedule from a JSON definition file.
+    Create {
+        /// JSON schedule definition file.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// List schedules with next fire times.
+    List,
+    /// Enable a schedule (recomputes next fire).
+    Enable {
+        /// Schedule id.
+        schedule_id: String,
+    },
+    /// Disable a schedule (history remains).
+    Disable {
+        /// Schedule id.
+        schedule_id: String,
+    },
+    /// Delete a schedule definition (occurrence history remains).
+    Delete {
+        /// Schedule id.
+        schedule_id: String,
+        /// Confirm explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Fire everything due now (also runs in the daemon).
+    Tick,
+    /// Show occurrence history of a schedule.
+    Occurrences {
+        /// Schedule id.
+        schedule_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkflowAction {
+    /// Validate, preview and register a workflow definition JSON file
+    /// (interactive terminal + explicit confirmation).
+    Register {
+        /// JSON workflow definition file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Confirm registration of the previewed sensitive scope.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// List registered workflows.
+    List,
+    /// Show one registered workflow with its approved scope.
+    Show {
+        /// Workflow id.
+        workflow_id: String,
+        /// Pinned version (default latest).
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Run a registered workflow now.
+    Run {
+        /// Workflow id.
+        workflow_id: String,
+        /// Pinned version (default latest).
+        #[arg(long)]
+        version: Option<String>,
+        /// JSON run input.
+        #[arg(long, default_value = "{}")]
+        input: String,
+    },
+    /// Resume an incomplete run after a crash/restart.
+    Resume {
+        /// Run id.
+        run_id: String,
+    },
+    /// List recent runs.
+    Runs,
+    /// Register the daily-report workflow and its workday schedule
+    /// (interactive terminal + explicit confirmation).
+    DailyReportSetup {
+        /// Directory reports are written to (approved scope).
+        #[arg(long)]
+        report_dir: PathBuf,
+        /// IANA timezone.
+        #[arg(long, default_value = "Asia/Tehran")]
+        timezone: String,
+        /// Optional MCP capability step, e.g. mcp.alpha.echo.
+        #[arg(long)]
+        mcp_capability: Option<String>,
+        /// Confirm registration of the previewed sensitive scope.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Draft a workflow from natural language (needs a configured
+    /// model; drafts never execute without approval).
+    Draft {
+        /// Natural-language instruction.
+        instruction: String,
+        /// Base workflow id to edit.
+        #[arg(long)]
+        edit: Option<String>,
+    },
+    /// List drafts awaiting approval.
+    Drafts,
+    /// Show a draft preview.
+    DraftShow {
+        /// Draft id.
+        draft_id: String,
+    },
+    /// Approve a draft and register it (interactive + confirm).
+    DraftApprove {
+        /// Draft id.
+        draft_id: String,
+        /// Confirm approval of the previewed sensitive scope.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Reject a draft (interactive + confirm).
+    DraftReject {
+        /// Draft id.
+        draft_id: String,
+        /// Confirm rejection.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,6 +349,8 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Mcp { action } => run_mcp(&paths, action).await?,
+        Command::Schedule { action } => run_schedule(&paths, action).await?,
+        Command::Workflow { action } => run_workflow(&paths, action).await?,
         Command::Policy { action } => match action {
             PolicyAction::List => {
                 let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
@@ -310,6 +449,289 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+    }
+    Ok(())
+}
+
+fn interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
+fn automation(paths: &DaemonPaths) -> anyhow::Result<veytron_cli::automation::Automation> {
+    let approver: std::sync::Arc<dyn veytron_runtime::Approver> = if interactive() {
+        std::sync::Arc::new(veytron_cli::app::TtyApprover)
+    } else {
+        std::sync::Arc::new(veytron_runtime::DenyApprover)
+    };
+    Ok(veytron_cli::automation::Automation::open(
+        &paths.db(),
+        None,
+        approver,
+    )?)
+}
+
+async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Result<()> {
+    let automation = automation(paths)?;
+    let now = veytron_cli::store::now_unix_ms();
+    match action {
+        ScheduleAction::Create { file } => {
+            let schedule: veytron_runtime::Schedule =
+                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let created = automation.create_schedule(schedule, now)?;
+            println!("{}", serde_json::to_string_pretty(&created)?);
+        }
+        ScheduleAction::List => {
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&guard.list_schedules()?)?
+            );
+        }
+        ScheduleAction::Enable { schedule_id } => {
+            let schedule = automation.set_schedule_state(&schedule_id, true, now)?;
+            println!("{}", serde_json::to_string_pretty(&schedule)?);
+        }
+        ScheduleAction::Disable { schedule_id } => {
+            let schedule = automation.set_schedule_state(&schedule_id, false, now)?;
+            println!("{}", serde_json::to_string_pretty(&schedule)?);
+        }
+        ScheduleAction::Delete {
+            schedule_id,
+            confirm,
+        } => {
+            if !interactive() || !confirm {
+                anyhow::bail!("schedule deletion requires an interactive terminal and --confirm");
+            }
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            println!("deleted: {}", guard.delete_schedule(&schedule_id)?);
+        }
+        ScheduleAction::Tick => {
+            let report = automation.tick(now).await;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        ScheduleAction::Occurrences { schedule_id } => {
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&guard.list_occurrences(&schedule_id)?)?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // one arm per CLI action
+async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Result<()> {
+    let automation = automation(paths)?;
+    match action {
+        WorkflowAction::Register { file, confirm } => {
+            let definition: veytron_runtime::WorkflowDefinition =
+                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let scope = veytron_runtime::validate_definition(
+                &definition,
+                automation.snapshot(),
+                automation.policy(),
+                veytron_core::TriggerSource::Schedule,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let preview = veytron_runtime::build_preview(&definition, &scope, None);
+            println!("{}", preview.text);
+            if !interactive() || !confirm {
+                anyhow::bail!(
+                    "registration requires an interactive terminal and --confirm after reviewing the preview"
+                );
+            }
+            let registered = automation.register_workflow(definition, true)?;
+            println!(
+                "registered {} v{}",
+                registered.definition.id, registered.definition.version
+            );
+        }
+        WorkflowAction::List => {
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            let workflows: Vec<_> = guard
+                .list_workflows()?
+                .iter()
+                .map(|workflow| {
+                    serde_json::json!({
+                        "id": workflow.definition.id,
+                        "version": workflow.definition.version.to_string(),
+                        "title": workflow.definition.title,
+                        "non_deterministic": workflow.definition.non_deterministic(),
+                        "steps": workflow.definition.steps.len(),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&workflows)?);
+        }
+        WorkflowAction::Show {
+            workflow_id,
+            version,
+        } => {
+            let workflow = automation.load_workflow(&workflow_id, version.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&workflow)?);
+        }
+        WorkflowAction::Run {
+            workflow_id,
+            version,
+            input,
+        } => {
+            let input: serde_json::Value = serde_json::from_str(&input)?;
+            let run = automation
+                .run_workflow(&workflow_id, version.as_deref(), input)
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&veytron_cli::automation::summarize_run(&run))?
+            );
+        }
+        WorkflowAction::Resume { run_id } => {
+            let run = automation.resume_run(&run_id).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&veytron_cli::automation::summarize_run(&run))?
+            );
+        }
+        WorkflowAction::Runs => {
+            let store = automation.store();
+            let runs = {
+                let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+                guard.list_runs(20)?
+            };
+            let summaries: Vec<_> = runs
+                .iter()
+                .map(veytron_cli::automation::summarize_run)
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&summaries)?);
+        }
+        WorkflowAction::DailyReportSetup {
+            report_dir,
+            timezone,
+            mcp_capability,
+            confirm,
+        } => {
+            let report_dir = std::fs::canonicalize(&report_dir)
+                .unwrap_or(report_dir)
+                .to_string_lossy()
+                .into_owned();
+            let definition = veytron_cli::automation::daily_report_definition(
+                &report_dir,
+                &timezone,
+                mcp_capability.as_deref(),
+            );
+            let scope = veytron_runtime::validate_definition(
+                &definition,
+                automation.snapshot(),
+                automation.policy(),
+                veytron_core::TriggerSource::Schedule,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!(
+                "{}",
+                veytron_runtime::build_preview(&definition, &scope, None).text
+            );
+            if !interactive() || !confirm {
+                anyhow::bail!(
+                    "daily-report setup requires an interactive terminal and --confirm after reviewing the preview"
+                );
+            }
+            let registered = automation.register_workflow(definition, true)?;
+            let schedule = automation.create_schedule(
+                veytron_cli::automation::daily_report_schedule(&timezone),
+                veytron_cli::store::now_unix_ms(),
+            )?;
+            println!(
+                "registered {} v{}; schedule {} next fire {:?}",
+                registered.definition.id,
+                registered.definition.version,
+                schedule.id,
+                schedule.next_fire_at_ms
+            );
+        }
+        WorkflowAction::Draft { instruction, edit } => {
+            // No llm.chat provider is configured yet: authoring reports
+            // a clear unavailable error and deterministic workflows keep
+            // running. The injected interface lands with the model group.
+            let service = automation.authoring(None);
+            let base = match &edit {
+                Some(workflow_id) => Some(automation.load_workflow(workflow_id, None)?),
+                None => None,
+            };
+            let draft = service
+                .create_draft(
+                    uuid::Uuid::now_v7().to_string(),
+                    &instruction,
+                    base.as_ref(),
+                    automation.snapshot(),
+                    automation.policy(),
+                    veytron_cli::store::now_unix_ms(),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!("{}", draft.preview.text);
+            println!("draft {} pending approval", draft.draft_id);
+        }
+        WorkflowAction::Drafts => {
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            let drafts: Vec<_> = guard
+                .list_drafts()?
+                .iter()
+                .map(|draft| {
+                    serde_json::json!({
+                        "draft_id": draft.draft_id,
+                        "state": draft.state.as_str(),
+                        "workflow": draft.definition.id,
+                        "version": draft.definition.version.to_string(),
+                        "cost_micros": draft.cost.cost_micros,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&drafts)?);
+        }
+        WorkflowAction::DraftShow { draft_id } => {
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            let draft = guard
+                .load_draft(&draft_id)?
+                .ok_or_else(|| anyhow::anyhow!("draft {draft_id} not found"))?;
+            println!("{}", draft.preview.text);
+            println!("{}", serde_json::to_string_pretty(&draft.cost)?);
+        }
+        WorkflowAction::DraftApprove { draft_id, confirm } => {
+            if !interactive() || !confirm {
+                anyhow::bail!("draft approval requires an interactive terminal and --confirm");
+            }
+            let service = automation.authoring(None);
+            let registered = service
+                .approve_draft(
+                    &draft_id,
+                    true,
+                    automation.snapshot(),
+                    automation.policy(),
+                    veytron_cli::store::now_unix_ms(),
+                )
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!(
+                "registered {} v{}",
+                registered.definition.id, registered.definition.version
+            );
+        }
+        WorkflowAction::DraftReject { draft_id, confirm } => {
+            if !interactive() || !confirm {
+                anyhow::bail!("draft rejection requires an interactive terminal and --confirm");
+            }
+            automation
+                .authoring(None)
+                .reject_draft(&draft_id, true)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!("draft {draft_id} rejected");
         }
     }
     Ok(())
