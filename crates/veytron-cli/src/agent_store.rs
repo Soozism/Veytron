@@ -9,9 +9,13 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
+use veytron_core::{CapabilityId, PrincipalKind};
 use veytron_runtime::{AgentManifest, Budget, Designation, ModelProviderConfig, ModelUsageRecord};
 
-use crate::store::{LOCAL_DEVICE, LOCAL_OWNER, Store, StoreError, append_audit_tx, now_unix_ms};
+use crate::store::{
+    LOCAL_DEVICE, LOCAL_OWNER, Store, StoreError, append_audit_tx, delete_allow_policy_rule_tx,
+    ensure_internal_manual_allow_tx, now_unix_ms,
+};
 
 fn json_error(error: &serde_json::Error) -> StoreError {
     StoreError::InvalidOutcome(error.to_string())
@@ -471,6 +475,147 @@ impl Store {
                 LOCAL_DEVICE,
             ],
         )?;
+        Ok(())
+    }
+    /// Registers an agent, its internal manual-trigger-only
+    /// expiring `allow` grants and the audit record in one
+    /// transaction: a failure anywhere (including a user
+    /// `ask`/`deny` the grants must not overwrite) leaves no
+    /// partial registration, so the caller can simply retry.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing is persisted then.
+    pub fn register_agent_with_grants(
+        &mut self,
+        manifest: &AgentManifest,
+        grants: &[(CapabilityId, PrincipalKind)],
+        audit_kind: &str,
+        audit_detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO agents(agent_id, display_name, manifest_json, enabled,
+                created_at_unix_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                manifest_json = excluded.manifest_json,
+                enabled = excluded.enabled",
+            params![
+                manifest.id,
+                manifest.display_name,
+                serde_json::to_string(manifest).map_err(|e| json_error(&e))?,
+                i64::from(manifest.enabled),
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        for (capability_id, principal) in grants {
+            ensure_internal_manual_allow_tx(&tx, capability_id, *principal, now_unix_ms())?;
+        }
+        append_audit_tx(&tx, audit_kind, &manifest.id, audit_detail_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes an agent, revokes the listed registration grants
+    /// (only `allow` rules; a user `ask`/`deny` survives) and writes
+    /// the audit record in one transaction.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing changes then and
+    /// removal can be retried.
+    pub fn remove_agent_with_revocation(
+        &mut self,
+        agent_id: &str,
+        revoke: &[(CapabilityId, PrincipalKind)],
+        audit_kind: &str,
+        audit_detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;
+        for (capability_id, principal) in revoke {
+            delete_allow_policy_rule_tx(&tx, capability_id, *principal)?;
+        }
+        append_audit_tx(&tx, audit_kind, agent_id, audit_detail_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Registers a model provider, its internal manual-trigger-only
+    /// expiring `allow` grants and the audit record in one
+    /// transaction (the API key itself stays in the keychain,
+    /// written by the caller before this). A user `ask`/`deny` the
+    /// grants must not overwrite rolls everything back.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing is persisted then.
+    pub fn register_model_with_grants(
+        &mut self,
+        config: &ModelProviderConfig,
+        grants: &[(CapabilityId, PrincipalKind)],
+        audit_kind: &str,
+        audit_detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO model_providers(provider_id, config_json, enabled,
+                created_at_unix_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider_id) DO UPDATE SET
+                config_json = excluded.config_json,
+                enabled = excluded.enabled",
+            params![
+                config.id,
+                serde_json::to_string(config).map_err(|e| json_error(&e))?,
+                i64::from(config.enabled),
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        for (capability_id, principal) in grants {
+            ensure_internal_manual_allow_tx(&tx, capability_id, *principal, now_unix_ms())?;
+        }
+        append_audit_tx(&tx, audit_kind, &config.id, audit_detail_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a model provider, revokes the listed registration
+    /// grants (only `allow` rules) and writes the audit record in
+    /// one transaction. The caller deletes the (idempotent)
+    /// keychain entry first, so a failure here leaves the config in
+    /// place and removal can simply be retried.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing changes then.
+    pub fn remove_model_with_revocation(
+        &mut self,
+        provider_id: &str,
+        revoke: &[(CapabilityId, PrincipalKind)],
+        audit_kind: &str,
+        audit_detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM model_providers WHERE provider_id = ?1",
+            params![provider_id],
+        )?;
+        for (capability_id, principal) in revoke {
+            delete_allow_policy_rule_tx(&tx, capability_id, *principal)?;
+        }
+        append_audit_tx(&tx, audit_kind, provider_id, audit_detail_json)?;
+        tx.commit()?;
         Ok(())
     }
 }
