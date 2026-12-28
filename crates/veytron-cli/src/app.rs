@@ -21,7 +21,7 @@ use veytron_runtime::{
     invoke_builtin,
 };
 
-use crate::store::{IntentRecord, Store, StoreError};
+use crate::store::{IntentRecord, InternalGrant, Store, StoreError};
 use crate::terminal::{format_argv, sanitize_bounded, sanitize_multiline};
 
 /// Application failures.
@@ -945,6 +945,56 @@ impl veytron_runtime::mcp::ElicitationHandler for TtyElicitation {
     }
 }
 
+/// Restores the pre-run `llm.chat`/tool policy rule when a sampling
+/// allowance ends. The restore only applies while the stored rule
+/// is still exactly the allow this run wrote: a rule the user
+/// changed meanwhile (e.g. a fresh `deny`) is never overwritten or
+/// deleted. [`SamplingGrantGuard::finish`] is the explicit path and
+/// propagates failures; `Drop` is the backstop for panic/cancelled
+/// futures so the allowance cannot outlive the run on any exit.
+pub(crate) struct SamplingGrantGuard {
+    store: SharedStore,
+    server_id: String,
+    written: PolicyRule,
+    previous: Option<PolicyRule>,
+    armed: bool,
+}
+
+impl SamplingGrantGuard {
+    fn restore(&self) -> Result<(), AppError> {
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+        guard.restore_policy_rule_if_unchanged(
+            &self.written,
+            self.previous.as_ref(),
+            "mcp_sampling_allowance_ended",
+            &self.server_id,
+            &serde_json::json!({"server_id": self.server_id, "scope": "this_run"}).to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// Explicit end-of-run restore; failures are reported, never
+    /// swallowed.
+    fn finish(mut self) -> Result<(), AppError> {
+        self.armed = false;
+        self.restore()
+    }
+}
+
+impl Drop for SamplingGrantGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Panic/cancellation backstop: Drop cannot report, but
+            // the restore is still attempted so no exit path leaves
+            // the sampling allowance behind.
+            let _ = self.restore();
+        }
+    }
+}
+
 /// One ad-hoc MCP server invocation from the CLI: confirm command,
 /// sandboxed discovery, register offers beside the built-ins, then run
 /// one capability (or only discover when `capability_id` is `None`)
@@ -965,38 +1015,149 @@ pub async fn mcp_run(
     capability_id: Option<&str>,
     input: Value,
     sampling_max_tokens: Option<u32>,
+    sampling_confirmed: bool,
+    reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
 ) -> Result<Value, AppError> {
-    let (store, registry, policy) = open_app(db_path)?;
+    let (store, registry, mut policy) = open_app(db_path)?;
     let agents = agent_service(&store);
     let registry = Arc::new(Mutex::new(registry));
     let host = Arc::new(crate::mcp_host::McpHost::new());
     let mut config = veytron_runtime::mcp::McpServerConfig::new(server_id);
     config.allowed_schemes = allowed_schemes;
     config.path_grants.clone_from(&path_grants);
+    // Sampling allowance is a persistent-grant path: explicit
+    // confirmation plus OS re-authentication, scoped to this run.
+    // The previous llm.chat/tool rule (if any) is restored afterwards
+    // so the allowance never outlives the server session.
+    let mut sampling_guard: Option<SamplingGrantGuard> = None;
     if let Some(max_tokens) = sampling_max_tokens {
-        // Explicit user allowance for this server: sampling routes
-        // through llm.chat under tool-principal policy and accounting.
-        // The grant is recorded as a policy rule the user can revoke.
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if !interactive || !sampling_confirmed {
+            return Err(AppError::InvalidInput(
+                "MCP sampling allowance requires an interactive terminal and --sampling-confirm"
+                    .into(),
+            ));
+        }
+        let audited = crate::reauth::AuditedReauthenticator::new(
+            Arc::clone(reauth),
+            Arc::clone(&store),
+            server_id,
+        );
+        let proof = veytron_runtime::Reauthenticator::reauthenticate(
+            &audited,
+            &format!("allow MCP sampling for server {server_id} in this run"),
+        )
+        .map_err(|error| AppError::Execution {
+            kind: error.kind(),
+            message: error.to_string(),
+        })?;
         config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
         // Manual-trigger-only expiring allow, validated on write,
-        // audited in the same transaction. A user ask/deny is never
-        // overwritten, a live rule is never renewed by re-running,
-        // and any failure aborts the run instead of being swallowed.
-        let capability_id =
-            CapabilityId::parse("llm.chat").map_err(|e| AppError::InvalidInput(e.to_string()))?;
-        let mut guard = store
-            .lock()
-            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
-        guard.ensure_internal_manual_allow_with_audit(
-            &capability_id,
-            veytron_core::PrincipalKind::Tool,
-            veytron_runtime::now_unix_ms(),
-            "mcp_sampling_allowed",
-            server_id,
-            &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
-        )?;
-        drop(guard);
+        // audited in the same transaction. A user ask/deny is
+        // never overwritten (the run aborts instead), and a live
+        // rule is never renewed by re-running. When this run
+        // creates the allowance, the guard restores the previous
+        // rule on every exit so it never outlives the session; a
+        // pre-existing live rule is left exactly as it was, with
+        // nothing to restore.
+        let capability_id = CapabilityId::parse("llm.chat")
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let now = veytron_runtime::now_unix_ms();
+        let (previous, outcome, written) = {
+            let mut guard = store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+            let previous = guard.policy_rule(&capability_id, veytron_core::PrincipalKind::Tool)?;
+            // Grant and audit commit together: an audit failure
+            // leaves no unaudited allowance behind.
+            let outcome = guard.ensure_internal_manual_allow_with_audit(
+                &capability_id,
+                veytron_core::PrincipalKind::Tool,
+                now,
+                "mcp_sampling_allowed",
+                server_id,
+                &serde_json::json!({
+                    "server_id": server_id,
+                    "max_tokens": max_tokens,
+                    "scope": "this_run",
+                    "auth_method": proof.method,
+                })
+                .to_string(),
+            )?;
+            let written = guard.policy_rule(&capability_id, veytron_core::PrincipalKind::Tool)?;
+            policy = guard.load_policy()?;
+            (previous, outcome, written)
+        };
+        if outcome == InternalGrant::Created {
+            // Exact rule this run wrote, so the restore can tell
+            // it apart from a rule the user changes meanwhile.
+            let written = written.unwrap_or_else(|| {
+                let mut rule = PolicyRule::expiring_allow(
+                    capability_id.clone(),
+                    veytron_core::PrincipalKind::Tool,
+                    now,
+                    veytron_runtime::MAX_NON_MANUAL_ALLOW_MS,
+                );
+                rule.triggers = Some(vec![TriggerSource::Manual]);
+                rule
+            });
+            sampling_guard = Some(SamplingGrantGuard {
+                store: Arc::clone(&store),
+                server_id: server_id.to_owned(),
+                written,
+                previous,
+                armed: true,
+            });
+        }
     }
+    // Every exit from the session — success, connect failure,
+    // execution failure — passes through the restore below; the
+    // guard's Drop covers panic/cancellation of this future.
+    let result = mcp_run_session(
+        &store,
+        &agents,
+        &registry,
+        &host,
+        config,
+        server_id,
+        argv,
+        data_root,
+        path_grants,
+        capability_id,
+        input,
+        policy,
+    )
+    .await;
+    let restore = match sampling_guard {
+        Some(guard) => guard.finish(),
+        None => Ok(()),
+    };
+    match (result, restore) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(restore_error)) => Err(AppError::InvalidInput(format!(
+            "{error}; additionally restoring the sampling allowance failed: {restore_error}"
+        ))),
+    }
+}
+
+/// The MCP session itself, separated from [`mcp_run`] so the
+/// sampling-grant restore wraps every one of its exits.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn mcp_run_session(
+    store: &SharedStore,
+    agents: &Arc<crate::agent_host::AgentService>,
+    registry: &Arc<Mutex<veytron_runtime::Registry>>,
+    host: &Arc<crate::mcp_host::McpHost>,
+    config: veytron_runtime::mcp::McpServerConfig,
+    server_id: &str,
+    argv: Vec<String>,
+    data_root: &Path,
+    path_grants: Vec<std::path::PathBuf>,
+    capability_id: Option<&str>,
+    input: Value,
+    policy: PolicyEngine,
+) -> Result<Value, AppError> {
     // Sampling needs an executor bound before the session can ask;
     // bind with the pre-discovery snapshot, then rebind after.
     let approver: Arc<dyn Approver> = if std::io::stdin().is_terminal() {
@@ -1005,9 +1166,9 @@ pub async fn mcp_run(
         Arc::new(DenyApprover)
     };
     let _pre_executor = make_executor(
-        &store,
+        store,
         None,
-        Some(Arc::clone(&agents)),
+        Some(Arc::clone(agents)),
         Arc::clone(&approver),
         registry.lock().map_or_else(
             |_| veytron_runtime::Registry::new().snapshot(),
@@ -1018,7 +1179,7 @@ pub async fn mcp_run(
     let callbacks = veytron_runtime::mcp::McpCallbacks {
         elicitation: Arc::new(TtyElicitation),
         sampling_router: agents.sampling_router(),
-        audit: Some(Arc::new(StoreAudit(Arc::clone(&store)))),
+        audit: Some(Arc::new(StoreAudit(Arc::clone(store)))),
     };
     let helper_exe =
         std::env::current_exe().map_err(|e| AppError::InvalidInput(format!("current exe: {e}")))?;
@@ -1039,13 +1200,20 @@ pub async fn mcp_run(
                 callbacks,
             },
             &TtyCommandConfirmer,
-            Some(Arc::clone(&registry)),
+            Some(Arc::clone(registry)),
         )
         .await
         .map_err(|e| AppError::Execution {
             kind: e.kind(),
             message: e.to_string(),
-        })?;
+        });
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            host.shutdown().await;
+            return Err(error);
+        }
+    };
     let result = match capability_id {
         None => {
             let snapshot = registry
@@ -1068,9 +1236,9 @@ pub async fn mcp_run(
                 .map_err(|_| AppError::InvalidInput("registry lock poisoned".to_owned()))?
                 .snapshot();
             let executor = make_executor(
-                &store,
-                Some(Arc::clone(&host)),
-                Some(Arc::clone(&agents)),
+                store,
+                Some(Arc::clone(host)),
+                Some(Arc::clone(agents)),
                 approver,
                 snapshot.clone(),
                 policy.clone(),
@@ -1097,6 +1265,93 @@ pub async fn mcp_run(
     host.shutdown().await;
     let _ = report;
     result
+}
+
+#[cfg(test)]
+mod sampling_guard_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use veytron_core::PrincipalKind;
+    use veytron_runtime::Decision;
+
+    fn rule(decision: Decision) -> PolicyRule {
+        PolicyRule::new(
+            CapabilityId::parse("llm.chat").unwrap(),
+            PrincipalKind::Tool,
+            decision,
+        )
+    }
+
+    fn store_with(decision: Option<Decision>) -> SharedStore {
+        let mut store = Store::open_in_memory().unwrap();
+        if let Some(decision) = decision {
+            store.set_policy_rule(&rule(decision)).unwrap();
+        }
+        Arc::new(Mutex::new(store))
+    }
+
+    fn stored(store: &SharedStore) -> Option<Decision> {
+        let guard = store.lock().unwrap();
+        guard
+            .policy_rule(
+                &CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::Tool,
+            )
+            .unwrap()
+            .map(|rule| rule.decision)
+    }
+
+    fn guard(store: &SharedStore, previous: Option<Decision>) -> SamplingGrantGuard {
+        SamplingGrantGuard {
+            store: Arc::clone(store),
+            server_id: "test-server".into(),
+            written: rule(Decision::Allow),
+            previous: previous.map(rule),
+            armed: true,
+        }
+    }
+
+    #[test]
+    fn sampling_grant_drop_restores_previous_rule_on_error_exit() {
+        // Previous deny, run wrote allow, then the session failed /
+        // future was dropped: Drop restores the deny.
+        let store = store_with(Some(Decision::Allow));
+        drop(guard(&store, Some(Decision::Deny)));
+        assert_eq!(stored(&store), Some(Decision::Deny));
+        // No previous rule: Drop removes the allowance entirely.
+        let store = store_with(Some(Decision::Allow));
+        drop(guard(&store, None));
+        assert_eq!(stored(&store), None);
+    }
+
+    #[test]
+    fn sampling_grant_restore_keeps_fresh_user_deny() {
+        // User set deny while the run was in flight: neither Drop
+        // nor finish may overwrite or delete it.
+        let store = store_with(Some(Decision::Deny));
+        drop(guard(&store, None));
+        assert_eq!(stored(&store), Some(Decision::Deny));
+        let store = store_with(Some(Decision::Ask));
+        guard(&store, Some(Decision::Allow)).finish().unwrap();
+        assert_eq!(stored(&store), Some(Decision::Ask));
+    }
+
+    #[test]
+    fn sampling_grant_finish_propagates_audit_failure() {
+        let store = store_with(Some(Decision::Allow));
+        {
+            let guard = store.lock().unwrap();
+            guard.conn.execute_batch("DROP TABLE audit_log;").unwrap();
+        }
+        let error = guard(&store, None)
+            .finish()
+            .expect_err("audit failure must surface, not be swallowed");
+        assert!(error.to_string().contains("audit_log"), "{error}");
+        // Restore rolled back with the audit: rule still present so
+        // the failure is visible and retryable, not half-applied.
+        assert_eq!(stored(&store), Some(Decision::Allow));
+    }
 }
 
 #[cfg(test)]

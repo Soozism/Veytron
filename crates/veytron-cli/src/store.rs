@@ -883,6 +883,72 @@ impl Store {
         .transpose()
     }
 
+    /// Restores `previous` (or removes the rule when `previous` is
+    /// `None`) only if the currently stored rule is still exactly
+    /// `expected` — decision, creation, expiry and trigger scope —
+    /// the value this caller wrote. If the user changed the rule
+    /// meanwhile (e.g. set a fresh `deny`), their rule is left
+    /// untouched and `false` is returned. The restore and its
+    /// audit record commit together.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing changes then.
+    pub fn restore_policy_rule_if_unchanged(
+        &mut self,
+        expected: &PolicyRule,
+        previous: Option<&PolicyRule>,
+        audit_kind: &str,
+        correlation_id: &str,
+        detail_json: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(
+                "SELECT decision, created_at_unix_ms, expires_at_unix_ms, trigger_scope
+                 FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+                params![
+                    expected.capability_id.as_str(),
+                    principal_kind_name(expected.principal)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(decision, created, expires, trigger_scope)| {
+                Ok::<PolicyRule, StoreError>(PolicyRule {
+                    capability_id: expected.capability_id.clone(),
+                    principal: expected.principal,
+                    decision: parse_decision(&decision),
+                    created_at_unix_ms: created,
+                    expires_at_unix_ms: expires,
+                    triggers: parse_trigger_scope(trigger_scope)?,
+                })
+            })
+            .transpose()?;
+        if current.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        match previous {
+            Some(rule) => {
+                upsert_policy_rule_tx(&tx, rule)?;
+            }
+            None => {
+                delete_policy_rule_tx(&tx, &expected.capability_id, expected.principal)?;
+            }
+        }
+        append_audit_tx(&tx, audit_kind, correlation_id, detail_json)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Loads the policy engine (default matrix plus persisted overrides).
     ///
     /// # Errors
@@ -1108,6 +1174,26 @@ impl Store {
         Ok(removed > 0)
     }
 
+    /// Deletes a persisted policy rule only when it is an `allow`
+    /// (the shape registration grants write). A user-made `ask` or
+    /// `deny` is never deleted or loosened by revocation. Returns
+    /// whether an allow rule was removed.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn delete_policy_rule_if_allow(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = delete_allow_policy_rule_tx(&tx, capability_id, principal)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Counts journal records in a given state.
     ///
     /// # Errors
@@ -1286,7 +1372,7 @@ fn upsert_policy_rule_tx(
 
 /// Body of [`Store::ensure_internal_manual_allow`] inside `tx`, so
 /// the check and the write are atomic against other writers.
-fn ensure_internal_manual_allow_tx(
+pub(crate) fn ensure_internal_manual_allow_tx(
     tx: &rusqlite::Transaction<'_>,
     capability_id: &CapabilityId,
     principal: PrincipalKind,
@@ -1433,6 +1519,47 @@ pub fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Deletes one policy rule inside `tx`, bumping the policy version
+/// when a row was removed. Returns whether a rule existed.
+pub(crate) fn delete_policy_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capability_id: &CapabilityId,
+    principal: PrincipalKind,
+) -> Result<bool, StoreError> {
+    let removed = tx.execute(
+        "DELETE FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+        params![capability_id.as_str(), principal_kind_name(principal)],
+    )?;
+    if removed > 0 {
+        tx.execute(
+            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+            [],
+        )?;
+    }
+    Ok(removed > 0)
+}
+
+/// Deletes one policy rule inside `tx` only when it is an `allow`;
+/// a user `ask`/`deny` survives revocation untouched.
+pub(crate) fn delete_allow_policy_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capability_id: &CapabilityId,
+    principal: PrincipalKind,
+) -> Result<bool, StoreError> {
+    let removed = tx.execute(
+        "DELETE FROM policy_rules
+         WHERE capability_id = ?1 AND principal_kind = ?2 AND decision = 'allow'",
+        params![capability_id.as_str(), principal_kind_name(principal)],
+    )?;
+    if removed > 0 {
+        tx.execute(
+            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+            [],
+        )?;
+    }
+    Ok(removed > 0)
 }
 
 #[cfg(test)]

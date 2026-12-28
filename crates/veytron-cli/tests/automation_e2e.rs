@@ -128,7 +128,7 @@ async fn daily_report_runs_unattended_on_consecutive_days() {
     // Schedule created Saturday morning; tick at 18:30 fires day one.
     let saturday_morning = tehran_1830("2026-12-26") - 9 * 3600 * 1000;
     let schedule = automation
-        .create_schedule(daily_report_schedule("Asia/Tehran"), saturday_morning)
+        .create_schedule(daily_report_schedule("Asia/Tehran"), saturday_morning, true)
         .expect("schedule");
     assert_eq!(schedule.next_fire_at_ms, Some(tehran_1830("2026-12-26")));
 
@@ -188,6 +188,7 @@ async fn missed_run_once_catches_up_exactly_once_after_sleep() {
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
             tehran_1830("2026-12-26") - 3600 * 1000,
+            true,
         )
         .expect("schedule");
     // Laptop asleep Sat 18:30 through Mon evening; wake Mon 20:00.
@@ -333,6 +334,7 @@ async fn daily_report_with_mcp_step_through_policy() {
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
             tehran_1830("2026-12-26") - 3600 * 1000,
+            true,
         )
         .expect("schedule");
     let report = automation.tick(tehran_1830("2026-12-26")).await;
@@ -379,7 +381,9 @@ async fn main_agent_target_queues_or_fails_without_touching_deterministic() {
         state: ScheduleState::Enabled,
         next_fire_at_ms: None,
     };
-    automation.create_schedule(base.clone(), 0).expect("create");
+    automation
+        .create_schedule(base.clone(), 0, true)
+        .expect("create");
     let report = automation.tick(3600 * 1000).await;
     assert_eq!(report.agent_queued.len(), 1);
     // TTL expiry is explicit, never silent deletion.
@@ -404,7 +408,9 @@ async fn main_agent_target_queues_or_fails_without_touching_deterministic() {
         *on_unavailable = OnUnavailable::Fail;
         *queue_ttl_seconds = None;
     }
-    automation.create_schedule(failing, 0).expect("create");
+    automation
+        .create_schedule(failing, 0, true)
+        .expect("create");
     let report = automation.tick(3600 * 1000).await;
     assert!(report.failed.iter().any(|id| id.starts_with("agent-fail@")));
     let guard = store.lock().unwrap();
@@ -461,7 +467,7 @@ async fn authored_draft_cannot_schedule_until_approved_then_runs() {
     // registered definitions can be scheduled.
     assert!(
         automation
-            .create_schedule(daily_report_schedule("Asia/Tehran"), 0)
+            .create_schedule(daily_report_schedule("Asia/Tehran"), 0, true)
             .is_err()
     );
     // Approval registers it; scheduling and unattended execution work,
@@ -472,6 +478,7 @@ async fn authored_draft_cannot_schedule_until_approved_then_runs() {
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
             tehran_1830("2026-12-26") - 3600 * 1000,
+            true,
         )
         .expect("schedule after approval");
     let report = automation.tick(tehran_1830("2026-12-26")).await;
