@@ -284,6 +284,7 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
             .open(&lock_path)?
     };
     let mut store = Store::open(&paths.db())?;
+    verify_audit_at_startup(&store, paths)?;
     let recovered_unknown = store.recover_unknown()?;
     let started_at = now_unix_ms();
     store.append_audit(
@@ -332,11 +333,16 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     let mut last_wall_ms = now_unix_ms();
     let mut last_mono_ms = 0_i64;
     let mut last_tick = std::time::Instant::now();
+    let mut last_checkpoint = std::time::Instant::now();
     loop {
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(200)) => {
                 if paths.stop_file().exists() {
                     break;
+                }
+                if last_checkpoint.elapsed() >= Duration::from_secs(60) {
+                    periodic_checkpoint(&store);
+                    last_checkpoint = std::time::Instant::now();
                 }
                 let wall_ms = now_unix_ms();
                 let mono_ms = i64::try_from(mono_start.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -391,6 +397,35 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     let _ = std::fs::remove_file(paths.status_file());
     let _ = std::fs::remove_file(paths.data_dir.join("daemon.lock"));
     Ok(status)
+}
+
+/// Fail closed on a tampered/truncated audit chain: when an anchor
+/// exists it must verify before the daemon appends anything
+/// (appending would re-anchor over the evidence). No anchor yet is
+/// trust-on-first-use initialization, anchored by the
+/// `daemon.started` append.
+fn verify_audit_at_startup(store: &Store, paths: &DaemonPaths) -> Result<(), DaemonError> {
+    if crate::audit_checkpoint::anchor_exists(&paths.data_dir) {
+        crate::audit_checkpoint::verify_audit(store, &paths.data_dir).map_err(|error| {
+            DaemonError::Io(std::io::Error::other(format!(
+                "audit verification failed, refusing to start: {error}"
+            )))
+        })?;
+    }
+    Ok(())
+}
+
+/// Periodic checkpoint (60 s in the daemon loop): covers audit
+/// appends committed transactionally by other processes since the
+/// last anchor. Failure is logged, not fatal to the loop; the next
+/// append/verify fails closed.
+fn periodic_checkpoint(store: &Store) {
+    if let Err(error) = store.checkpoint_audit() {
+        tracing::error!(
+            error = %crate::terminal::sanitize_text(&error.to_string()),
+            "periodic audit checkpoint failed"
+        );
+    }
 }
 
 /// Starts the daemon detached by re-executing this binary with `daemon run`.

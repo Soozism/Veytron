@@ -517,6 +517,54 @@ impl Store {
     }
 }
 
+/// One durable subscriber offset row (`veytron events offsets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventOffset {
+    /// Subscriber id.
+    pub subscriber: String,
+    /// Topic.
+    pub topic: String,
+    /// Publisher id.
+    pub publisher_id: String,
+    /// Last acked publisher sequence (delivery resumes after it).
+    pub offset_seq: i64,
+    /// Consecutive processing failures at the head event.
+    pub failures: i64,
+}
+
+impl Store {
+    /// All durable offsets, optionally for one subscriber, ordered
+    /// by (subscriber, topic, publisher).
+    ///
+    /// # Errors
+    /// [`StoreError`] on query failure.
+    pub fn list_event_offsets(
+        &self,
+        subscriber: Option<&str>,
+    ) -> Result<Vec<EventOffset>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT subscriber, topic, publisher_id, offset_seq, failures
+             FROM event_offsets
+             WHERE (?1 IS NULL OR subscriber = ?1)
+             ORDER BY subscriber, topic, publisher_id",
+        )?;
+        let rows = stmt.query_map(params![subscriber], |row| {
+            Ok(EventOffset {
+                subscriber: row.get(0)?,
+                topic: row.get(1)?,
+                publisher_id: row.get(2)?,
+                offset_seq: row.get(3)?,
+                failures: row.get(4)?,
+            })
+        })?;
+        let mut offsets = Vec::new();
+        for row in rows {
+            offsets.push(row?);
+        }
+        Ok(offsets)
+    }
+}
+
 /// Explicit gap marker for an ephemeral subscriber: this many events
 /// were dropped since the gap was last reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
