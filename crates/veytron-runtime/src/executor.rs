@@ -324,67 +324,340 @@ pub struct ApprovalRequest {
     pub binding_hash: String,
 }
 
-/// Key fragments whose values are never shown in an approval summary.
-const SECRET_KEY_FRAGMENTS: &[&str] = &[
-    "api_key",
+/// Key segments whose values are never shown in an approval
+/// summary. Matching is by segment (split on non-alphanumerics and
+/// camelCase humps, lowercased) so `X-Api-Key`, `session_id`,
+/// `signingKey` and `otp_code` all match, while `author` does not
+/// match `auth` and `monkey` does not match `key`.
+const SECRET_KEY_SEGMENTS: &[&str] = &[
     "apikey",
     "secret",
     "password",
     "passwd",
+    "pwd",
+    "passcode",
     "token",
     "authorization",
+    "auth",
     "credential",
-    "private_key",
-    "access_key",
+    "credentials",
+    "cookie",
+    "cookies",
+    "session",
+    "bearer",
+    "otp",
+    "jwt",
+    "csrf",
+    "xsrf",
+    "private",
+    "signature",
+    "pin",
 ];
 
-/// Input keys that name the exact target of an action.
+/// Joined (separator-free) key forms that are secret even when no
+/// single segment matches, e.g. `sessionid`, `clientsecret`.
+const SECRET_KEY_JOINED: &[&str] = &[
+    "apikey",
+    "sessionid",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "privatekey",
+    "accesskey",
+    "secretkey",
+    "signingkey",
+    "encryptionkey",
+    "authkey",
+    "sshkey",
+    "setcookie",
+];
+
+/// Input keys that name the exact target of an action. Collected at
+/// any nesting depth for destructive actions.
 const TARGET_KEYS: &[&str] = &[
     "path",
+    "paths",
     "file",
+    "files",
     "filename",
+    "filenames",
+    "filepath",
+    "source_path",
+    "destination_path",
+    "src_path",
+    "dest_path",
+    "source",
+    "destination",
+    "directory",
+    "folder",
     "uri",
     "url",
     "id",
+    "ids",
     "name",
+    "names",
     "target",
-    "destination",
+    "targets",
     "recipient",
+    "recipients",
     "record",
+    "records",
     "key",
 ];
 
+/// Splits a key into lowercase segments on non-alphanumerics and
+/// camelCase humps: `X-Api-Key` becomes x/api/key,
+/// `sessionId` becomes session/id.
+fn key_segments(key: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut previous_lower = false;
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && previous_lower && !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            previous_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            current.push(ch.to_ascii_lowercase());
+        } else {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            previous_lower = false;
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
 fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    SECRET_KEY_FRAGMENTS
+    let segments = key_segments(key);
+    if segments
         .iter()
-        .any(|fragment| lower.contains(fragment))
+        .any(|segment| SECRET_KEY_SEGMENTS.contains(&segment.as_str()))
+    {
+        return true;
+    }
+    // Any `*_key` / bare `key` names key material (api_key,
+    // signing_key, encryption_key, key itself); `key_id`/`key_name`
+    // are identifiers and stay visible.
+    if segments.last().is_some_and(|segment| segment == "key") {
+        return true;
+    }
+    let joined: String = segments.concat();
+    SECRET_KEY_JOINED.contains(&joined.as_str())
+}
+
+/// Whether a character is a bidi control or zero-width/format
+/// character that can visually reorder or hide prompt text
+/// (Trojan-Source style spoofing).
+fn is_bidi_or_zero_width(ch: char) -> bool {
+    matches!(ch,
+        '\u{00ad}' // soft hyphen
+        | '\u{061c}' // arabic letter mark
+        | '\u{180e}' // mongolian vowel separator
+        | '\u{200b}'..='\u{200f}' // zero-width space/joiners, LRM/RLM
+        | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
+        | '\u{2060}'..='\u{2064}' // word joiner, invisible operators
+        | '\u{2066}'..='\u{2069}' // bidi isolates
+        | '\u{feff}' // BOM / zero-width no-break space
+    )
 }
 
 /// Strips terminal control characters so untrusted input cannot
-/// spoof prompt lines or inject escape sequences.
+/// spoof prompt lines or inject escape sequences, and escapes
+/// bidi/zero-width characters visibly (`\u{202e}`) so they cannot
+/// reorder or hide what the user is approving.
 #[must_use]
 pub fn sanitize_for_terminal(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch.is_control() && ch != '\t' {
-                '\u{fffd}'
-            } else {
-                ch
-            }
-        })
-        .collect()
+    let mut clean = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_bidi_or_zero_width(ch) {
+            use std::fmt::Write as _;
+            let _ = write!(clean, "\\u{{{:04x}}}", ch as u32);
+        } else if ch.is_control() && ch != '\t' {
+            clean.push('\u{fffd}');
+        } else {
+            clean.push(ch);
+        }
+    }
+    clean
 }
 
-fn summarize_value(key: &str, value: &Value, depth: usize) -> Value {
+/// Redacts credentials embedded in free text: URL userinfo
+/// (`scheme://user:pass@host`), secret query parameters
+/// (`?api_key=...`), `Bearer`/`Basic` tokens, and `secret=value`
+/// pairs for secret-named keys.
+fn redact_secrets_in_text(text: &str) -> String {
+    let mut out = redact_url_credentials(text);
+    out = redact_auth_tokens(&out);
+    redact_secret_assignments(&out)
+}
+
+fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let authority_start = pos + 3;
+        let authority_end = rest[authority_start..]
+            .find(['/', '?', '#', ' ', '"', '\'', '<', '>'])
+            .map_or(rest.len(), |offset| authority_start + offset);
+        let authority = &rest[authority_start..authority_end];
+        out.push_str(&rest[..authority_start]);
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[redacted]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+        // Redact secret query parameters in the remainder of this
+        // URL (up to whitespace or a quote).
+        let url_end = rest
+            .find([' ', '"', '\'', '<', '>', '\n', '\t'])
+            .unwrap_or(rest.len());
+        out.push_str(&redact_query_params(&rest[..url_end]));
+        rest = &rest[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_query_params(url_tail: &str) -> String {
+    let Some(query_start) = url_tail.find('?') else {
+        return url_tail.to_owned();
+    };
+    let (head, query) = url_tail.split_at(query_start + 1);
+    let mut out = String::from(head);
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((name, _value)) if is_secret_key(name) => {
+                out.push_str(name);
+                out.push_str("=[redacted]");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
+}
+
+fn redact_auth_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let lower = text.to_ascii_lowercase();
+    let mut index = 0;
+    while index < text.len() {
+        let mut matched = None;
+        for scheme in ["bearer ", "basic "] {
+            if lower[index..].starts_with(scheme) {
+                matched = Some(scheme.len());
+                break;
+            }
+        }
+        if let Some(scheme_len) = matched {
+            out.push_str(&text[index..index + scheme_len]);
+            let token_start = index + scheme_len;
+            let token_end = text[token_start..]
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ';' | ','))
+                .map_or(text.len(), |offset| token_start + offset);
+            if token_end > token_start {
+                out.push_str("[redacted]");
+            }
+            index = token_end;
+        } else {
+            let ch_len = text[index..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[index..index + ch_len]);
+            index += ch_len;
+        }
+    }
+    out
+}
+
+fn redact_secret_assignments(text: &str) -> String {
+    // Handles `name=value` and `name: value` for secret names in
+    // free text (headers, connection strings, form bodies).
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(eq) = rest.find(['=', ':']) else {
+            out.push_str(rest);
+            return out;
+        };
+        // Candidate name: the token immediately before the separator.
+        let before = &rest[..eq];
+        let name_start = before
+            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))
+            .map_or(0, |pos| pos + 1);
+        let name = &before[name_start..];
+        if name.is_empty() || !is_secret_key(name) {
+            out.push_str(&rest[..=eq]);
+            rest = &rest[eq + 1..];
+            continue;
+        }
+        out.push_str(&rest[..=eq]);
+        let after = &rest[eq + 1..];
+        let value = after.trim_start_matches([' ', '\t']);
+        out.push_str(&after[..after.len() - value.len()]);
+        let value_end = value
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | ',' | '&' | '"' | '\''))
+            .unwrap_or(value.len());
+        if value_end > 0 {
+            out.push_str("[redacted]");
+        }
+        rest = &value[value_end..];
+    }
+}
+
+/// Display limits for a summary rendering.
+#[derive(Clone, Copy)]
+struct SummaryLimits {
+    string_chars: usize,
+    items: usize,
+    depth: usize,
+    total_chars: usize,
+}
+
+/// Ordinary input summary limits.
+const INPUT_LIMITS: SummaryLimits = SummaryLimits {
+    string_chars: 200,
+    items: 10,
+    depth: 3,
+    total_chars: 2000,
+};
+
+/// Destructive fallback limits: much larger, so the exact target
+/// cannot hide behind summary truncation when no known target field
+/// is present.
+const DESTRUCTIVE_FALLBACK_LIMITS: SummaryLimits = SummaryLimits {
+    string_chars: 4000,
+    items: 100,
+    depth: 8,
+    total_chars: 20_000,
+};
+
+/// Known-target rendering limits: effectively exact. A destructive
+/// target is shown in full (redacted and sanitized), never cut.
+const TARGET_LIMITS: SummaryLimits = SummaryLimits {
+    string_chars: usize::MAX,
+    items: usize::MAX,
+    depth: 32,
+    total_chars: usize::MAX,
+};
+
+fn summarize_value(key: &str, value: &Value, depth: usize, limits: SummaryLimits) -> Value {
     if is_secret_key(key) {
         return Value::String("[redacted]".to_owned());
     }
     match value {
         Value::String(text) => {
-            let clean = sanitize_for_terminal(text);
-            if clean.chars().count() > 200 {
-                let truncated: String = clean.chars().take(200).collect();
+            let clean = sanitize_for_terminal(&redact_secrets_in_text(text));
+            if clean.chars().count() > limits.string_chars {
+                let truncated: String = clean.chars().take(limits.string_chars).collect();
                 Value::String(format!(
                     "{truncated}… [{} chars total]",
                     clean.chars().count()
@@ -394,24 +667,34 @@ fn summarize_value(key: &str, value: &Value, depth: usize) -> Value {
             }
         }
         Value::Array(items) => {
-            if depth >= 3 {
+            if depth >= limits.depth {
                 return Value::String(format!("[{} items]", items.len()));
             }
-            Value::Array(
-                items
-                    .iter()
-                    .take(10)
-                    .map(|item| summarize_value(key, item, depth + 1))
-                    .collect(),
-            )
+            let mut summarized: Vec<Value> = items
+                .iter()
+                .take(limits.items)
+                .map(|item| summarize_value(key, item, depth + 1, limits))
+                .collect();
+            if items.len() > limits.items {
+                summarized.push(Value::String(format!(
+                    "… [{} more items]",
+                    items.len() - limits.items
+                )));
+            }
+            Value::Array(summarized)
         }
         Value::Object(map) => {
-            if depth >= 3 {
+            if depth >= limits.depth {
                 return Value::String(format!("[{} fields]", map.len()));
             }
             Value::Object(
                 map.iter()
-                    .map(|(k, v)| (k.clone(), summarize_value(k, v, depth + 1)))
+                    .map(|(k, v)| {
+                        (
+                            sanitize_for_terminal(k),
+                            summarize_value(k, v, depth + 1, limits),
+                        )
+                    })
                     .collect(),
             )
         }
@@ -419,44 +702,92 @@ fn summarize_value(key: &str, value: &Value, depth: usize) -> Value {
     }
 }
 
-/// Input summary for approval display: secrets redacted, long strings
-/// truncated with their length, control characters stripped.
-#[must_use]
-pub fn approval_input_summary(input: &Value) -> String {
-    let summarized = summarize_value("", input, 0);
+fn render_summary(input: &Value, limits: SummaryLimits) -> String {
+    let summarized = summarize_value("", input, 0, limits);
     let text = serde_json::to_string_pretty(&summarized)
         .unwrap_or_else(|_| "[unprintable input]".to_owned());
-    if text.chars().count() > 2000 {
-        let truncated: String = text.chars().take(2000).collect();
+    if text.chars().count() > limits.total_chars {
+        let truncated: String = text.chars().take(limits.total_chars).collect();
         format!("{truncated}\n… [summary truncated]")
     } else {
         text
     }
 }
 
-/// Exact target summary for destructive actions: target-naming fields
-/// verbatim (sanitized, never truncated), or the full redacted input
-/// when no target field is present so nothing is hidden.
+/// Input summary for approval display: secrets redacted (including
+/// credentials embedded in URLs and free text), long strings
+/// truncated with their length, control and bidi/zero-width
+/// characters neutralized.
 #[must_use]
-pub fn approval_target_summary(input: &Value) -> String {
-    if let Value::Object(map) = input {
-        let targets: Vec<String> = map
-            .iter()
-            .filter(|(key, _)| TARGET_KEYS.contains(&key.to_ascii_lowercase().as_str()))
-            .filter(|(key, _)| !is_secret_key(key))
-            .map(|(key, value)| {
-                let rendered = match value {
-                    Value::String(text) => sanitize_for_terminal(text),
-                    other => sanitize_for_terminal(&other.to_string()),
-                };
-                format!("{key} = {rendered}")
-            })
-            .collect();
-        if !targets.is_empty() {
-            return targets.join("\n");
+pub fn approval_input_summary(input: &Value) -> String {
+    render_summary(input, INPUT_LIMITS)
+}
+
+/// Renders one target value exactly: strings verbatim (sanitized,
+/// embedded credentials redacted), objects/arrays recursively
+/// redacted — never raw `to_string` of an unredacted value.
+fn render_target_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => sanitize_for_terminal(&redact_secrets_in_text(text)),
+        other => {
+            let summarized = summarize_value("", other, 0, TARGET_LIMITS);
+            serde_json::to_string_pretty(&summarized)
+                .unwrap_or_else(|_| "[unprintable target]".to_owned())
         }
     }
-    approval_input_summary(input)
+}
+
+/// Collects target-naming fields at any depth, labelled by their
+/// dotted path. A collected target object/array is rendered whole
+/// (redacted), so its children are not collected again.
+fn collect_targets(value: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 8 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    sanitize_for_terminal(key)
+                } else {
+                    format!("{path}.{}", sanitize_for_terminal(key))
+                };
+                if TARGET_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+                    if is_secret_key(key) {
+                        // e.g. a target literally named `key`: its
+                        // value is key material, never printed.
+                        out.push(format!("{child_path} = [redacted]"));
+                    } else {
+                        out.push(format!("{child_path} = {}", render_target_value(child)));
+                    }
+                } else {
+                    collect_targets(child, &child_path, depth + 1, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_targets(item, &format!("{path}[{index}]"), depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Exact target summary for destructive actions: every
+/// target-naming field (top-level or nested: `paths`, `files`,
+/// `source_path`, `destination_path`, nested `target`, ...) shown
+/// in full with secrets redacted, or — when no target field is
+/// present — the redacted input under much larger limits so the
+/// exact target cannot hide behind truncation.
+#[must_use]
+pub fn approval_target_summary(input: &Value) -> String {
+    let mut targets = Vec::new();
+    collect_targets(input, "", 0, &mut targets);
+    if !targets.is_empty() {
+        return targets.join("\n");
+    }
+    render_summary(input, DESTRUCTIVE_FALLBACK_LIMITS)
 }
 
 /// Approver that always denies: the non-interactive default.
