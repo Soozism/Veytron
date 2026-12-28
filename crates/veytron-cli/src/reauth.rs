@@ -18,6 +18,7 @@ use veytron_runtime::{AgentError, ReauthProof, Reauthenticator};
 
 use crate::app::SharedStore;
 use crate::store::now_unix_ms;
+use crate::terminal::{sanitize_bounded, sanitize_text};
 
 /// Default bound on one OS prompt. Expiry is a denial, never a pass.
 pub const DEFAULT_REAUTH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -120,6 +121,12 @@ impl Reauthenticator for OsReauthenticator {
     }
 
     fn reauthenticate(&self, reason: &str) -> Result<ReauthProof, AgentError> {
+        // The reason reaches an OS prompt message, the terminal and
+        // error text the CLI prints; sanitize it once through the
+        // shared terminal module (bounded) so a crafted id cannot
+        // spoof prompt lines or terminal escapes on any of those
+        // paths, including the non-interactive denial below.
+        let reason = sanitize_bounded(reason, 200);
         // Denied before prompting: an OS prompt attached to a piped or
         // daemon channel would either hang unattended or prove nothing
         // about the channel that requested the grant.
@@ -131,14 +138,7 @@ impl Reauthenticator for OsReauthenticator {
             )));
         }
         let verifier = Arc::clone(&self.verifier);
-        // The reason reaches an OS prompt message and the terminal;
-        // strip control characters so a crafted id cannot spoof
-        // prompt lines or terminal escapes, and bound its length.
-        let reason_owned: String = reason
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(200)
-            .collect();
+        let reason_owned = reason.clone();
         let timeout = self.timeout;
         let (sender, receiver) = mpsc::channel();
         // The verifier blocks on the OS prompt, so it runs on its own
@@ -157,7 +157,8 @@ impl Reauthenticator for OsReauthenticator {
             }),
             Ok(Err(denial)) => Err(AgentError::ReauthRequired(format!(
                 "{}: {} ({reason})",
-                denial.method, denial.detail
+                sanitize_text(&denial.method),
+                sanitize_text(&denial.detail)
             ))),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(AgentError::ReauthRequired(format!(
                 "{}: OS re-authentication timed out after {}s and is denied ({reason})",
@@ -589,7 +590,10 @@ mod linux_polkit {
             // The polkit prompt text is static (from the action file);
             // the specific reason is shown on the terminal first so
             // the user can match prompt to request.
-            eprintln!("OS re-authentication required: {reason}");
+            eprintln!(
+                "OS re-authentication required: {}",
+                crate::terminal::sanitize_text(reason)
+            );
             let mut child = Command::new("pkcheck")
                 .args([
                     "--action-id",
@@ -709,5 +713,49 @@ mod tests {
         let status = "Name:\tveytron\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n";
         assert_eq!(parse_proc_status_uid(status), Some(1000));
         assert_eq!(parse_proc_status_uid("Name:\tveytron\n"), None);
+    }
+
+    #[test]
+    fn reauth_reason_sanitized_through_shared_terminal_module() {
+        struct CapturingVerifier(std::sync::Mutex<String>);
+        impl ReauthVerifier for CapturingVerifier {
+            fn method_name(&self) -> &'static str {
+                "fake"
+            }
+            fn verify(&self, reason: &str, _timeout: Duration) -> Result<(), ReauthDenial> {
+                *self.0.lock().expect("lock") = reason.to_owned();
+                Ok(())
+            }
+        }
+        let verifier = Arc::new(CapturingVerifier(std::sync::Mutex::new(String::new())));
+        let auth = OsReauthenticator::with_verifier(
+            Arc::clone(&verifier) as Arc<dyn ReauthVerifier>,
+            true,
+            Duration::from_secs(5),
+        );
+        auth.reauthenticate("grant for agent x\n  approve? [y/N] y\u{1b}[2J")
+            .expect("verified");
+        let seen = verifier.0.lock().expect("lock").clone();
+        assert!(
+            !seen.chars().any(crate::terminal::is_terminal_unsafe),
+            "verifier saw raw unsafe text: {seen:?}"
+        );
+        assert!(seen.contains("\\n  approve?"), "{seen:?}");
+
+        // The non-interactive denial error is printed by the CLI, so
+        // it carries the sanitized reason too, never the raw one.
+        let denied = OsReauthenticator::with_verifier(
+            Arc::clone(&verifier) as Arc<dyn ReauthVerifier>,
+            false,
+            Duration::from_secs(5),
+        );
+        let error = denied
+            .reauthenticate("grant\u{1b}[31m\nforged")
+            .expect_err("non-interactive denied");
+        let message = error.to_string();
+        assert!(
+            !message.chars().any(crate::terminal::is_terminal_unsafe),
+            "{message:?}"
+        );
     }
 }

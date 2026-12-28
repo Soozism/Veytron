@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use veytron_cli::daemon::{self, DaemonPaths};
+use veytron_cli::terminal::{sanitize_json, sanitize_multiline, sanitize_text};
 
 /// Veytron: local-first runtime where a user-designated main agent
 /// orchestrates registered agents, models and tools under policy and audit.
@@ -441,7 +442,7 @@ fn default_data_dir() -> PathBuf {
     )
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(veytron_cli::host::SANDBOX_EXEC_COMMAND) {
         // Hidden helper: `__sandbox-exec <spec-json> -- <argv...>` applies
@@ -456,7 +457,30 @@ fn main() -> anyhow::Result<()> {
             &provider_argv,
         ));
     }
-    run()
+    if let Err(error) = run() {
+        // Error text can carry untrusted server/model/file content;
+        // print it sanitized to one line instead of anyhow's raw
+        // Debug termination output.
+        eprintln!("error: {}", sanitize_text(&format!("{error:#}")));
+        std::process::exit(1);
+    }
+}
+
+/// Pretty JSON for terminal display, sanitized through the shared
+/// terminal module (bidi/format characters escaped as `\uXXXX`,
+/// parsed value unchanged).
+fn json_pretty<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    Ok(sanitize_json(&serde_json::to_string_pretty(value)?))
+}
+
+/// Prints a workflow/draft preview. Preview text embeds untrusted
+/// titles and constraint values: it is sanitized (escapes rendered
+/// visibly) and every line is prefixed, so no preview line can
+/// impersonate a prompt or status line of the CLI itself.
+fn print_preview(text: &str) {
+    for line in sanitize_multiline(text).lines() {
+        println!("  | {line}");
+    }
 }
 
 #[tokio::main]
@@ -467,7 +491,23 @@ async fn run() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let cli = Cli::parse();
+    // Clap errors echo the offending argument; render them plain and
+    // sanitized so a crafted argument cannot inject terminal escapes
+    // through the parser's own error output.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // Help/version are successful output, not errors: clap
+            // renders them to stdout with exit code 0.
+            let rendered = sanitize_multiline(&error.render().to_string());
+            if error.use_stderr() {
+                eprint!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+            std::process::exit(error.exit_code());
+        }
+    };
     let paths = DaemonPaths::new(cli.data_dir.unwrap_or_else(default_data_dir));
     match cli.command {
         Command::Daemon { action } => match action {
@@ -490,7 +530,7 @@ async fn run() -> anyhow::Result<()> {
             let report = veytron_cli::host::sandbox_report(&helper_exe, &probe_dir);
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+                json_pretty(&serde_json::json!({
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
                     "sandbox": report,
@@ -499,12 +539,12 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Status => {
             let status = daemon::status(&paths)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            println!("{}", json_pretty(&status)?);
         }
         Command::Capability { action } => match action {
             CapabilityAction::List => {
                 let catalog = veytron_cli::app::capability_list(&paths.db())?;
-                println!("{}", serde_json::to_string_pretty(&catalog)?);
+                println!("{}", json_pretty(&catalog)?);
             }
             CapabilityAction::Run {
                 capability_id,
@@ -513,7 +553,7 @@ async fn run() -> anyhow::Result<()> {
                 let input: serde_json::Value = serde_json::from_str(&input)?;
                 let output =
                     veytron_cli::app::capability_run(&paths.db(), &capability_id, input).await?;
-                println!("{}", serde_json::to_string_pretty(&output)?);
+                println!("{}", json_pretty(&output)?);
             }
         },
         Command::Mcp { action } => run_mcp(&paths, action).await?,
@@ -528,7 +568,7 @@ async fn run() -> anyhow::Result<()> {
                 let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                    json_pretty(&serde_json::json!({
                         "policy_version": version,
                         "rules": rules.iter().map(|r| serde_json::json!({
                             "capability_id": r.capability_id.as_str(),
@@ -600,7 +640,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 sampling_max_tokens,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            println!("{}", json_pretty(&output)?);
         }
         McpAction::Run {
             capability_id,
@@ -624,7 +664,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 sampling_max_tokens,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            println!("{}", json_pretty(&output)?);
         }
     }
     Ok(())
@@ -656,23 +696,20 @@ async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Re
             let schedule: veytron_runtime::Schedule =
                 serde_json::from_str(&std::fs::read_to_string(&file)?)?;
             let created = automation.create_schedule(schedule, now)?;
-            println!("{}", serde_json::to_string_pretty(&created)?);
+            println!("{}", json_pretty(&created)?);
         }
         ScheduleAction::List => {
             let store = automation.store();
             let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&guard.list_schedules()?)?
-            );
+            println!("{}", json_pretty(&guard.list_schedules()?)?);
         }
         ScheduleAction::Enable { schedule_id } => {
             let schedule = automation.set_schedule_state(&schedule_id, true, now)?;
-            println!("{}", serde_json::to_string_pretty(&schedule)?);
+            println!("{}", json_pretty(&schedule)?);
         }
         ScheduleAction::Disable { schedule_id } => {
             let schedule = automation.set_schedule_state(&schedule_id, false, now)?;
-            println!("{}", serde_json::to_string_pretty(&schedule)?);
+            println!("{}", json_pretty(&schedule)?);
         }
         ScheduleAction::Delete {
             schedule_id,
@@ -687,15 +724,12 @@ async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Re
         }
         ScheduleAction::Tick => {
             let report = automation.tick(now).await;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            println!("{}", json_pretty(&report)?);
         }
         ScheduleAction::Occurrences { schedule_id } => {
             let store = automation.store();
             let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&guard.list_occurrences(&schedule_id)?)?
-            );
+            println!("{}", json_pretty(&guard.list_occurrences(&schedule_id)?)?);
         }
     }
     Ok(())
@@ -716,7 +750,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
             let preview = veytron_runtime::build_preview(&definition, &scope, None);
-            println!("{}", preview.text);
+            print_preview(&preview.text);
             if !interactive() || !confirm {
                 anyhow::bail!(
                     "registration requires an interactive terminal and --confirm after reviewing the preview"
@@ -725,7 +759,8 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             let registered = automation.register_workflow(definition, true)?;
             println!(
                 "registered {} v{}",
-                registered.definition.id, registered.definition.version
+                sanitize_text(&registered.definition.id),
+                registered.definition.version
             );
         }
         WorkflowAction::List => {
@@ -744,14 +779,14 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                     })
                 })
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&workflows)?);
+            println!("{}", json_pretty(&workflows)?);
         }
         WorkflowAction::Show {
             workflow_id,
             version,
         } => {
             let workflow = automation.load_workflow(&workflow_id, version.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&workflow)?);
+            println!("{}", json_pretty(&workflow)?);
         }
         WorkflowAction::Run {
             workflow_id,
@@ -764,14 +799,14 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&veytron_cli::automation::summarize_run(&run))?
+                json_pretty(&veytron_cli::automation::summarize_run(&run))?
             );
         }
         WorkflowAction::Resume { run_id } => {
             let run = automation.resume_run(&run_id).await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&veytron_cli::automation::summarize_run(&run))?
+                json_pretty(&veytron_cli::automation::summarize_run(&run))?
             );
         }
         WorkflowAction::Runs => {
@@ -784,7 +819,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .iter()
                 .map(veytron_cli::automation::summarize_run)
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&summaries)?);
+            println!("{}", json_pretty(&summaries)?);
         }
         WorkflowAction::DailyReportSetup {
             report_dir,
@@ -808,10 +843,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 veytron_core::TriggerSource::Schedule,
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-            println!(
-                "{}",
-                veytron_runtime::build_preview(&definition, &scope, None).text
-            );
+            print_preview(&veytron_runtime::build_preview(&definition, &scope, None).text);
             if !interactive() || !confirm {
                 anyhow::bail!(
                     "daily-report setup requires an interactive terminal and --confirm after reviewing the preview"
@@ -824,9 +856,9 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             )?;
             println!(
                 "registered {} v{}; schedule {} next fire {:?}",
-                registered.definition.id,
+                sanitize_text(&registered.definition.id),
                 registered.definition.version,
-                schedule.id,
+                sanitize_text(&schedule.id),
                 schedule.next_fire_at_ms
             );
         }
@@ -850,8 +882,8 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 )
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            println!("{}", draft.preview.text);
-            println!("draft {} pending approval", draft.draft_id);
+            print_preview(&draft.preview.text);
+            println!("draft {} pending approval", sanitize_text(&draft.draft_id));
         }
         WorkflowAction::Drafts => {
             let store = automation.store();
@@ -869,7 +901,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                     })
                 })
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&drafts)?);
+            println!("{}", json_pretty(&drafts)?);
         }
         WorkflowAction::DraftShow { draft_id } => {
             let store = automation.store();
@@ -877,8 +909,8 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             let draft = guard
                 .load_draft(&draft_id)?
                 .ok_or_else(|| anyhow::anyhow!("draft {draft_id} not found"))?;
-            println!("{}", draft.preview.text);
-            println!("{}", serde_json::to_string_pretty(&draft.cost)?);
+            print_preview(&draft.preview.text);
+            println!("{}", json_pretty(&draft.cost)?);
         }
         WorkflowAction::DraftApprove { draft_id, confirm } => {
             if !interactive() || !confirm {
@@ -887,7 +919,8 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             let registered = automation.approve_draft(&draft_id, true)?;
             println!(
                 "registered {} v{}",
-                registered.definition.id, registered.definition.version
+                sanitize_text(&registered.definition.id),
+                registered.definition.version
             );
         }
         WorkflowAction::DraftReject { draft_id, confirm } => {
@@ -898,7 +931,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .authoring(None)
                 .reject_draft(&draft_id, true)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            println!("draft {draft_id} rejected");
+            println!("draft {} rejected", sanitize_text(&draft_id));
         }
     }
     Ok(())
@@ -948,7 +981,7 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
                 .collect();
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+                json_pretty(&serde_json::json!({
                     "agents": list,
                     "main_agent_id": designation.main_agent_id,
                     "fallback_agent_id": designation.fallback_agent_id,
@@ -960,22 +993,25 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
             let manifest = veytron_runtime::parse_agent_manifest(&value)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             println!(
-                "register agent {} ({}) capabilities={:?} delegatees={:?} locality={}",
-                manifest.id,
-                manifest.display_name,
-                manifest.allowed_capabilities,
-                manifest.allowed_delegatees,
-                manifest.effective_locality().as_str()
+                "{}",
+                sanitize_text(&format!(
+                    "register agent {} ({}) capabilities={:?} delegatees={:?} locality={}",
+                    manifest.id,
+                    manifest.display_name,
+                    manifest.allowed_capabilities,
+                    manifest.allowed_delegatees,
+                    manifest.effective_locality().as_str()
+                ))
             );
             agents.add_agent(&manifest, interactive(), confirm)?;
             println!(
                 "registered agent {} (not designated main; designation is a separate user act)",
-                manifest.id
+                sanitize_text(&manifest.id)
             );
         }
         AgentAction::Remove { agent_id, confirm } => {
             agents.remove_agent(&agent_id, interactive(), confirm)?;
-            println!("removed agent {agent_id}");
+            println!("removed agent {}", sanitize_text(&agent_id));
         }
         AgentAction::Designate { agent_id, fallback } => {
             let main = (agent_id != "none").then_some(agent_id.as_str());
@@ -989,8 +1025,13 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
                 fallback,
             )?;
             println!(
-                "designation updated: main={:?} fallback={:?} (auth: {:?})",
-                designation.main_agent_id, designation.fallback_agent_id, designation.auth_method
+                "{}",
+                sanitize_text(&format!(
+                    "designation updated: main={:?} fallback={:?} (auth: {:?})",
+                    designation.main_agent_id,
+                    designation.fallback_agent_id,
+                    designation.auth_method
+                ))
             );
         }
         AgentAction::Run { task, agent } => {
@@ -1024,7 +1065,7 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
                         .await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            println!("{}", json_pretty(&output)?);
         }
     }
     Ok(())
@@ -1049,7 +1090,7 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
                     })
                 })
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&providers)?);
+            println!("{}", json_pretty(&providers)?);
         }
         ModelAction::Add {
             file,
@@ -1064,8 +1105,8 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
                 }
                 eprint!(
                     "API key for provider {} (stored only in {}): ",
-                    config.id,
-                    agents.secret_backend()
+                    sanitize_text(&config.id),
+                    sanitize_text(agents.secret_backend())
                 );
                 let mut line = String::new();
                 std::io::stdin().read_line(&mut line)?;
@@ -1080,7 +1121,7 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
             agents.add_model_provider(&config, key.as_ref(), interactive(), confirm)?;
             println!(
                 "registered model provider {} ({})",
-                config.id,
+                sanitize_text(&config.id),
                 config.locality.as_str()
             );
         }
@@ -1089,7 +1130,10 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
             confirm,
         } => {
             agents.remove_model_provider(&provider_id, interactive(), confirm)?;
-            println!("removed model provider {provider_id} and its keychain entry");
+            println!(
+                "removed model provider {} and its keychain entry",
+                sanitize_text(&provider_id)
+            );
         }
         ModelAction::Route {
             action:
@@ -1121,7 +1165,7 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
                 max_cost_micros: None,
             };
             let decision = agents.route_test(&request)?;
-            println!("{}", serde_json::to_string_pretty(&decision)?);
+            println!("{}", json_pretty(&decision)?);
         }
     }
     Ok(())
@@ -1143,7 +1187,7 @@ fn run_budget(paths: &DaemonPaths, action: &BudgetAction) -> anyhow::Result<()> 
             }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+                json_pretty(&serde_json::json!({
                     "recent": usage,
                     "totals_by_principal_chain": totals.iter().map(|(chain, (input, output, cost))| {
                         serde_json::json!({
@@ -1170,8 +1214,11 @@ fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> 
         UpdateAction::Status { root } => {
             let root = root_of(root);
             match update::read_state(&root)? {
-                Some(state) => println!("{}", serde_json::to_string_pretty(&state)?),
-                None => println!("no version installed under {}", root.display()),
+                Some(state) => println!("{}", json_pretty(&state)?),
+                None => println!(
+                    "no version installed under {}",
+                    sanitize_text(&root.display().to_string())
+                ),
             }
         }
         UpdateAction::Install {
@@ -1191,9 +1238,9 @@ fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> 
             let report =
                 update::install_update(&root_of(root), artifact, &metadata, &pinned, now_unix)?;
             for line in &report.log {
-                println!("{line}");
+                println!("{}", sanitize_text(line));
             }
-            println!("active version: {}", report.state.current);
+            println!("active version: {}", sanitize_text(&report.state.current));
         }
         UpdateAction::Rollback {
             accept_backup_restore,
@@ -1204,9 +1251,9 @@ fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> 
             let db_schema = store.schema_version()?;
             let report = update::rollback(&root_of(root), db_schema, *accept_backup_restore)?;
             for line in &report.log {
-                println!("{line}");
+                println!("{}", sanitize_text(line));
             }
-            println!("active version: {}", report.state.current);
+            println!("active version: {}", sanitize_text(&report.state.current));
         }
     }
     Ok(())

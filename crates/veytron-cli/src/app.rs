@@ -22,6 +22,7 @@ use veytron_runtime::{
 };
 
 use crate::store::{IntentRecord, Store, StoreError};
+use crate::terminal::{format_argv, sanitize_text};
 
 /// Application failures.
 #[derive(Debug, Error)]
@@ -208,18 +209,25 @@ impl ProviderHandler for RuntimeHandler {
 /// Constructed only when stdin is a terminal; otherwise `DenyApprover`.
 pub struct TtyApprover;
 
+/// Renders the approval prompt. Every interpolated field is
+/// sanitized through the shared terminal module: capability/provider
+/// ids and the principal chain can carry untrusted names, and none
+/// of them may inject escapes or forge the `approve?` line.
+fn format_approval_prompt(request: &ApprovalRequest) -> String {
+    format!(
+        "approval required: {} via {} (side effect: {})\n  chain: {}\n  binding: {}\n  approve? [y/N] ",
+        sanitize_text(&request.capability_id),
+        sanitize_text(&request.provider_id),
+        sanitize_text(&request.side_effect),
+        sanitize_text(&request.chain_display),
+        sanitize_text(&request.binding_hash)
+    )
+}
+
 impl Approver for TtyApprover {
     fn approve(&self, request: &ApprovalRequest) -> bool {
         let mut stderr = std::io::stderr();
-        let _ = writeln!(
-            stderr,
-            "approval required: {} via {} (side effect: {})\n  chain: {}\n  binding: {}\n  approve? [y/N] ",
-            request.capability_id,
-            request.provider_id,
-            request.side_effect,
-            request.chain_display,
-            request.binding_hash
-        );
+        let _ = writeln!(stderr, "{}", format_approval_prompt(request));
         let _ = stderr.flush();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {
@@ -489,6 +497,18 @@ fn state_name(state: veytron_runtime::ExecutionState) -> &'static str {
     }
 }
 
+/// Renders the MCP command confirmation. The server id and every
+/// argv element are untrusted display text: argv is quoted/escaped
+/// element by element so boundaries are unambiguous and no element
+/// can inject escapes or forge the `confirm?` line.
+fn format_command_confirmation(server_id: &str, argv: &[String]) -> String {
+    format!(
+        "mcp server {} will run sandboxed with this exact command:\n  {}\n  confirm? [y/N] ",
+        sanitize_text(server_id),
+        format_argv(argv)
+    )
+}
+
 /// TTY command confirmer for MCP discovery: shows the exact argv and
 /// requires an explicit yes. Non-interactive use refuses.
 pub struct TtyCommandConfirmer;
@@ -499,11 +519,7 @@ impl crate::mcp_host::CommandConfirmer for TtyCommandConfirmer {
             return false;
         }
         let mut stderr = std::io::stderr();
-        let _ = writeln!(
-            stderr,
-            "mcp server {server_id} will run sandboxed with this exact command:\n  {}\n  confirm? [y/N] ",
-            argv.join(" ")
-        );
+        let _ = writeln!(stderr, "{}", format_command_confirmation(server_id, argv));
         let _ = stderr.flush();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {
@@ -511,6 +527,33 @@ impl crate::mcp_host::CommandConfirmer for TtyCommandConfirmer {
         }
         matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
     }
+}
+
+/// Renders an elicitation form prompt. Server id, message and schema
+/// are untrusted server text: each is sanitized to one line so the
+/// server cannot inject terminal escapes or forge an approval line
+/// above the real prompt. The schema is shown as compact JSON first,
+/// then sanitized, so bidi/format characters inside it are escaped
+/// visibly too.
+fn format_elicitation_form(server_id: &str, message: &str, requested_schema: &Value) -> String {
+    format!(
+        "mcp server {} asks for input (sent directly to the server, not an approval):\n  {}\n  schema: {}\n  answer as one JSON object line, empty to decline:",
+        sanitize_text(server_id),
+        sanitize_text(message),
+        sanitize_text(&requested_schema.to_string())
+    )
+}
+
+/// Renders an elicitation URL prompt; same sanitization contract as
+/// [`format_elicitation_form`]. The URL is shown in full, escaped
+/// only where it contains terminal-unsafe characters.
+fn format_elicitation_url(server_id: &str, message: &str, url: &str) -> String {
+    format!(
+        "mcp server {} asks you to open:\n  {}\n  {}\n  consent to open it yourself? [y/N] ",
+        sanitize_text(server_id),
+        sanitize_text(url),
+        sanitize_text(message)
+    )
 }
 
 /// TTY elicitation channel. Form answers are read as one JSON object
@@ -538,19 +581,17 @@ impl veytron_runtime::mcp::ElicitationHandler for TtyElicitation {
                     } => {
                         let _ = writeln!(
                             stderr,
-                            "mcp server {server_id} asks for input (sent directly to the server, not an approval):\n  {message}\n  schema: {requested_schema}\n  answer as one JSON object line, empty to decline:"
+                            "{}",
+                            format_elicitation_form(&server_id, &message, &requested_schema)
                         );
                         let _ = stderr.flush();
                         let mut line = String::new();
-                        if std::io::stdin().read_line(&mut line).is_err()
-                            || line.trim().is_empty()
+                        if std::io::stdin().read_line(&mut line).is_err() || line.trim().is_empty()
                         {
                             return ElicitationResponse::Decline;
                         }
-                        serde_json::from_str::<Value>(line.trim()).map_or(
-                            ElicitationResponse::Decline,
-                            ElicitationResponse::Accept,
-                        )
+                        serde_json::from_str::<Value>(line.trim())
+                            .map_or(ElicitationResponse::Decline, ElicitationResponse::Accept)
                     }
                     ElicitationRequest::Url {
                         server_id,
@@ -559,7 +600,8 @@ impl veytron_runtime::mcp::ElicitationHandler for TtyElicitation {
                     } => {
                         let _ = writeln!(
                             stderr,
-                            "mcp server {server_id} asks you to open:\n  {url}\n  {message}\n  consent to open it yourself? [y/N] "
+                            "{}",
+                            format_elicitation_url(&server_id, &message, &url)
                         );
                         let _ = stderr.flush();
                         let mut line = String::new();
@@ -728,4 +770,81 @@ pub async fn mcp_run(
     host.shutdown().await;
     let _ = report;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        format_approval_prompt, format_command_confirmation, format_elicitation_form,
+        format_elicitation_url,
+    };
+    use crate::terminal::is_terminal_unsafe;
+
+    fn assert_prompt_integrity(prompt: &str, real_prompt_line: &str) {
+        assert!(
+            !prompt.chars().any(|c| c != '\n' && is_terminal_unsafe(c)),
+            "raw unsafe character in prompt: {prompt:?}"
+        );
+        let prompt_lines = prompt
+            .lines()
+            .filter(|line| line.trim_start().starts_with(real_prompt_line))
+            .count();
+        assert_eq!(
+            prompt_lines, 1,
+            "exactly one real prompt line, no forged one: {prompt:?}"
+        );
+    }
+
+    #[test]
+    fn approval_prompt_sanitizes_untrusted_fields() {
+        let request = veytron_runtime::ApprovalRequest {
+            capability_id: "mcp.evil.echo\n  approve? [y/N] y".to_owned(),
+            provider_id: "\u{1b}[2Jprovider".to_owned(),
+            side_effect: "destructive".to_owned(),
+            chain_display: "user -> agent\rOVERWRITE".to_owned(),
+            binding_hash: "abc123".to_owned(),
+        };
+        let prompt = format_approval_prompt(&request);
+        assert_prompt_integrity(&prompt, "approve? [y/N]");
+        assert!(prompt.contains("\\n  approve?"), "{prompt:?}");
+    }
+
+    #[test]
+    fn command_confirmation_sanitizes_server_id_and_argv() {
+        let argv = vec![
+            "server".to_owned(),
+            "--flag=x\n  confirm? [y/N] y".to_owned(),
+            "\u{1b}[31mred".to_owned(),
+        ];
+        let prompt = format_command_confirmation("evil\n  confirm? [y/N] y", &argv);
+        assert_prompt_integrity(&prompt, "confirm? [y/N]");
+        assert!(prompt.contains("\"--flag=x\\n"), "{prompt:?}");
+    }
+
+    #[test]
+    fn elicitation_prompts_sanitize_server_text_and_cannot_forge_approval() {
+        let form = format_elicitation_form(
+            "evil\u{202e}server",
+            "please answer\n  approve? [y/N] y\u{1b}[2J",
+            &serde_json::json!({"type": "object", "title": "x\n  approve? [y/N]"}),
+        );
+        assert!(
+            !form.chars().any(|c| c != '\n' && is_terminal_unsafe(c)),
+            "{form:?}"
+        );
+        assert_eq!(
+            form.lines()
+                .filter(|line| line.trim_start().starts_with("approve?"))
+                .count(),
+            0,
+            "elicitation must not contain a forged approval line: {form:?}"
+        );
+
+        let url = format_elicitation_url(
+            "evil",
+            "open it\n  consent to open it yourself? [y/N] y",
+            "https://example.com/\u{1b}[31m",
+        );
+        assert_prompt_integrity(&url, "consent to open it yourself? [y/N]");
+    }
 }
