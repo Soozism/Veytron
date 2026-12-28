@@ -83,3 +83,33 @@ unverified). Open gaps are listed there honestly — Windows
 AppContainer unverified on real hardware, no signing certificate
 yet, macOS sandbox claim absent, no independent assessment yet —
 which is why #35 remains open for the proposed external assessment.
+
+## Phase 7 named-test traceability (2026-12-28, issue #97)
+
+`crates/veytron-cli/tests/acceptance_named.rs` adds the checklist's
+own named tests where behavior is provable on Linux:
+`sec_default_policy_destructive_ask_unknown_deny`,
+`sec_agent_cannot_escalate`, `sec_mcp_annotations_never_security_input`,
+`mvp_activity_tracker_app_duration_only`,
+`mvp_policy_audit_from_first_run`,
+`data_migration_fresh_drifted_idempotent`,
+`data_backup_restore_clean_install`, `data_owner_device_provenance`,
+`contract_resolver_deterministic_replayable`,
+`architecture_dependency_rules`, `fuzz_corpus_replay_no_panic`,
+`release_archive_extraction_hardened`. Earlier named tests:
+`sec_ipc_principal_token_and_peer_pid` (daemon_ipc.rs),
+`sec_audit_tamper_evident_fail_closed` (cli_audit_events_grants.rs).
+Behavior for the remaining checklist items is covered by the
+feature suites of phases 1-6 (policy_rules, workflow_engine,
+scheduler, events_activity, mcp_adapter, native_tool,
+data_observability, agent_models_e2e, host_sandbox, egress,
+update_rollback) under descriptive names; the checklist is ticked
+only where a named test or a named suite proves the item.
+
+Still open, explicitly not claimed: Windows/macOS real-hardware
+verification (Hello, AppContainer, named pipe, foreground source),
+performance budgets on reference hardware, MSI signing (#25),
+independent security assessment (#35), CI activation (maintainer
+moves `docs/dev/ci-workflow.yml` to `.github/workflows/ci.yml`),
+production update-signing key, and the section 9 public-release
+manual items.
