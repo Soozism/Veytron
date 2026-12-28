@@ -38,6 +38,8 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use veytron_sdk::{Envelope, FrameDecoder, MessageType, encode_frame, negotiate_version};
 
+use crate::terminal::{sanitize_json, sanitize_text};
+
 /// Marker line the sandbox helper writes to stderr before `exec`, so
 /// the host learns the enforced level from the process that applied it.
 pub const SANDBOX_REPORT_PREFIX: &str = "VEYTRON_SANDBOX_REPORT ";
@@ -922,7 +924,10 @@ pub fn sandbox_exec_main(spec_json: &str, argv: &[String]) -> i32 {
     let spec: SandboxSpec = match serde_json::from_str(spec_json) {
         Ok(spec) => spec,
         Err(error) => {
-            eprintln!("{SANDBOX_DENIED_PREFIX}invalid sandbox spec: {error}");
+            eprintln!(
+                "{SANDBOX_DENIED_PREFIX}invalid sandbox spec: {}",
+                sanitize_text(&error.to_string())
+            );
             return 126;
         }
     };
@@ -1031,13 +1036,16 @@ fn linux_sandbox_exec(spec: &SandboxSpec, argv: &[String]) -> i32 {
     let report = apply_linux_sandbox(spec);
     if spec.probe {
         match serde_json::to_string(&report) {
-            Ok(json) => println!("{json}"),
-            Err(error) => eprintln!("{SANDBOX_DENIED_PREFIX}report encoding: {error}"),
+            Ok(json) => println!("{}", sanitize_json(&json)),
+            Err(error) => eprintln!(
+                "{SANDBOX_DENIED_PREFIX}report encoding: {}",
+                sanitize_text(&error.to_string())
+            ),
         }
         return 0;
     }
     if let Ok(json) = serde_json::to_string(&report) {
-        eprintln!("{SANDBOX_REPORT_PREFIX}{json}");
+        eprintln!("{SANDBOX_REPORT_PREFIX}{}", sanitize_json(&json));
     }
     if spec.third_party
         && spec.degraded_policy == DegradedPolicy::Deny
@@ -1045,7 +1053,7 @@ fn linux_sandbox_exec(spec: &SandboxSpec, argv: &[String]) -> i32 {
     {
         eprintln!(
             "{SANDBOX_DENIED_PREFIX}required sandbox primitives are not enforced: {}",
-            report.degraded.join("; ")
+            sanitize_text(&report.degraded.join("; "))
         );
         return 126;
     }
@@ -1054,7 +1062,11 @@ fn linux_sandbox_exec(spec: &SandboxSpec, argv: &[String]) -> i32 {
         return 126;
     }
     let error = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
-    eprintln!("{SANDBOX_DENIED_PREFIX}exec of {} failed: {error}", argv[0]);
+    eprintln!(
+        "{SANDBOX_DENIED_PREFIX}exec of {} failed: {}",
+        sanitize_text(&argv[0]),
+        sanitize_text(&error.to_string())
+    );
     127
 }
 

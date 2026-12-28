@@ -10,13 +10,11 @@
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use veytron_core::{CapabilityId, PrincipalKind};
-use veytron_runtime::{
-    AgentManifest, Budget, Decision, Designation, ModelProviderConfig, ModelUsageRecord, PolicyRule,
-};
+use veytron_runtime::{AgentManifest, Budget, Designation, ModelProviderConfig, ModelUsageRecord};
 
 use crate::store::{
     LOCAL_DEVICE, LOCAL_OWNER, Store, StoreError, append_audit_tx, delete_allow_policy_rule_tx,
-    now_unix_ms, upsert_policy_rule_tx,
+    ensure_internal_manual_allow_tx, now_unix_ms,
 };
 
 fn json_error(error: &serde_json::Error) -> StoreError {
@@ -479,9 +477,11 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Registers an agent, its persistent `allow` grants and the
-    /// audit record in one transaction: a failure anywhere leaves
-    /// no partial registration, so the caller can simply retry.
+    /// Registers an agent, its internal manual-trigger-only
+    /// expiring `allow` grants and the audit record in one
+    /// transaction: a failure anywhere (including a user
+    /// `ask`/`deny` the grants must not overwrite) leaves no
+    /// partial registration, so the caller can simply retry.
     ///
     /// # Errors
     /// [`StoreError`] on write failure; nothing is persisted then.
@@ -514,14 +514,7 @@ impl Store {
             ],
         )?;
         for (capability_id, principal) in grants {
-            upsert_policy_rule_tx(
-                &tx,
-                &PolicyRule {
-                    capability_id: capability_id.clone(),
-                    principal: *principal,
-                    decision: Decision::Allow,
-                },
-            )?;
+            ensure_internal_manual_allow_tx(&tx, capability_id, *principal, now_unix_ms())?;
         }
         append_audit_tx(&tx, audit_kind, &manifest.id, audit_detail_json)?;
         tx.commit()?;
@@ -554,9 +547,11 @@ impl Store {
         Ok(())
     }
 
-    /// Registers a model provider, its persistent `allow` grants and
-    /// the audit record in one transaction (the API key itself stays
-    /// in the keychain, written by the caller before this).
+    /// Registers a model provider, its internal manual-trigger-only
+    /// expiring `allow` grants and the audit record in one
+    /// transaction (the API key itself stays in the keychain,
+    /// written by the caller before this). A user `ask`/`deny` the
+    /// grants must not overwrite rolls everything back.
     ///
     /// # Errors
     /// [`StoreError`] on write failure; nothing is persisted then.
@@ -587,14 +582,7 @@ impl Store {
             ],
         )?;
         for (capability_id, principal) in grants {
-            upsert_policy_rule_tx(
-                &tx,
-                &PolicyRule {
-                    capability_id: capability_id.clone(),
-                    principal: *principal,
-                    decision: Decision::Allow,
-                },
-            )?;
+            ensure_internal_manual_allow_tx(&tx, capability_id, *principal, now_unix_ms())?;
         }
         append_audit_tx(&tx, audit_kind, &config.id, audit_detail_json)?;
         tx.commit()?;

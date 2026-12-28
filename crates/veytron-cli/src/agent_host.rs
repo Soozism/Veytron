@@ -201,9 +201,14 @@ fn capability_id(id: &str) -> Result<CapabilityId, AppError> {
     CapabilityId::parse(id).map_err(|error| AppError::InvalidInput(error.to_string()))
 }
 
-/// Persistent grants agent registration writes: manifest
-/// `llm.chat`/`agent.run` for the agent principal, `agent.run` for
-/// the user.
+/// Internal policy grants written by agent registration: the
+/// manifest's `llm.chat`/`agent.run` delegation for the agent
+/// principal, plus `agent.run` for the user. Each becomes a
+/// manual-trigger-only expiring allow (see
+/// `Store::ensure_internal_manual_allow`); non-manual opening stays
+/// an explicit `policy set` act. Writing them is a
+/// standing-authority grant, so registration also requires OS
+/// re-authentication first.
 fn agent_internal_grants(manifest: &AgentManifest) -> Vec<(CapabilityId, PrincipalKind)> {
     let mut grants = Vec::new();
     for capability in ["llm.chat", "agent.run"] {
@@ -211,25 +216,30 @@ fn agent_internal_grants(manifest: &AgentManifest) -> Vec<(CapabilityId, Princip
             .allowed_capabilities
             .iter()
             .any(|allowed| allowed == capability)
-            && let Ok(id) = CapabilityId::parse(capability)
+            && let Ok(capability_id) = CapabilityId::parse(capability)
         {
-            grants.push((id, PrincipalKind::Agent));
+            grants.push((capability_id, PrincipalKind::Agent));
         }
     }
-    if let Ok(id) = CapabilityId::parse("agent.run") {
-        grants.push((id, PrincipalKind::User));
+    if let Ok(capability_id) = CapabilityId::parse("agent.run") {
+        grants.push((capability_id, PrincipalKind::User));
     }
     grants
 }
 
-/// Persistent grants model registration writes: `llm.chat` for the
-/// user and agent principals.
-fn model_internal_grants() -> Result<Vec<(CapabilityId, PrincipalKind)>, AppError> {
-    let id = capability_id("llm.chat")?;
-    Ok(vec![
-        (id.clone(), PrincipalKind::User),
-        (id, PrincipalKind::Agent),
-    ])
+/// Internal policy grants written by model-provider registration:
+/// `llm.chat` for the user and agent principals, as
+/// manual-trigger-only expiring allows behind OS re-authentication.
+fn model_internal_grants() -> Vec<(CapabilityId, PrincipalKind)> {
+    CapabilityId::parse("llm.chat").map_or_else(
+        |_| Vec::new(),
+        |capability_id| {
+            vec![
+                (capability_id.clone(), PrincipalKind::User),
+                (capability_id, PrincipalKind::Agent),
+            ]
+        },
+    )
 }
 
 /// Agent/model service over the shared store.
@@ -407,6 +417,18 @@ impl AgentService {
         registry
             .add(&Principal::user(), manifest.clone())
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        // Internal grants are manual-trigger-only expiring allows,
+        // validated on write; a user ask/deny is never overwritten
+        // and a live rule is never renewed. Check compatibility
+        // before prompting or persisting anything so a conflict
+        // leaves no partial registration.
+        let grants = agent_internal_grants(manifest);
+        {
+            let guard = self.lock_store()?;
+            for (capability, principal) in &grants {
+                guard.check_internal_grant_compatible(capability, *principal)?;
+            }
+        }
         // Registration writes persistent allow rules, so it is a
         // standing-authority grant: OS re-authentication first,
         // nothing persisted on refusal.
@@ -417,10 +439,10 @@ impl AgentService {
                 manifest.id
             ),
         )?;
-        // Agent row, persistent grants and audit record commit in
-        // one transaction: a mid-way failure persists nothing, so
+        // Agent row, internal grants and audit record commit in
+        // one transaction (the grant write re-checks compatibility
+        // inside it): a mid-way failure persists nothing, so
         // registration can simply be retried.
-        let grants = agent_internal_grants(manifest);
         let detail = json!({
             "agent_id": manifest.id,
             "manifest_hash": manifest.manifest_hash(),
@@ -575,6 +597,17 @@ impl AgentService {
                 "cloud model provider needs an API key for the OS keychain".into(),
             ));
         }
+        // Same internal-grant rules as agent registration: check
+        // for a conflicting user ask/deny before prompting or
+        // touching the keychain or the store, so a conflict leaves
+        // nothing behind.
+        let grants = model_internal_grants();
+        {
+            let guard = self.lock_store()?;
+            for (capability, principal) in &grants {
+                guard.check_internal_grant_compatible(capability, *principal)?;
+            }
+        }
         // Registration writes persistent llm.chat allow rules: OS
         // re-authentication before the key or config is stored.
         let auth_method = self.reauthenticate(
@@ -592,11 +625,12 @@ impl AgentService {
                     message: error.to_string(),
                 })?;
         }
-        // Config, persistent grants and audit commit in one
-        // transaction. If it fails, nothing is registered and the
-        // (idempotently overwritten) keychain entry is harmless:
-        // retrying registration completes cleanly.
-        let grants = model_internal_grants()?;
+        // Config, internal manual-only expiring grants and audit
+        // commit in one transaction (the grant write re-checks
+        // compatibility inside it). If it fails, nothing is
+        // registered and the (idempotently overwritten) keychain
+        // entry is harmless: retrying registration completes
+        // cleanly.
         let detail = json!({
             "provider_id": config.id,
             "kind": format!("{:?}", config.kind),
@@ -712,6 +746,21 @@ impl AgentService {
                 kind: error.kind(),
                 message: error.to_string(),
             })
+    }
+
+    /// Provider id of the strictly designated main agent, when one is
+    /// designated and enabled. Unlike [`Self::resolve_main`] this
+    /// never substitutes the fallback: a workflow `agent = "main"`
+    /// step pins this provider at run start (workflow.md §2), and no
+    /// designation means the step fails closed.
+    #[must_use]
+    pub fn designated_main_provider(&self) -> Option<String> {
+        let registry = self.registry().ok()?;
+        let main_id = registry.designation().main_agent_id.as_deref()?;
+        registry
+            .get(main_id)
+            .filter(|manifest| manifest.enabled)
+            .map(|manifest| format!("{AGENT_PROVIDER_PREFIX}{}", manifest.id))
     }
 
     /// Runs the designated main agent (or fallback) on a task through

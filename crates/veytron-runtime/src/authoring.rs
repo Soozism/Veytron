@@ -21,8 +21,8 @@ use veytron_core::{ErrorKind, TriggerSource};
 use crate::policy::PolicyEngine;
 use crate::registry::RegistrySnapshot;
 use crate::workflow::{
-    ApprovedScope, RegisteredWorkflow, StepBody, ValidationIssue, WorkflowDefinition,
-    WorkflowError, validate_definition,
+    ApprovedScope, RegisteredWorkflow, ScopeConstraint, StepBody, ValidationIssue,
+    WorkflowDefinition, WorkflowError, validate_definition,
 };
 
 /// Bounded repair loop: at most this many model attempts per draft.
@@ -308,8 +308,11 @@ pub fn build_preview(
                 "agent",
                 Some("agent.run".to_owned()),
                 format!(
-                    "agent {agent} (budget {} tokens, {} steps) [NON-DETERMINISTIC]",
-                    budget.max_tokens, budget.max_steps
+                    "agent {agent} (budget {} tokens, {} micro-units cost, {} steps, {} ms wall) [NON-DETERMINISTIC]",
+                    budget.max_tokens,
+                    budget.max_cost_micros,
+                    budget.max_steps,
+                    budget.max_wall_time_ms
                 ),
             ),
         };
@@ -328,9 +331,39 @@ pub fn build_preview(
             decision.as_deref().unwrap_or("allow"),
         ));
         if let Some(compensation) = &step.compensate {
+            // The user approves the compensation's input and bounds,
+            // not just its capability name: show the input template,
+            // the pinned provider, side effect/policy, and every
+            // scope constraint the run-time input must satisfy.
+            let comp_scope = scope.for_compensation(&step.id);
+            let provider = comp_scope
+                .and_then(|s| s.provider_id.as_deref())
+                .unwrap_or("unpinned (will ask at run time)");
+            let comp_side_effect = comp_scope.map_or_else(
+                || "unknown".to_owned(),
+                |s| format!("{:?}", s.side_effect).to_lowercase(),
+            );
+            let comp_decision = comp_scope.map_or("ask", |s| s.decision.as_str());
+            let bounds = comp_scope.map_or_else(
+                || "no approved scope (will ask at run time)".to_owned(),
+                |s| {
+                    if s.constraints.is_empty() {
+                        "no input constraints".to_owned()
+                    } else {
+                        s.constraints
+                            .iter()
+                            .map(render_constraint)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    }
+                },
+            );
             lines.push(format!(
-                "  compensation: {}@{} (precondition {:?})",
-                compensation.capability_id, compensation.major_version, compensation.precondition
+                "  compensation: {}@{} via provider {provider}; side effect {comp_side_effect}, policy {comp_decision}; precondition {:?}; input {}; scope: {bounds}",
+                compensation.capability_id,
+                compensation.major_version,
+                compensation.precondition,
+                serde_json::to_string(&compensation.input).unwrap_or_default(),
             ));
         }
         steps.push(PreviewStep {
@@ -359,6 +392,24 @@ pub fn build_preview(
         sensitive_scope: scope.clone(),
         diff,
         text: lines.join("\n"),
+    }
+}
+
+/// One scope constraint as a preview line fragment.
+fn render_constraint(constraint: &ScopeConstraint) -> String {
+    match constraint {
+        ScopeConstraint::Exact { field, value } => format!("{field} = {value}"),
+        ScopeConstraint::Template {
+            field,
+            prefix,
+            suffix,
+        } => format!("{field} within {prefix}...{suffix}"),
+        ScopeConstraint::Reference { field, reference } => {
+            format!("{field} from {reference}")
+        }
+        ScopeConstraint::UnboundedReference { field, reference } => {
+            format!("{field} from {reference} (no approved bound; will ask at run time)")
+        }
     }
 }
 

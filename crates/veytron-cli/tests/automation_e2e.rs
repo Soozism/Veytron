@@ -91,6 +91,21 @@ fn open_automation(dir: &std::path::Path) -> Automation {
     automation
 }
 
+/// Adds the reports path grant the way the user now must: manually,
+/// as a separate act from workflow registration (the interactive
+/// confirm + OS re-auth gate itself is covered in `path_grants.rs`;
+/// here the store write stands in for that completed gate).
+fn grant_reports(automation: &Automation, reports: &std::path::Path) {
+    let store = automation.store();
+    let mut guard = store.lock().unwrap();
+    guard
+        .add_local_path_grant(&PathGrant {
+            path: reports.to_path_buf(),
+            write: true,
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 async fn daily_report_runs_unattended_on_consecutive_days() {
     let dir = temp_dir("daily");
@@ -109,6 +124,7 @@ async fn daily_report_runs_unattended_on_consecutive_days() {
     automation
         .register_workflow(definition, true)
         .expect("register");
+    grant_reports(&automation, &reports);
     // Schedule created Saturday morning; tick at 18:30 fires day one.
     let saturday_morning = tehran_1830("2026-12-26") - 9 * 3600 * 1000;
     let schedule = automation
@@ -167,6 +183,7 @@ async fn missed_run_once_catches_up_exactly_once_after_sleep() {
             true,
         )
         .expect("register");
+    grant_reports(&automation, &reports);
     automation
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
@@ -213,6 +230,7 @@ async fn scope_deviation_denied_unattended_and_writes_nothing() {
             true,
         )
         .expect("register");
+    grant_reports(&automation, &reports);
     // A date that escapes the approved directory: the write step falls
     // out of the approved scope, asks, and the unattended approver
     // denies. No file appears inside or outside the reports dir.
@@ -311,6 +329,7 @@ async fn daily_report_with_mcp_step_through_policy() {
             true,
         )
         .expect("register with mcp step");
+    grant_reports(&automation, &reports);
     automation
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
@@ -454,6 +473,7 @@ async fn authored_draft_cannot_schedule_until_approved_then_runs() {
     // Approval registers it; scheduling and unattended execution work,
     // with no model call in the execution path.
     automation.approve_draft("draft-1", true).expect("approve");
+    grant_reports(&automation, &reports);
     automation
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
@@ -486,6 +506,7 @@ async fn restart_resumes_incomplete_run_without_repeating_steps() {
             true,
         )
         .expect("register");
+    grant_reports(&automation, &reports);
     // Journal a crashed run: read+generate succeeded, write intent only.
     let workflow = automation.load_workflow("daily-report", None).unwrap();
     let store = automation.store();
@@ -496,6 +517,7 @@ async fn restart_resumes_incomplete_run_without_repeating_steps() {
             correlation_id: "corr-crashed".to_owned(),
             workflow,
             input: json!({"date": "2026-12-26"}),
+            pinned_main_provider_id: None,
             trigger: veytron_core::TriggerSource::Schedule,
             occurrence_id: Some("daily-report@1".to_owned()),
             schedule_id: Some("daily-report".to_owned()),
@@ -561,4 +583,46 @@ fn registry_snapshot_is_available_for_validation() {
         assert!(!snapshot.offers_for(&id).is_empty(), "{capability} offered");
     }
     let _registry = Registry::new();
+}
+
+#[tokio::test]
+async fn registration_creates_no_path_grant_and_file_step_fails_closed() {
+    // Fail-closed by design: registering (even with confirmation +
+    // re-authentication) mints no standing path grant, because a
+    // derived grant cannot be tied to the workflow lifecycle. The
+    // write step is denied until the user adds the grant manually.
+    let dir = temp_dir("no-auto-grant");
+    let reports = dir.join("reports");
+    std::fs::create_dir_all(&reports).unwrap();
+    let automation = open_automation(&dir);
+    seed_sessions(&automation, "2026-12-26");
+    automation
+        .register_workflow(
+            daily_report_definition(&reports.to_string_lossy(), "Asia/Tehran", None),
+            true,
+        )
+        .expect("register");
+    {
+        let store = automation.store();
+        let guard = store.lock().unwrap();
+        assert!(
+            guard.list_local_path_grants().unwrap().is_empty(),
+            "registration must not create a path grant"
+        );
+    }
+    let run = automation
+        .run_workflow("daily-report", None, json!({"date": "2026-12-26"}))
+        .await
+        .expect("run completes with denial recorded");
+    assert_ne!(run.state, RunState::Succeeded);
+    assert!(!reports.join("2026-12-26.md").exists());
+
+    // After the manual grant, the same workflow runs.
+    grant_reports(&automation, &reports);
+    let run = automation
+        .run_workflow("daily-report", None, json!({"date": "2026-12-26"}))
+        .await
+        .expect("run after manual grant");
+    assert_eq!(run.state, RunState::Succeeded);
+    assert!(reports.join("2026-12-26.md").exists());
 }

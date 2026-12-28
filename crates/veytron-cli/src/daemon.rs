@@ -178,7 +178,10 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     ) {
         Ok(automation) => Some(automation),
         Err(error) => {
-            tracing::error!(%error, "automation unavailable; scheduler not running");
+            tracing::error!(
+                error = %crate::terminal::sanitize_text(&error.to_string()),
+                "automation unavailable; scheduler not running"
+            );
             None
         }
     };

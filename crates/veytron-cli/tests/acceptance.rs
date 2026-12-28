@@ -76,6 +76,19 @@ async fn acceptance_deterministic_no_agent() {
     automation
         .register_workflow(definition, true)
         .expect("register workflow");
+    // Registration creates no path grant; the user adds it manually
+    // (interactive confirm + OS re-auth gate covered in
+    // `path_grants.rs`, store write stands in for it here).
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        guard
+            .add_local_path_grant(&veytron_cli::host::PathGrant {
+                path: reports.clone(),
+                write: true,
+            })
+            .unwrap();
+    }
     let fire_at = day_start + (18 * 3600 + 30 * 60) * 1000;
     automation
         .create_schedule(
