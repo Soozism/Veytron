@@ -9,12 +9,9 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
-use veytron_runtime::{
-    AgentManifest, AuditEntry, Budget, Designation, GENESIS_HASH, ModelProviderConfig,
-    ModelUsageRecord,
-};
+use veytron_runtime::{AgentManifest, Budget, Designation, ModelProviderConfig, ModelUsageRecord};
 
-use crate::store::{LOCAL_DEVICE, LOCAL_OWNER, Store, StoreError, now_unix_ms};
+use crate::store::{LOCAL_DEVICE, LOCAL_OWNER, Store, StoreError, append_audit_tx, now_unix_ms};
 
 fn json_error(error: &serde_json::Error) -> StoreError {
     StoreError::InvalidOutcome(error.to_string())
@@ -476,50 +473,4 @@ impl Store {
         )?;
         Ok(())
     }
-}
-
-/// Appends one audit entry inside an existing transaction, extending
-/// the same hash chain as `Store::append_audit`.
-fn append_audit_tx(
-    tx: &rusqlite::Transaction<'_>,
-    kind: &str,
-    correlation_id: &str,
-    detail_json: &str,
-) -> Result<(), StoreError> {
-    let head: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (seq, prev_hash) = match head {
-        Some((seq, hash)) => (u64::try_from(seq).unwrap_or(0) + 1, hash),
-        None => (1, GENESIS_HASH.to_owned()),
-    };
-    let entry = AuditEntry::new(
-        seq,
-        now_unix_ms(),
-        kind.to_owned(),
-        correlation_id.to_owned(),
-        detail_json.to_owned(),
-        prev_hash,
-    );
-    tx.execute(
-        "INSERT INTO audit_log(seq, at_unix_ms, kind, correlation_id, detail_json,
-            prev_hash, hash, owner_id, device_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            i64::try_from(entry.seq).unwrap_or(i64::MAX),
-            entry.at_unix_ms,
-            entry.kind,
-            entry.correlation_id,
-            entry.detail_json,
-            entry.prev_hash,
-            entry.hash,
-            LOCAL_OWNER,
-            LOCAL_DEVICE,
-        ],
-    )?;
-    Ok(())
 }

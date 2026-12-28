@@ -509,3 +509,146 @@ fn destructive_allow_registration_requires_expiry_and_double_confirmation() {
     assert!(rule.expires_at_unix_ms.is_some(), "expiry persisted");
     assert!(rule.created_at_unix_ms.is_some(), "creation persisted");
 }
+
+#[test]
+fn agent_registration_never_overwrites_user_deny_and_grants_manual_only() {
+    use veytron_core::{CapabilityId, TriggerSource};
+    use veytron_runtime::PolicyRule;
+
+    // Pre-existing user deny on llm.chat (agent): registration must
+    // fail loudly, persist no agent, and leave the deny intact.
+    let dir = temp_dir("agent-deny-conflict");
+    let automation =
+        Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover)).unwrap();
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        guard
+            .set_policy_rule(&PolicyRule::new(
+                CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::Agent,
+                Decision::Deny,
+            ))
+            .unwrap();
+    }
+    let (reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    let agents = AgentService::with_parts(
+        automation.store(),
+        Arc::new(InMemorySecretStore::default()),
+        reauth,
+    );
+    let error = agents
+        .add_agent(&agent_manifest(), true, true)
+        .expect_err("deny conflict must surface, not be overwritten");
+    assert!(error.to_string().contains("not overwritten"), "{error}");
+    assert!(
+        agents.registry().unwrap().list().is_empty(),
+        "no partial registration"
+    );
+    {
+        let store = automation.store();
+        let guard = store.lock().unwrap();
+        let rule = guard
+            .policy_rule(
+                &CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::Agent,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rule.decision, Decision::Deny);
+    }
+
+    // Clean registration writes manual-trigger-only expiring
+    // allows, never an all-trigger grant.
+    let (automation, _agents, _calls, _dir) = designation_setup(
+        "agent-manual-grants",
+        Mode::Allow,
+        true,
+        Duration::from_secs(5),
+    );
+    let store = automation.store();
+    let guard = store.lock().unwrap();
+    for (capability, principal) in [
+        ("llm.chat", PrincipalKind::Agent),
+        ("agent.run", PrincipalKind::User),
+    ] {
+        let rule = guard
+            .policy_rule(&CapabilityId::parse(capability).unwrap(), principal)
+            .unwrap()
+            .unwrap_or_else(|| panic!("grant for {capability}"));
+        assert_eq!(rule.decision, Decision::Allow);
+        assert_eq!(
+            rule.triggers,
+            Some(vec![TriggerSource::Manual]),
+            "{capability} grant is manual-only"
+        );
+        assert!(
+            rule.expires_at_unix_ms.is_some(),
+            "{capability} grant expires"
+        );
+    }
+}
+
+#[test]
+fn model_registration_never_overwrites_user_deny() {
+    use veytron_core::CapabilityId;
+    use veytron_runtime::{
+        LatencyClass, Locality, ModelProviderConfig, ModelProviderKind, ModelTrait, PolicyRule,
+        SecretValue,
+    };
+
+    let dir = temp_dir("model-deny-conflict");
+    let automation =
+        Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover)).unwrap();
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        guard
+            .set_policy_rule(&PolicyRule::new(
+                CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::User,
+                Decision::Deny,
+            ))
+            .unwrap();
+    }
+    let (reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    let agents = AgentService::with_parts(
+        automation.store(),
+        Arc::new(InMemorySecretStore::default()),
+        reauth,
+    );
+    let config = ModelProviderConfig {
+        id: "cloud".into(),
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://example.invalid/v1".into(),
+        locality: Locality::Cloud,
+        secret_name: Some("api_key".into()),
+        models: vec![ModelTrait {
+            model: "cloud-model".into(),
+            context_window_tokens: 128_000,
+            modalities: vec!["text".into()],
+            input_cost_micros_per_1k: 100,
+            output_cost_micros_per_1k: 100,
+            latency_class: LatencyClass::Low,
+            tool_calling: true,
+            streaming: true,
+        }],
+        enabled: true,
+    };
+    let key = SecretValue::new(b"test-key".to_vec());
+    let error = agents
+        .add_model_provider(&config, Some(&key), true, true)
+        .expect_err("deny conflict must surface");
+    assert!(error.to_string().contains("not overwritten"), "{error}");
+    assert!(agents.providers().unwrap().is_empty(), "nothing persisted");
+    let store = automation.store();
+    let guard = store.lock().unwrap();
+    let rule = guard
+        .policy_rule(
+            &CapabilityId::parse("llm.chat").unwrap(),
+            PrincipalKind::User,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.decision, Decision::Deny);
+}

@@ -8,9 +8,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
-use veytron_core::{CapabilityId, PrincipalKind, ProviderId};
+use veytron_core::{CapabilityId, PrincipalKind, ProviderId, SideEffect, TriggerSource};
 use veytron_runtime::{
-    AuditEntry, Decision, GENESIS_HASH, PolicyEngine, PolicyRule, ProviderOffer, Registry,
+    AuditEntry, Decision, GENESIS_HASH, MAX_NON_MANUAL_ALLOW_MS, PolicyEngine, PolicyRule,
+    ProviderOffer, Registry, validate_rule_registration,
 };
 
 /// Default single-user owner id until sync exists.
@@ -56,6 +57,21 @@ pub enum StoreError {
         /// Underlying error.
         source: rusqlite::Error,
     },
+    /// An internal registration grant conflicts with an existing
+    /// user rule (`ask`/`deny`) that must never be silently
+    /// overwritten or loosened.
+    #[error("policy rule conflict: {0}")]
+    PolicyRuleConflict(String),
+}
+
+/// Outcome of [`Store::ensure_internal_manual_allow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalGrant {
+    /// A new manual-only expiring `allow` was written.
+    Created,
+    /// A still-valid existing rule was left exactly as it was; its
+    /// lifetime is never renewed by registration or execution.
+    KeptExisting,
 }
 
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
@@ -542,41 +558,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let head: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (seq, prev_hash) = match head {
-            Some((seq, hash)) => (u64::try_from(seq).unwrap_or(0) + 1, hash),
-            None => (1, GENESIS_HASH.to_owned()),
-        };
-        let entry = AuditEntry::new(
-            seq,
-            now_unix_ms(),
-            kind.to_owned(),
-            correlation_id.to_owned(),
-            detail_json.to_owned(),
-            prev_hash,
-        );
-        tx.execute(
-            "INSERT INTO audit_log(seq, at_unix_ms, kind, correlation_id,
-                detail_json, prev_hash, hash, owner_id, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                i64::try_from(entry.seq).unwrap_or(i64::MAX),
-                entry.at_unix_ms,
-                entry.kind,
-                entry.correlation_id,
-                entry.detail_json,
-                entry.prev_hash,
-                entry.hash,
-                LOCAL_OWNER,
-                LOCAL_DEVICE,
-            ],
-        )?;
+        let entry = append_audit_tx(&tx, kind, correlation_id, detail_json)?;
         tx.commit()?;
         Ok(entry)
     }
@@ -748,43 +730,147 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id,
-                created_at_unix_ms, expires_at_unix_ms, trigger_scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(capability_id, principal_kind) DO UPDATE SET
-                decision = excluded.decision,
-                created_at_unix_ms = excluded.created_at_unix_ms,
-                expires_at_unix_ms = excluded.expires_at_unix_ms,
-                trigger_scope = excluded.trigger_scope",
-            params![
-                rule.capability_id.as_str(),
-                principal_kind_name(rule.principal),
-                rule.decision.as_str(),
-                LOCAL_OWNER,
-                LOCAL_DEVICE,
-                rule.created_at_unix_ms,
-                rule.expires_at_unix_ms,
-                rule.triggers.as_ref().map(|triggers| {
-                    triggers
-                        .iter()
-                        .map(|trigger| trigger_name(*trigger))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
-            [],
-        )?;
-        let version: i64 = tx.query_row(
-            "SELECT policy_version FROM registry_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
+        let version = upsert_policy_rule_tx(&tx, rule)?;
         tx.commit()?;
-        Ok(u64::try_from(version).unwrap_or(0))
+        Ok(version)
+    }
+
+    /// Persists a policy override and its audit record in one
+    /// transaction: if the audit append fails, the rule change is
+    /// rolled back too, so a grant can never exist without its audit
+    /// record (and vice versa). `detail_json` receives the new
+    /// policy version. Returns the new policy version.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing is persisted then.
+    pub fn set_policy_rule_with_audit(
+        &mut self,
+        rule: &PolicyRule,
+        audit_kind: &str,
+        correlation_id: &str,
+        detail_json: impl FnOnce(u64) -> String,
+    ) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = upsert_policy_rule_tx(&tx, rule)?;
+        append_audit_tx(&tx, audit_kind, correlation_id, &detail_json(version))?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// Checks, without writing, that an internal registration grant
+    /// for this pair would not have to overwrite a user `ask`/`deny`.
+    /// Registration paths call this before persisting anything else
+    /// so a conflict fails before partial state exists.
+    ///
+    /// # Errors
+    /// [`StoreError::PolicyRuleConflict`] when an `ask`/`deny` rule
+    /// exists; [`StoreError`] on read failure.
+    pub fn check_internal_grant_compatible(
+        &self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<(), StoreError> {
+        match self.policy_rule(capability_id, principal)? {
+            Some(rule) if rule.decision != Decision::Allow => Err(conflict_error(&rule)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Ensures the internal registration grant for an external
+    /// capability (`agent.run`/`llm.chat`): a manual-trigger-only
+    /// `allow` expiring after at most 90 days, validated by
+    /// [`validate_rule_registration`] without double confirmation
+    /// because the scope never reaches non-manual triggers; opening
+    /// those stays an explicit `policy set` act.
+    ///
+    /// A still-valid existing rule is left exactly as it is — its
+    /// lifetime is never renewed by re-registration or execution.
+    /// An existing `ask`/`deny` is never overwritten or loosened:
+    /// that is a [`StoreError::PolicyRuleConflict`] the caller must
+    /// surface. Only an absent, expired, or future-dated `allow`
+    /// is (re)written.
+    ///
+    /// # Errors
+    /// [`StoreError::PolicyRuleConflict`] on a user `ask`/`deny`;
+    /// [`StoreError`] on validation or write failure.
+    pub fn ensure_internal_manual_allow(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+        now_unix_ms: i64,
+    ) -> Result<InternalGrant, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = ensure_internal_manual_allow_tx(&tx, capability_id, principal, now_unix_ms)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// [`Store::ensure_internal_manual_allow`] plus its audit record
+    /// in the same transaction: an audit failure rolls the grant
+    /// back, so no unaudited grant is left behind.
+    ///
+    /// # Errors
+    /// As [`Store::ensure_internal_manual_allow`], plus audit write
+    /// failure (nothing persisted then).
+    pub fn ensure_internal_manual_allow_with_audit(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+        now_unix_ms: i64,
+        audit_kind: &str,
+        correlation_id: &str,
+        detail_json: &str,
+    ) -> Result<InternalGrant, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = ensure_internal_manual_allow_tx(&tx, capability_id, principal, now_unix_ms)?;
+        append_audit_tx(&tx, audit_kind, correlation_id, detail_json)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// One persisted policy rule, if present.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure or an unparseable stored rule
+    /// (unknown trigger names fail closed instead of widening).
+    pub fn policy_rule(
+        &self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<Option<PolicyRule>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT decision, created_at_unix_ms, expires_at_unix_ms, trigger_scope
+                 FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+                params![capability_id.as_str(), principal_kind_name(principal)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(decision, created, expires, trigger_scope)| {
+            Ok(PolicyRule {
+                capability_id: capability_id.clone(),
+                principal,
+                decision: parse_decision(&decision),
+                created_at_unix_ms: created,
+                expires_at_unix_ms: expires,
+                triggers: parse_trigger_scope(trigger_scope)?,
+            })
+        })
+        .transpose()
     }
 
     /// Loads the policy engine (default matrix plus persisted overrides).
@@ -817,13 +903,7 @@ impl Store {
                 decision: parse_decision(&decision),
                 created_at_unix_ms: created,
                 expires_at_unix_ms: expires,
-                triggers: trigger_scope.map(|scope| {
-                    scope
-                        .split(',')
-                        .filter(|name| !name.is_empty())
-                        .map(parse_trigger)
-                        .collect()
-                }),
+                triggers: parse_trigger_scope(trigger_scope)?,
             });
         }
         let (policy_version, grant_version): (i64, i64) = self.conn.query_row(
@@ -936,12 +1016,194 @@ fn trigger_name(trigger: veytron_core::TriggerSource) -> &'static str {
     }
 }
 
-fn parse_trigger(raw: &str) -> veytron_core::TriggerSource {
+fn parse_trigger(raw: &str) -> Option<TriggerSource> {
     match raw {
-        "schedule" => veytron_core::TriggerSource::Schedule,
-        "event" => veytron_core::TriggerSource::Event,
-        _ => veytron_core::TriggerSource::Manual,
+        "manual" => Some(TriggerSource::Manual),
+        "schedule" => Some(TriggerSource::Schedule),
+        "event" => Some(TriggerSource::Event),
+        _ => None,
     }
+}
+
+/// Parses a stored trigger scope. An unknown trigger name fails
+/// closed with an error instead of silently becoming `manual`,
+/// which would widen a stored rule to manual invocation.
+fn parse_trigger_scope(scope: Option<String>) -> Result<Option<Vec<TriggerSource>>, StoreError> {
+    scope
+        .map(|scope| {
+            scope
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    parse_trigger(name).ok_or_else(|| {
+                        StoreError::InvalidOutcome(format!(
+                            "unknown trigger {name:?} in stored policy rule"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+}
+
+fn conflict_error(rule: &PolicyRule) -> StoreError {
+    StoreError::PolicyRuleConflict(format!(
+        "existing {} rule for {} ({}) is not overwritten by registration; \
+         change it explicitly with policy set",
+        rule.decision.as_str(),
+        rule.capability_id.as_str(),
+        principal_kind_name(rule.principal),
+    ))
+}
+
+/// Upserts one policy rule and bumps the policy version inside `tx`.
+fn upsert_policy_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rule: &PolicyRule,
+) -> Result<u64, StoreError> {
+    tx.execute(
+        "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id,
+            created_at_unix_ms, expires_at_unix_ms, trigger_scope)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(capability_id, principal_kind) DO UPDATE SET
+            decision = excluded.decision,
+            created_at_unix_ms = excluded.created_at_unix_ms,
+            expires_at_unix_ms = excluded.expires_at_unix_ms,
+            trigger_scope = excluded.trigger_scope",
+        params![
+            rule.capability_id.as_str(),
+            principal_kind_name(rule.principal),
+            rule.decision.as_str(),
+            LOCAL_OWNER,
+            LOCAL_DEVICE,
+            rule.created_at_unix_ms,
+            rule.expires_at_unix_ms,
+            rule.triggers.as_ref().map(|triggers| {
+                triggers
+                    .iter()
+                    .map(|trigger| trigger_name(*trigger))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }),
+        ],
+    )?;
+    tx.execute(
+        "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+        [],
+    )?;
+    let version: i64 = tx.query_row(
+        "SELECT policy_version FROM registry_meta WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(version).unwrap_or(0))
+}
+
+/// Body of [`Store::ensure_internal_manual_allow`] inside `tx`, so
+/// the check and the write are atomic against other writers.
+fn ensure_internal_manual_allow_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capability_id: &CapabilityId,
+    principal: PrincipalKind,
+    now_unix_ms: i64,
+) -> Result<InternalGrant, StoreError> {
+    let existing = tx
+        .query_row(
+            "SELECT decision, created_at_unix_ms, expires_at_unix_ms, trigger_scope
+             FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+            params![capability_id.as_str(), principal_kind_name(principal)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(|(decision, created, expires, trigger_scope)| {
+            Ok::<PolicyRule, StoreError>(PolicyRule {
+                capability_id: capability_id.clone(),
+                principal,
+                decision: parse_decision(&decision),
+                created_at_unix_ms: created,
+                expires_at_unix_ms: expires,
+                triggers: parse_trigger_scope(trigger_scope)?,
+            })
+        })
+        .transpose()?;
+    if let Some(rule) = &existing {
+        if rule.decision != Decision::Allow {
+            return Err(conflict_error(rule));
+        }
+        let future_dated = rule
+            .created_at_unix_ms
+            .is_some_and(|created| created > now_unix_ms);
+        if !future_dated && !rule.is_expired(now_unix_ms) {
+            // Still valid (whatever its scope/expiry): registration
+            // and execution never renew or reshape a live rule.
+            return Ok(InternalGrant::KeptExisting);
+        }
+    }
+    let mut rule = PolicyRule::expiring_allow(
+        capability_id.clone(),
+        principal,
+        now_unix_ms,
+        MAX_NON_MANUAL_ALLOW_MS,
+    );
+    rule.triggers = Some(vec![TriggerSource::Manual]);
+    validate_rule_registration(&rule, SideEffect::External, false, now_unix_ms)
+        .map_err(StoreError::PolicyRuleConflict)?;
+    upsert_policy_rule_tx(tx, &rule)?;
+    Ok(InternalGrant::Created)
+}
+
+/// Appends one audit entry inside an existing transaction, extending
+/// the same hash chain as [`Store::append_audit`], so a state change
+/// and its audit record commit or roll back together.
+pub(crate) fn append_audit_tx(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    correlation_id: &str,
+    detail_json: &str,
+) -> Result<AuditEntry, StoreError> {
+    let head: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (seq, prev_hash) = match head {
+        Some((seq, hash)) => (u64::try_from(seq).unwrap_or(0) + 1, hash),
+        None => (1, GENESIS_HASH.to_owned()),
+    };
+    let entry = AuditEntry::new(
+        seq,
+        now_unix_ms(),
+        kind.to_owned(),
+        correlation_id.to_owned(),
+        detail_json.to_owned(),
+        prev_hash,
+    );
+    tx.execute(
+        "INSERT INTO audit_log(seq, at_unix_ms, kind, correlation_id,
+            detail_json, prev_hash, hash, owner_id, device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            i64::try_from(entry.seq).unwrap_or(i64::MAX),
+            entry.at_unix_ms,
+            entry.kind,
+            entry.correlation_id,
+            entry.detail_json,
+            entry.prev_hash,
+            entry.hash,
+            LOCAL_OWNER,
+            LOCAL_DEVICE,
+        ],
+    )?;
+    Ok(entry)
 }
 
 fn parse_decision(raw: &str) -> Decision {
@@ -986,4 +1248,246 @@ pub fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use veytron_core::TrustTier;
+    use veytron_runtime::PolicyQuery;
+
+    const NOW: i64 = 1_800_000_000_000;
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    fn cap(id: &str) -> CapabilityId {
+        CapabilityId::parse(id).unwrap()
+    }
+
+    #[test]
+    fn migration_from_v5_database_with_legacy_policy_rule() {
+        // Build a schema-version-5 database exactly as the old code
+        // left it: migrations 1..=5 applied, a legacy policy rule
+        // with no expiry/trigger columns yet.
+        let dir = std::env::temp_dir().join(format!("veytron-v5-migration-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("veytron.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_unix_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            let mut ordered: Vec<&(i64, &str)> =
+                MIGRATIONS.iter().filter(|(v, _)| *v <= 5).collect();
+            ordered.sort_by_key(|(version, _)| *version);
+            for (version, sql) in ordered {
+                conn.execute_batch(sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, applied_at_unix_ms)
+                     VALUES (?1, ?2)",
+                    params![version, NOW],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO policy_rules(capability_id, principal_kind, decision,
+                    owner_id, device_id)
+                 VALUES ('llm.chat', 'agent', 'allow', ?1, ?2)",
+                params![LOCAL_OWNER, LOCAL_DEVICE],
+            )
+            .unwrap();
+        }
+        // Opening migrates to v6; the legacy rule survives with
+        // unknown creation/expiry/scope...
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 6);
+        let policy = store.load_policy().unwrap();
+        assert_eq!(policy.rules().len(), 1);
+        let rule = &policy.rules()[0];
+        assert_eq!(rule.decision, Decision::Allow);
+        assert_eq!(rule.created_at_unix_ms, None);
+        assert_eq!(rule.expires_at_unix_ms, None);
+        assert_eq!(rule.triggers, None);
+        // ...but it can no longer open an external capability to
+        // non-manual triggers: no proven <=90-day expiry, fail closed.
+        let capability_id = cap("llm.chat");
+        let scheduled = policy.evaluate(&PolicyQuery {
+            capability_id: &capability_id,
+            side_effect: SideEffect::External,
+            trust_tier: TrustTier::T0,
+            principal: PrincipalKind::Agent,
+            trigger: TriggerSource::Schedule,
+            now_unix_ms: NOW,
+        });
+        assert_eq!(scheduled, Decision::Ask, "legacy allow fails closed");
+        let manual = policy.evaluate(&PolicyQuery {
+            capability_id: &capability_id,
+            side_effect: SideEffect::External,
+            trust_tier: TrustTier::T0,
+            principal: PrincipalKind::Agent,
+            trigger: TriggerSource::Manual,
+            now_unix_ms: NOW,
+        });
+        assert_eq!(manual, Decision::Allow, "manual use keeps the legacy rule");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_trigger_in_stored_rule_fails_closed() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO policy_rules(capability_id, principal_kind, decision,
+                    owner_id, device_id, trigger_scope)
+                 VALUES ('llm.chat', 'user', 'allow', ?1, ?2, 'bogus')",
+                params![LOCAL_OWNER, LOCAL_DEVICE],
+            )
+            .unwrap();
+        let error = store.load_policy().expect_err("unknown trigger must error");
+        assert!(
+            error.to_string().contains("unknown trigger"),
+            "not silently manual: {error}"
+        );
+        assert!(
+            store
+                .policy_rule(&cap("llm.chat"), PrincipalKind::User)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn internal_grant_never_overwrites_user_deny_or_ask() {
+        for decision in [Decision::Deny, Decision::Ask] {
+            let mut store = Store::open_in_memory().unwrap();
+            store
+                .set_policy_rule(&PolicyRule::new(
+                    cap("llm.chat"),
+                    PrincipalKind::Agent,
+                    decision,
+                ))
+                .unwrap();
+            let error = store
+                .ensure_internal_manual_allow(&cap("llm.chat"), PrincipalKind::Agent, NOW)
+                .expect_err("user tightening must block the internal grant");
+            assert!(
+                matches!(error, StoreError::PolicyRuleConflict(_)),
+                "{error}"
+            );
+            let kept = store
+                .policy_rule(&cap("llm.chat"), PrincipalKind::Agent)
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.decision, decision, "rule untouched");
+            assert!(
+                store
+                    .check_internal_grant_compatible(&cap("llm.chat"), PrincipalKind::Agent)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn internal_grant_is_manual_only_expiring_and_never_renewed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let outcome = store
+            .ensure_internal_manual_allow(&cap("agent.run"), PrincipalKind::User, NOW)
+            .unwrap();
+        assert_eq!(outcome, InternalGrant::Created);
+        let rule = store
+            .policy_rule(&cap("agent.run"), PrincipalKind::User)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rule.decision, Decision::Allow);
+        assert_eq!(rule.triggers, Some(vec![TriggerSource::Manual]));
+        assert_eq!(rule.created_at_unix_ms, Some(NOW));
+        assert_eq!(rule.expires_at_unix_ms, Some(NOW + MAX_NON_MANUAL_ALLOW_MS));
+        validate_rule_registration(&rule, SideEffect::External, false, NOW).unwrap();
+        let version = store.load_policy().unwrap().version();
+        // Re-registration/execution a month later keeps the exact
+        // same rule: no lifetime renewal, no version bump.
+        let outcome = store
+            .ensure_internal_manual_allow(&cap("agent.run"), PrincipalKind::User, NOW + 30 * DAY_MS)
+            .unwrap();
+        assert_eq!(outcome, InternalGrant::KeptExisting);
+        let kept = store
+            .policy_rule(&cap("agent.run"), PrincipalKind::User)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept, rule, "live rule untouched");
+        assert_eq!(store.load_policy().unwrap().version(), version);
+        // After expiry a fresh explicit registration may re-grant.
+        let outcome = store
+            .ensure_internal_manual_allow(
+                &cap("agent.run"),
+                PrincipalKind::User,
+                NOW + MAX_NON_MANUAL_ALLOW_MS + DAY_MS,
+            )
+            .unwrap();
+        assert_eq!(outcome, InternalGrant::Created);
+    }
+
+    #[test]
+    fn policy_rule_and_audit_commit_or_roll_back_together() {
+        let mut store = Store::open_in_memory().unwrap();
+        // Break the audit table so the audit append must fail.
+        store.conn.execute_batch("DROP TABLE audit_log;").unwrap();
+        let rule = PolicyRule::new(cap("llm.chat"), PrincipalKind::User, Decision::Allow);
+        assert!(
+            store
+                .set_policy_rule_with_audit(&rule, "policy_rule_changed", "cli", |_| {
+                    "{}".to_owned()
+                })
+                .is_err(),
+            "audit failure surfaces"
+        );
+        assert_eq!(
+            store
+                .policy_rule(&cap("llm.chat"), PrincipalKind::User)
+                .unwrap(),
+            None,
+            "no unaudited grant left behind"
+        );
+        // Same for the internal sampling-style grant.
+        assert!(
+            store
+                .ensure_internal_manual_allow_with_audit(
+                    &cap("llm.chat"),
+                    PrincipalKind::Tool,
+                    NOW,
+                    "mcp_sampling_allowed",
+                    "server",
+                    "{}",
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .policy_rule(&cap("llm.chat"), PrincipalKind::Tool)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn audited_policy_rule_writes_both_records() {
+        let mut store = Store::open_in_memory().unwrap();
+        let rule = PolicyRule::new(cap("llm.chat"), PrincipalKind::User, Decision::Deny);
+        let version = store
+            .set_policy_rule_with_audit(&rule, "policy_rule_changed", "cli", |version| {
+                format!("{{\"policy_version\":{version}}}")
+            })
+            .unwrap();
+        assert_eq!(version, 1);
+        let entries = store.audit_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "policy_rule_changed");
+        assert!(entries[0].detail_json.contains("\"policy_version\":1"));
+    }
 }

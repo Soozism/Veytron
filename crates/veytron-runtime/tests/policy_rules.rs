@@ -185,3 +185,60 @@ fn registration_rejects_non_manual_destructive_allow_without_double_confirm_and_
     manual_only.triggers = Some(vec![TriggerSource::Manual]);
     assert!(validate_rule_registration(&manual_only, SideEffect::Destructive, false, NOW).is_ok());
 }
+
+#[test]
+fn future_created_allow_is_rejected_and_never_opens_non_manual() {
+    // Created tomorrow, expiring 30 days after creation: the span
+    // looks bounded, but a future creation time proves nothing.
+    let mut rule =
+        PolicyRule::expiring_allow(cap(), PrincipalKind::User, NOW + DAY_MS, 30 * DAY_MS);
+    assert!(
+        validate_rule_registration(&rule, SideEffect::External, true, NOW).is_err(),
+        "future created_at is rejected at registration"
+    );
+    let engine = engine_with(&rule);
+    assert_eq!(
+        engine.evaluate(&query(
+            SideEffect::External,
+            TrustTier::T0,
+            PrincipalKind::User,
+            TriggerSource::Schedule,
+            NOW,
+        )),
+        Decision::Ask,
+        "stored future-dated allow fails closed for non-manual triggers"
+    );
+    // Even a manual-only rule may not be registered future-dated.
+    rule.triggers = Some(vec![TriggerSource::Manual]);
+    assert!(validate_rule_registration(&rule, SideEffect::External, false, NOW).is_err());
+}
+
+#[test]
+fn extreme_timestamps_cannot_overflow_into_a_bounded_lifetime() {
+    // created at i64::MIN, expiring at i64::MAX: unchecked
+    // subtraction would overflow; checked arithmetic must reject.
+    let mut rule = PolicyRule::new(cap(), PrincipalKind::User, Decision::Allow);
+    rule.created_at_unix_ms = Some(i64::MIN);
+    rule.expires_at_unix_ms = Some(i64::MAX);
+    assert!(
+        validate_rule_registration(&rule, SideEffect::Destructive, true, NOW).is_err(),
+        "overflowing span is not a proven <=90-day expiry"
+    );
+    let engine = engine_with(&rule);
+    assert_eq!(
+        engine.evaluate(&query(
+            SideEffect::Destructive,
+            TrustTier::T0,
+            PrincipalKind::User,
+            TriggerSource::Schedule,
+            NOW,
+        )),
+        Decision::Deny,
+        "default matrix decides; the extreme rule never applies non-manually"
+    );
+    // Expiry before creation is malformed for any decision.
+    let mut backwards = PolicyRule::new(cap(), PrincipalKind::User, Decision::Deny);
+    backwards.created_at_unix_ms = Some(NOW);
+    backwards.expires_at_unix_ms = Some(NOW - DAY_MS);
+    assert!(validate_rule_registration(&backwards, SideEffect::Read, false, NOW).is_err());
+}

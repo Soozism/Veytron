@@ -181,6 +181,17 @@ pub fn validate_rule_registration(
     if rule.triggers.as_ref().is_some_and(Vec::is_empty) {
         return Err("policy rule trigger scope must not be empty".to_owned());
     }
+    if rule
+        .created_at_unix_ms
+        .is_some_and(|created| created > now_unix_ms)
+    {
+        return Err("policy rule creation time is in the future".to_owned());
+    }
+    if let (Some(created), Some(expires)) = (rule.created_at_unix_ms, rule.expires_at_unix_ms)
+        && expires <= created
+    {
+        return Err("policy rule expiry is not after its creation time".to_owned());
+    }
     if rule.is_expired(now_unix_ms) {
         return Err("policy rule expiry is in the past".to_owned());
     }
@@ -195,16 +206,12 @@ pub fn validate_rule_registration(
                     .to_owned(),
             );
         }
-        match (rule.created_at_unix_ms, rule.expires_at_unix_ms) {
-            (Some(created), Some(expires))
-                if expires > created && expires - created <= MAX_NON_MANUAL_ALLOW_MS => {}
-            _ => {
-                return Err(
-                    "opening a destructive/external capability to non-manual triggers \
-                     requires an expiry of at most 90 days"
-                        .to_owned(),
-                );
-            }
+        if !proven_bounded_lifetime(rule, now_unix_ms) {
+            return Err(
+                "opening a destructive/external capability to non-manual triggers \
+                 requires an expiry of at most 90 days"
+                    .to_owned(),
+            );
         }
     }
     Ok(())
@@ -397,14 +404,27 @@ fn rule_applies(rule: &PolicyRule, query: &PolicyQuery<'_>) -> bool {
         )
         && query.trigger != TriggerSource::Manual
     {
-        return match (rule.created_at_unix_ms, rule.expires_at_unix_ms) {
-            (Some(created), Some(expires)) => {
-                expires > created && expires - created <= MAX_NON_MANUAL_ALLOW_MS
-            }
-            _ => false,
-        };
+        return proven_bounded_lifetime(rule, query.now_unix_ms);
     }
     true
+}
+
+/// Whether the rule proves a lifetime of at most
+/// [`MAX_NON_MANUAL_ALLOW_MS`]: both timestamps present, creation not
+/// in the future relative to `now_unix_ms`, and the span computed
+/// with checked arithmetic so extreme stored values (e.g. created at
+/// `i64::MIN`, expiring at `i64::MAX`) fail closed instead of
+/// overflowing into a small or negative span.
+fn proven_bounded_lifetime(rule: &PolicyRule, now_unix_ms: i64) -> bool {
+    match (rule.created_at_unix_ms, rule.expires_at_unix_ms) {
+        (Some(created), Some(expires)) => {
+            created <= now_unix_ms
+                && expires
+                    .checked_sub(created)
+                    .is_some_and(|span| span > 0 && span <= MAX_NON_MANUAL_ALLOW_MS)
+        }
+        _ => false,
+    }
 }
 
 /// Tightening that no stored rule can bypass: unsigned (T3) providers

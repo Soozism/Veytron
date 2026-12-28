@@ -481,25 +481,26 @@ pub fn policy_set_with_reauth(
     let mut guard = store
         .lock()
         .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
-    let version = guard.set_policy_rule(&rule)?;
-    guard.append_audit(
-        "policy_rule_changed",
-        "cli",
-        &serde_json::json!({
-            "capability_id": capability_id.as_str(),
-            "principal": principal_kind_name(principal),
-            "decision": decision.as_str(),
-            "expires_at_unix_ms": rule.expires_at_unix_ms,
-            "triggers": rule.triggers.as_ref().map(|triggers| triggers
-                .iter()
-                .map(|trigger| trigger_name(*trigger))
-                .collect::<Vec<_>>()),
-            "policy_version": version,
-            "channel": "interactive_cli",
-            "auth_method": auth_method,
-        })
-        .to_string(),
-    )?;
+    // Rule and audit record commit in one transaction: an audit
+    // failure rolls the grant back instead of leaving an
+    // unaudited permission behind.
+    let version =
+        guard.set_policy_rule_with_audit(&rule, "policy_rule_changed", "cli", |version| {
+            serde_json::json!({
+                "capability_id": capability_id.as_str(),
+                "principal": principal_kind_name(principal),
+                "decision": decision.as_str(),
+                "expires_at_unix_ms": rule.expires_at_unix_ms,
+                "triggers": rule.triggers.as_ref().map(|triggers| triggers
+                    .iter()
+                    .map(|trigger| trigger_name(*trigger))
+                    .collect::<Vec<_>>()),
+                "policy_version": version,
+                "channel": "interactive_cli",
+                "auth_method": auth_method,
+            })
+            .to_string()
+        })?;
     Ok(version)
 }
 
@@ -655,21 +656,24 @@ pub async fn mcp_run(
         // through llm.chat under tool-principal policy and accounting.
         // The grant is recorded as a policy rule the user can revoke.
         config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
-        if let Ok(capability_id) = CapabilityId::parse("llm.chat")
-            && let Ok(mut guard) = store.lock()
-        {
-            let _ = guard.set_policy_rule(&PolicyRule::expiring_allow(
-                capability_id,
-                veytron_core::PrincipalKind::Tool,
-                veytron_runtime::now_unix_ms(),
-                veytron_runtime::MAX_NON_MANUAL_ALLOW_MS,
-            ));
-            let _ = guard.append_audit(
-                "mcp_sampling_allowed",
-                server_id,
-                &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
-            );
-        }
+        // Manual-trigger-only expiring allow, validated on write,
+        // audited in the same transaction. A user ask/deny is never
+        // overwritten, a live rule is never renewed by re-running,
+        // and any failure aborts the run instead of being swallowed.
+        let capability_id =
+            CapabilityId::parse("llm.chat").map_err(|e| AppError::InvalidInput(e.to_string()))?;
+        let mut guard = store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        guard.ensure_internal_manual_allow_with_audit(
+            &capability_id,
+            veytron_core::PrincipalKind::Tool,
+            veytron_runtime::now_unix_ms(),
+            "mcp_sampling_allowed",
+            server_id,
+            &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
+        )?;
+        drop(guard);
     }
     // Sampling needs an executor bound before the session can ask;
     // bind with the pre-discovery snapshot, then rebind after.

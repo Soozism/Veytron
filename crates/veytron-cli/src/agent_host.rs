@@ -197,6 +197,44 @@ pub fn model_offer(config: &ModelProviderConfig) -> ProviderOffer {
     }
 }
 
+/// Internal policy grants written by agent registration: the
+/// manifest's `llm.chat`/`agent.run` delegation for the agent
+/// principal, plus `agent.run` for the user. Each becomes a
+/// manual-trigger-only expiring allow (see
+/// `Store::ensure_internal_manual_allow`); non-manual opening stays
+/// an explicit `policy set` act.
+fn agent_internal_grants(manifest: &AgentManifest) -> Vec<(CapabilityId, PrincipalKind)> {
+    let mut grants = Vec::new();
+    for capability in ["llm.chat", "agent.run"] {
+        if manifest
+            .allowed_capabilities
+            .iter()
+            .any(|allowed| allowed == capability)
+            && let Ok(capability_id) = CapabilityId::parse(capability)
+        {
+            grants.push((capability_id, PrincipalKind::Agent));
+        }
+    }
+    if let Ok(capability_id) = CapabilityId::parse("agent.run") {
+        grants.push((capability_id, PrincipalKind::User));
+    }
+    grants
+}
+
+/// Internal policy grants written by model-provider registration:
+/// `llm.chat` for the user and agent principals.
+fn model_internal_grants() -> Vec<(CapabilityId, PrincipalKind)> {
+    CapabilityId::parse("llm.chat").map_or_else(
+        |_| Vec::new(),
+        |capability_id| {
+            vec![
+                (capability_id.clone(), PrincipalKind::User),
+                (capability_id, PrincipalKind::Agent),
+            ]
+        },
+    )
+}
+
 /// Agent/model service over the shared store.
 pub struct AgentService {
     store: SharedStore,
@@ -338,14 +376,30 @@ impl AgentService {
         registry
             .add(&Principal::user(), manifest.clone())
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        // Internal grants are manual-trigger-only expiring allows,
+        // validated on write; a user ask/deny is never overwritten
+        // and a live rule is never renewed. Check compatibility
+        // before persisting anything so a conflict leaves no
+        // partial registration, and roll the agent back if a grant
+        // write still fails.
+        let grants = agent_internal_grants(manifest);
         {
-            let guard = self.lock_store()?;
+            let mut guard = self.lock_store()?;
+            for (capability, principal) in &grants {
+                guard.check_internal_grant_compatible(capability, *principal)?;
+            }
             guard.upsert_agent(manifest)?;
+            for (capability, principal) in &grants {
+                if let Err(error) = guard.ensure_internal_manual_allow(
+                    capability,
+                    *principal,
+                    veytron_runtime::now_unix_ms(),
+                ) {
+                    let _ = guard.delete_agent(&manifest.id);
+                    return Err(error.into());
+                }
+            }
         }
-        self.grant_agent_capabilities(manifest);
-        // Registering an agent is the user's grant to run it and to
-        // schedule it as main; tighten later with `policy set`.
-        self.set_policy_rule("agent.run", PrincipalKind::User);
         self.audit(
             "agent_registered",
             &manifest.id,
@@ -359,31 +413,6 @@ impl AgentService {
             }),
         );
         Ok(())
-    }
-
-    fn grant_agent_capabilities(&self, manifest: &AgentManifest) {
-        for capability in ["llm.chat", "agent.run"] {
-            if manifest
-                .allowed_capabilities
-                .iter()
-                .any(|allowed| allowed == capability)
-            {
-                self.set_policy_rule(capability, PrincipalKind::Agent);
-            }
-        }
-    }
-
-    fn set_policy_rule(&self, capability_id: &str, principal: PrincipalKind) {
-        if let Ok(capability_id) = CapabilityId::parse(capability_id)
-            && let Ok(mut guard) = self.store.lock()
-        {
-            let _ = guard.set_policy_rule(&veytron_runtime::PolicyRule::expiring_allow(
-                capability_id,
-                principal,
-                veytron_runtime::now_unix_ms(),
-                veytron_runtime::MAX_NON_MANUAL_ALLOW_MS,
-            ));
-        }
     }
 
     /// Removes an agent (interactive; designated agents must be
@@ -496,6 +525,17 @@ impl AgentService {
                 "cloud model provider needs an API key for the OS keychain".into(),
             ));
         }
+        // Same internal-grant rules as agent registration: check
+        // for a conflicting user ask/deny before touching the
+        // keychain or the store, then write the manual-only
+        // expiring allows with errors propagated.
+        let grants = model_internal_grants();
+        {
+            let guard = self.lock_store()?;
+            for (capability, principal) in &grants {
+                guard.check_internal_grant_compatible(capability, *principal)?;
+            }
+        }
         if let Some(key) = api_key {
             self.secrets
                 .set(&config.keychain_entry(LOCAL_OWNER), key)
@@ -505,11 +545,19 @@ impl AgentService {
                 })?;
         }
         {
-            let guard = self.lock_store()?;
+            let mut guard = self.lock_store()?;
             guard.upsert_model_provider(config)?;
+            for (capability, principal) in &grants {
+                if let Err(error) = guard.ensure_internal_manual_allow(
+                    capability,
+                    *principal,
+                    veytron_runtime::now_unix_ms(),
+                ) {
+                    let _ = guard.delete_model_provider(&config.id);
+                    return Err(error.into());
+                }
+            }
         }
-        self.set_policy_rule("llm.chat", PrincipalKind::User);
-        self.set_policy_rule("llm.chat", PrincipalKind::Agent);
         self.audit(
             "model_provider_registered",
             &config.id,
