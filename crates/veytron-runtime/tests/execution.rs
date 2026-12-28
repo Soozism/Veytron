@@ -239,6 +239,23 @@ impl ProviderHandler for SlowHandler {
     }
 }
 
+#[derive(Default)]
+struct CountingHandler {
+    calls: Mutex<usize>,
+}
+impl ProviderHandler for CountingHandler {
+    fn invoke<'a>(
+        &'a self,
+        _offer: &'a ProviderOffer,
+        _input: Value,
+        _context: veytron_runtime::InvokeContext,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
+        *self.calls.lock().expect("lock") += 1;
+        Box::pin(async { Ok(json!({"text": "dispatched"})) })
+    }
+}
+
 struct YesApprover;
 impl Approver for YesApprover {
     fn approve(&self, _request: &veytron_runtime::ApprovalRequest) -> bool {
@@ -507,5 +524,83 @@ async fn destructive_approval_request_shows_exact_target_and_redacted_input() {
         !seen.input_summary.contains("sk-never-show"),
         "secret redacted: {}",
         seen.input_summary
+    );
+}
+
+#[tokio::test]
+async fn schema_violation_rejected_before_dispatch() {
+    // additionalProperties: false without properties allows no keys;
+    // the extra field must not reach the handler.
+    let mut offer = builtin_offers().remove(0);
+    offer.descriptor.input_schema = json!({"type": "object", "additionalProperties": false});
+    let mut registry = Registry::new();
+    registry.register(offer).expect("register");
+    let handler = Arc::new(CountingHandler::default());
+    let executor = Executor::new(
+        Arc::clone(&handler),
+        Arc::new(MemoryJournal::default()),
+        Arc::new(MemoryAudit::default()),
+        Arc::new(DenyApprover),
+    );
+    let err = executor
+        .execute(
+            &registry.snapshot(),
+            &PolicyEngine::new(),
+            request(
+                "text.trim.generate",
+                json!({"text": "x", "extra": true}),
+                PrincipalKind::User,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("extra field rejected");
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert_eq!(
+        *handler.calls.lock().expect("lock"),
+        0,
+        "handler not dispatched"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_schema_keyword_rejected_before_dispatch() {
+    // A declared constraint the validator does not enforce (pattern)
+    // fails closed: even a conforming input is refused before dispatch
+    // rather than silently under-validated.
+    let mut offer = builtin_offers().remove(0);
+    offer.descriptor.input_schema = json!({
+        "type": "object",
+        "properties": {"text": {"type": "string", "pattern": "^[a-z]+$"}},
+        "required": ["text"],
+        "additionalProperties": false
+    });
+    let mut registry = Registry::new();
+    registry.register(offer).expect("register");
+    let handler = Arc::new(CountingHandler::default());
+    let executor = Executor::new(
+        Arc::clone(&handler),
+        Arc::new(MemoryJournal::default()),
+        Arc::new(MemoryAudit::default()),
+        Arc::new(DenyApprover),
+    );
+    let err = executor
+        .execute(
+            &registry.snapshot(),
+            &PolicyEngine::new(),
+            request(
+                "text.trim.generate",
+                json!({"text": "abc"}),
+                PrincipalKind::User,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("unsupported schema rejected");
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert_eq!(
+        *handler.calls.lock().expect("lock"),
+        0,
+        "handler not dispatched"
     );
 }
