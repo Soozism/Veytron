@@ -34,11 +34,12 @@ pub use catalog::{
 pub use executor::{
     APPROVAL_TIMEOUT, ApprovalRequest, Approver, AuditSink, CancellationToken, DEFAULT_DEADLINE,
     DenyApprover, ExecutionError, ExecutionQueue, ExecutionRequest, ExecutionResult, Executor,
-    IntentEntry, InvokeContext, JournalSink, ProviderError, ProviderHandler, queue_priority,
+    IntentEntry, InvokeContext, JournalSink, ProviderError, ProviderHandler,
+    approval_input_summary, approval_target_summary, queue_priority, sanitize_for_terminal,
 };
 pub use policy::{
-    ApprovalBinding, Decision, PolicyEngine, PolicyQuery, PolicyRule, canonical_json,
-    default_decision, payload_hash,
+    ApprovalBinding, Decision, MAX_NON_MANUAL_ALLOW_MS, PolicyEngine, PolicyQuery, PolicyRule,
+    canonical_json, default_decision, now_unix_ms, payload_hash, validate_rule_registration,
 };
 pub use validate::validate;
 

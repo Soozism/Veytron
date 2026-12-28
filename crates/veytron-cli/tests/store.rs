@@ -23,10 +23,10 @@ fn intent(id: &str) -> IntentRecord<'_> {
 #[test]
 fn migration_idempotent() {
     let mut store = Store::open_in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 7);
     store.migrate().unwrap();
     store.migrate().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 7);
 }
 
 #[test]
@@ -94,11 +94,11 @@ fn registry_and_policy_persist_across_reopen() {
         let v2 = store.upsert_offer(&builtin_offers()[1]).unwrap();
         assert_eq!(v2, v1 + 1);
         store
-            .set_policy_rule(&PolicyRule {
-                capability_id: CapabilityId::parse("text.trim.generate").unwrap(),
-                principal: PrincipalKind::Agent,
-                decision: Decision::Deny,
-            })
+            .set_policy_rule(&PolicyRule::new(
+                CapabilityId::parse("text.trim.generate").unwrap(),
+                PrincipalKind::Agent,
+                Decision::Deny,
+            ))
             .unwrap();
     }
     let store = Store::open(&path).unwrap();

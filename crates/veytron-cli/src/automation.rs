@@ -97,17 +97,33 @@ impl StepRunner for ExecutorRunner {
             if invocation.capability_id.as_str() == "agent.run"
                 && let Some(agent) = invocation.input.get("agent").and_then(Value::as_str)
             {
-                // `main` resolves to the designated agent's offer at
-                // run start; when none is designated the handler
-                // returns structured agent_unavailable.
-                let pinned = if agent == "main" {
-                    self.agents.resolve_main().ok().map(|manifest| manifest.id)
-                } else {
-                    Some(agent.to_owned())
+                // The engine pinned the destination at run start
+                // (`main` = whoever was designated then). Route to
+                // exactly that provider and name it concretely, so a
+                // designation change mid-run neither moves the
+                // destination nor trips the handler's main check.
+                // No pin for `main` fails closed here too; the engine
+                // already refuses to dispatch it.
+                let Some(pinned) = invocation.pinned_provider_id.clone() else {
+                    return Err(StepFailure {
+                        kind: ErrorKind::AgentUnavailable,
+                        message: format!(
+                            "agent step for {agent:?} has no provider pinned at run start"
+                        ),
+                    });
                 };
-                if let Some(pinned) = pinned {
-                    request.constraints.preferred_provider_id =
-                        veytron_core::ProviderId::new(format!("agent-{pinned}")).ok();
+                let provider =
+                    veytron_core::ProviderId::new(pinned.clone()).map_err(|error| StepFailure {
+                        kind: ErrorKind::Internal,
+                        message: error.to_string(),
+                    })?;
+                request.constraints.preferred_provider_id = Some(provider.clone());
+                request.constraints.required_provider_id = Some(provider);
+                if agent == "main"
+                    && let Some(concrete) = pinned.strip_prefix("agent-")
+                    && let Some(object) = request.input.as_object_mut()
+                {
+                    object.insert("agent".to_owned(), Value::String(concrete.to_owned()));
                 }
             }
             if invocation.capability_id.as_str() == "agent.run" {
@@ -147,6 +163,12 @@ impl StepRunner for ExecutorRunner {
             .iter()
             .find(|offer| offer.descriptor.version.major == major)
             .map(|offer| offer.descriptor.idempotency)
+    }
+
+    fn resolve_main_provider(&self) -> Option<String> {
+        // Strictly the designated main agent — never the fallback:
+        // `agent = "main"` in a workflow means main (workflow.md §2).
+        self.agents.designated_main_provider()
     }
 }
 
@@ -433,6 +455,14 @@ impl Automation {
                 "scope_steps": registered.approved_scope.steps.len(),
                 "channel": "interactive_cli",
                 "auth_method": auth_method,
+                // Registration creates no path grant (fail-closed);
+                // these are the grants the user must add manually.
+                "required_path_grants_not_created": crate::providers::derive_path_grants(
+                    &registered.definition,
+                )
+                .iter()
+                .map(|grant| grant.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             }),
         );
         Ok(registered)
@@ -502,6 +532,12 @@ impl Automation {
                 "channel": "interactive_cli",
                 "auth_method": auth_method,
                 "draft_id": draft_id,
+                "required_path_grants_not_created": crate::providers::derive_path_grants(
+                    &registered.definition,
+                )
+                .iter()
+                .map(|grant| grant.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             }),
         );
         Ok(registered)
@@ -594,7 +630,13 @@ impl Automation {
         &self,
         mut schedule: Schedule,
         now_ms: i64,
+        confirmed: bool,
     ) -> Result<Schedule, AppError> {
+        if !confirmed {
+            return Err(AppError::InvalidInput(
+                "schedule creation requires explicit confirmation".into(),
+            ));
+        }
         schedule
             .validate()
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
@@ -617,6 +659,12 @@ impl Automation {
             }
             ScheduleTarget::MainAgent { .. } => {}
         }
+        // A persistent schedule is standing authority to run work
+        // unattended: OS re-authentication before it is stored.
+        let auth_method = self.reauthenticate(
+            &schedule.id,
+            &format!("create persistent schedule {}", schedule.id),
+        )?;
         let next = schedule
             .next_occurrence_after(now_ms)
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
@@ -640,6 +688,7 @@ impl Automation {
                 "schedule_id": schedule.id,
                 "next_fire_at_ms": schedule.next_fire_at_ms,
                 "missed_policy": format!("{:?}", schedule.missed_policy),
+                "auth_method": auth_method,
             }),
         );
         Ok(schedule)
@@ -671,6 +720,11 @@ impl Automation {
             )));
         }
         if enabled {
+            // Re-enabling restores standing unattended authority.
+            self.reauthenticate(
+                schedule_id,
+                &format!("enable persistent schedule {schedule_id}"),
+            )?;
             schedule.state = ScheduleState::Enabled;
             schedule.next_fire_at_ms = schedule
                 .next_occurrence_after(now_ms)

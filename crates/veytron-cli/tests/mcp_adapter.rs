@@ -1055,7 +1055,7 @@ async fn protocol_unsupported_and_command_confirmation() {
 
 #[tokio::test]
 async fn discovery_limits_enforced() {
-    for variant in ["many-tools", "long-name", "deep-schema"] {
+    for variant in ["many-tools", "long-name"] {
         let base = temp_dir(variant);
         let data_dir = base.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -1089,6 +1089,66 @@ async fn discovery_limits_enforced() {
         assert_eq!(err.kind(), ErrorKind::InvalidOutput, "{variant}: {err}");
         host.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn discovery_drops_only_tool_with_unsupported_schema() {
+    // One tool declares `pattern` (not enforced): only that tool is
+    // dropped, with an audit warning and an event; the server and
+    // its other tools — including one whose $defs are unused —
+    // stay usable.
+    let (harness, report) = connect_alpha(
+        "bad-schema-tool",
+        &["--variant", "bad-schema-tool"],
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(report.tool_count, 2, "echo + unused_defs_tool survive");
+    let session = harness.session("mcp-alpha");
+    let output = session
+        .invoke(
+            &CapabilityId::parse("mcp.alpha.echo").unwrap(),
+            json!({"text": "still here"}),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("echo still invocable");
+    assert!(text_of(&output).contains("still here"), "{output}");
+    assert!(
+        session
+            .descriptor_hash_of("mcp.alpha.pattern_tool")
+            .await
+            .is_none(),
+        "dropped tool is not registered"
+    );
+    assert!(
+        harness
+            .audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, detail)| kind == "mcp_tool_schema_rejected"
+                && detail.contains("pattern_tool")),
+        "rejection audit-logged as a warning"
+    );
+    assert!(
+        session.events().await.iter().any(|event| matches!(
+            event,
+            McpEvent::ToolSchemaRejected { tool_name, .. } if tool_name == "pattern_tool"
+        )),
+        "rejection surfaced as an event"
+    );
+    harness.host.shutdown().await;
+
+    // A too-deep schema likewise drops only its own tool: the
+    // deep-schema variant's single tool is refused, discovery
+    // itself succeeds with zero tools.
+    let (harness, report) =
+        connect_alpha("deep-schema-tool", &["--variant", "deep-schema"], |_, _| {}).await;
+    assert_eq!(report.tool_count, 0);
+    harness.host.shutdown().await;
 }
 
 #[tokio::test]

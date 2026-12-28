@@ -555,11 +555,11 @@ async fn authoring_direct_llm_and_sampling_router() {
         let store = setup.automation.store();
         let mut guard = store.lock().unwrap();
         guard
-            .set_policy_rule(&veytron_runtime::PolicyRule {
-                capability_id: veytron_core::CapabilityId::parse("llm.chat").unwrap(),
-                principal: PrincipalKind::Tool,
-                decision: veytron_runtime::Decision::Allow,
-            })
+            .set_policy_rule(&veytron_runtime::PolicyRule::new(
+                veytron_core::CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::Tool,
+                veytron_runtime::Decision::Allow,
+            ))
             .unwrap();
     }
     setup.bind();
