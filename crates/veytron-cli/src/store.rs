@@ -62,6 +62,10 @@ pub enum StoreError {
     /// overwritten or loosened.
     #[error("policy rule conflict: {0}")]
     PolicyRuleConflict(String),
+    /// Signed audit checkpointing failed after an append; the append
+    /// is reported failed (fail-closed) rather than left unanchored.
+    #[error("audit checkpoint failed: {0}")]
+    Checkpoint(String),
 }
 
 /// Outcome of [`Store::ensure_internal_manual_allow`].
@@ -76,6 +80,21 @@ pub enum InternalGrant {
 
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        8,
+        "CREATE TABLE audit_checkpoints (
+            id INTEGER PRIMARY KEY,
+            seq INTEGER NOT NULL,
+            head_hash TEXT NOT NULL,
+            entry_count INTEGER NOT NULL,
+            created_at_unix_ms INTEGER NOT NULL,
+            public_key_hex TEXT NOT NULL,
+            signature_hex TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX idx_audit_checkpoints_seq ON audit_checkpoints(seq);",
+    ),
     (
         7,
         "CREATE TABLE local_path_grants (
@@ -395,6 +414,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
 /// access (writer-actor facade arrives with the executor phase).
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Database path when file-backed; its parent is the data
+    /// directory holding the audit checkpoint key/anchor. `None`
+    /// for in-memory stores (no checkpointing).
+    path: Option<std::path::PathBuf>,
 }
 
 impl Store {
@@ -404,7 +427,7 @@ impl Store {
     /// [`StoreError`] when the database cannot be opened or migrated.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, Some(path.to_path_buf()))
     }
 
     /// Opens an in-memory store (tests).
@@ -413,15 +436,18 @@ impl Store {
     /// [`StoreError`] when initialization fails.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, None)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+    fn from_connection(
+        conn: Connection,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<Self, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        let mut store = Self { conn };
+        let mut store = Self { conn, path };
         store.migrate()?;
         Ok(store)
     }
@@ -570,7 +596,41 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let entry = append_audit_tx(&tx, kind, correlation_id, detail_json)?;
         tx.commit()?;
+        // Anchor the new head outside the database before reporting
+        // success, so tail truncation of even this entry is detected
+        // by `audit verify`. A checkpoint failure fails the append
+        // (fail-closed); the entry itself is committed and a later
+        // checkpoint covers it, but the caller must not proceed as
+        // if the action were anchored.
+        if let Some(data_dir) = self.data_dir() {
+            crate::audit_checkpoint::checkpoint_now(self, &data_dir)
+                .map_err(|e| StoreError::Checkpoint(e.to_string()))?;
+        }
         Ok(entry)
+    }
+
+    /// Data directory (database parent) for file-backed stores.
+    #[must_use]
+    pub fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    }
+
+    /// Checkpoints the current audit head (defined checkpoint points
+    /// after transactional audit writes that bypass
+    /// [`Store::append_audit`]). No-op for in-memory stores.
+    ///
+    /// # Errors
+    /// [`StoreError::Checkpoint`] when signing/anchoring fails.
+    pub fn checkpoint_audit(&self) -> Result<(), StoreError> {
+        match self.data_dir() {
+            Some(data_dir) => crate::audit_checkpoint::checkpoint_now(self, &data_dir)
+                .map(|_| ())
+                .map_err(|e| StoreError::Checkpoint(e.to_string())),
+            None => Ok(()),
+        }
     }
 
     /// Reads the full audit chain in sequence order.
@@ -1194,6 +1254,116 @@ impl Store {
         Ok(removed)
     }
 
+    /// Deletes one persisted `allow` policy rule (a standing grant)
+    /// and its audit record in one transaction. `ask`/`deny` rules
+    /// are not grants: deleting one would widen authority, so they
+    /// are refused here and must go through `policy set`. Returns
+    /// the new policy version, or `None` when no such grant exists.
+    ///
+    /// # Errors
+    /// [`StoreError::PolicyRuleConflict`] when a non-`allow` rule
+    /// exists for the pair; [`StoreError`] on write failure (nothing
+    /// persisted then).
+    pub fn delete_policy_grant_with_audit(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+        audit_kind: &str,
+        correlation_id: &str,
+        detail_json: impl FnOnce(u64) -> String,
+    ) -> Result<Option<u64>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let decision: Option<String> = tx
+            .query_row(
+                "SELECT decision FROM policy_rules
+                 WHERE capability_id = ?1 AND principal_kind = ?2",
+                params![capability_id.as_str(), principal_kind_name(principal)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match decision.as_deref() {
+            None => return Ok(None),
+            Some("allow") => {}
+            Some(other) => {
+                return Err(StoreError::PolicyRuleConflict(format!(
+                    "rule for {} ({}) is {other}, not a grant;                      change it explicitly with policy set",
+                    capability_id.as_str(),
+                    principal_kind_name(principal),
+                )));
+            }
+        }
+        delete_policy_rule_tx(&tx, capability_id, principal)?;
+        let version: i64 = tx.query_row(
+            "SELECT policy_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let version = u64::try_from(version).unwrap_or(0);
+        append_audit_tx(&tx, audit_kind, correlation_id, &detail_json(version))?;
+        tx.commit()?;
+        Ok(Some(version))
+    }
+
+    /// Recent execution-journal rows, newest first, optionally
+    /// filtered by capability, state, and creation time. Input is
+    /// only ever the stored hash; raw input never enters the journal.
+    ///
+    /// # Errors
+    /// [`StoreError`] on query failure.
+    pub fn list_journal(
+        &self,
+        limit: usize,
+        capability_id: Option<&str>,
+        state: Option<&str>,
+        since_unix_ms: Option<i64>,
+    ) -> Result<Vec<JournalRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT execution_id, correlation_id, capability_id, principal_kind,
+                    principal_id, trigger_source, input_hash, state, error_kind,
+                    output_hash, duration_ms, created_at_unix_ms, provider_id,
+                    policy_decision
+             FROM execution_journal
+             WHERE (?1 IS NULL OR capability_id = ?1)
+               AND (?2 IS NULL OR state = ?2)
+               AND (?3 IS NULL OR created_at_unix_ms >= ?3)
+             ORDER BY created_at_unix_ms DESC, execution_id DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                capability_id,
+                state,
+                since_unix_ms,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                Ok(JournalRow {
+                    execution_id: row.get(0)?,
+                    correlation_id: row.get(1)?,
+                    capability_id: row.get(2)?,
+                    principal_kind: row.get(3)?,
+                    principal_id: row.get(4)?,
+                    trigger_source: row.get(5)?,
+                    input_hash: row.get(6)?,
+                    state: row.get(7)?,
+                    error_kind: row.get(8)?,
+                    output_hash: row.get(9)?,
+                    duration_ms: row.get(10)?,
+                    created_at_unix_ms: row.get(11)?,
+                    provider_id: row.get(12)?,
+                    policy_decision: row.get(13)?,
+                })
+            },
+        )?;
+        let mut journal = Vec::new();
+        for row in rows {
+            journal.push(row?);
+        }
+        Ok(journal)
+    }
+
     /// Counts journal records in a given state.
     ///
     /// # Errors
@@ -1228,6 +1398,39 @@ pub fn normalize_grant_path(path: &Path) -> std::path::PathBuf {
         normalized.push(".");
     }
     normalized
+}
+
+/// One execution-journal row as listed by `veytron journal list`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JournalRow {
+    /// Execution id.
+    pub execution_id: String,
+    /// Chain correlation id.
+    pub correlation_id: String,
+    /// Capability invoked.
+    pub capability_id: String,
+    /// Principal kind wire name.
+    pub principal_kind: String,
+    /// Principal id.
+    pub principal_id: String,
+    /// Trigger wire name.
+    pub trigger_source: String,
+    /// Hash of canonical input (never raw input).
+    pub input_hash: String,
+    /// Lifecycle state wire name.
+    pub state: String,
+    /// Normalized error kind when failed.
+    pub error_kind: Option<String>,
+    /// Hash of the output payload when finished.
+    pub output_hash: Option<String>,
+    /// Wall-clock duration in milliseconds when finished.
+    pub duration_ms: Option<i64>,
+    /// Creation time, unix milliseconds.
+    pub created_at_unix_ms: i64,
+    /// Provider chosen by the resolver, when recorded.
+    pub provider_id: Option<String>,
+    /// Policy decision wire name, when recorded.
+    pub policy_decision: Option<String>,
 }
 
 /// Fields of a write-ahead intent record.
@@ -1623,8 +1826,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut store = Store::from_connection(conn).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        let mut store = Store::from_connection(conn, None).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 8);
         // Pre-existing data survived the migration.
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
@@ -1646,7 +1849,7 @@ mod tests {
         assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
         // Reopening/migrating again is a no-op.
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
     }
 
     #[test]
@@ -1789,7 +1992,7 @@ mod tests {
         // Opening migrates through v6 to v7; the legacy rule survives with
         // unknown creation/expiry/scope...
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
         let rule = &policy.rules()[0];

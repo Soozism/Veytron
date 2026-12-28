@@ -72,10 +72,201 @@ enum Command {
         #[command(subcommand)]
         action: BudgetAction,
     },
+    /// Audit journal: list entries, verify the signed checkpoint
+    /// chain, or anchor the current head.
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// Execution journal (intent/outcome records).
+    Journal {
+        #[command(subcommand)]
+        action: JournalAction,
+    },
+    /// Durable event subscription (offset + ack, at-least-once).
+    Events {
+        #[command(subcommand)]
+        action: EventsAction,
+    },
+    /// Standing grants: policy allow rules and path grants.
+    Grant {
+        #[command(subcommand)]
+        action: GrantAction,
+    },
     /// Side-by-side update and rollback of the installed binary.
     Update {
         #[command(subcommand)]
         action: UpdateAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditAction {
+    /// List audit entries (execution + policy decisions), ascending.
+    List {
+        /// Only entries at or after this unix-ms instant.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Only entries whose detail names this capability.
+        #[arg(long)]
+        capability: Option<String>,
+        /// Only entries of this kind.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Maximum entries (most recent matching).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// JSON output (the default and only format; accepted for
+        /// script compatibility).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the hash chain and signed checkpoint anchor;
+    /// fail-closed on tampering or tail truncation.
+    Verify {
+        /// JSON output (accepted; output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Anchor the current head with a signed checkpoint
+    /// (interactive terminal, --confirm, OS re-authentication).
+    Checkpoint {
+        /// Confirm anchoring the current head as-is.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JournalAction {
+    /// List execution-journal rows, newest first.
+    List {
+        /// Maximum rows.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Only this capability.
+        #[arg(long)]
+        capability: Option<String>,
+        /// Only this state: intent, running, succeeded, failed,
+        /// unknown or cancelled.
+        #[arg(long)]
+        state: Option<String>,
+        /// Only rows created at or after this unix-ms instant.
+        #[arg(long)]
+        since: Option<i64>,
+        /// JSON output (accepted; output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EventsAction {
+    /// Poll events after the stored offset without consuming them
+    /// (unacked events are redelivered).
+    List {
+        /// Subscriber id.
+        #[arg(long)]
+        subscriber: String,
+        /// Topic, e.g. activity.session.ended.
+        #[arg(long)]
+        topic: String,
+        /// Publisher id.
+        #[arg(long)]
+        publisher: String,
+        /// Maximum events.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// JSON output (accepted; output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Poll events after the stored offset; with --ack, advance the
+    /// offset past everything delivered (at-least-once: dedupe on
+    /// `event_id`).
+    Subscribe {
+        /// Subscriber id.
+        #[arg(long)]
+        subscriber: String,
+        /// Topic, e.g. activity.session.ended.
+        #[arg(long)]
+        topic: String,
+        /// Publisher id.
+        #[arg(long)]
+        publisher: String,
+        /// Maximum events.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Ack everything delivered by this call.
+        #[arg(long)]
+        ack: bool,
+        /// JSON output (accepted; output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge processing up to a publisher sequence (offset
+    /// only moves forward).
+    Ack {
+        /// Subscriber id.
+        #[arg(long)]
+        subscriber: String,
+        /// Topic.
+        #[arg(long)]
+        topic: String,
+        /// Publisher id.
+        #[arg(long)]
+        publisher: String,
+        /// Publisher sequence acked up to.
+        #[arg(long)]
+        seq: i64,
+    },
+    /// List durable subscriber offsets.
+    Offsets {
+        /// Only this subscriber.
+        #[arg(long)]
+        subscriber: Option<String>,
+        /// JSON output (accepted; output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GrantAction {
+    /// List standing grants: policy rules and path grants.
+    List {
+        /// JSON output (accepted; output is always JSON).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a standing grant (interactive terminal, --confirm and
+    /// OS re-authentication; audited).
+    Revoke {
+        #[command(subcommand)]
+        target: GrantRevokeTarget,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GrantRevokeTarget {
+    /// Revoke a policy allow grant for one capability/principal.
+    Policy {
+        /// Capability id.
+        capability_id: String,
+        /// Principal class: user, agent, workflow-run or tool.
+        #[arg(long)]
+        principal: String,
+        /// Confirm the revocation explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Revoke a local file path grant.
+    Path {
+        /// Granted path to revoke.
+        path: PathBuf,
+        /// Confirm the revocation explicitly.
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -686,6 +877,240 @@ async fn run() -> anyhow::Result<()> {
         Command::Schedule { action } => run_schedule(&paths, action).await?,
         Command::Workflow { action } => run_workflow(&paths, action).await?,
         Command::Policy { action } => run_policy(&paths, action)?,
+        Command::Audit { action } => run_audit(&paths, action)?,
+        Command::Journal { action } => run_journal(&paths, action)?,
+        Command::Events { action } => run_events(&paths, action)?,
+        Command::Grant { action } => run_grant(&paths, action)?,
+    }
+    Ok(())
+}
+
+fn os_reauth() -> std::sync::Arc<dyn veytron_runtime::Reauthenticator> {
+    std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
+}
+
+fn run_audit(paths: &DaemonPaths, action: AuditAction) -> anyhow::Result<()> {
+    match action {
+        AuditAction::List {
+            since,
+            capability,
+            kind,
+            limit,
+            json: _,
+        } => {
+            let entries = veytron_cli::surface::audit_list(
+                &paths.db(),
+                &veytron_cli::surface::AuditListFilter {
+                    since_unix_ms: since,
+                    capability_id: capability,
+                    kind,
+                    limit,
+                },
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "entries": entries,
+                }))?
+            );
+        }
+        AuditAction::Verify { json: _ } => {
+            let verification = veytron_cli::surface::audit_verify(&paths.db())?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "verification": verification,
+                }))?
+            );
+        }
+        AuditAction::Checkpoint { confirm } => {
+            let checkpoint = veytron_cli::surface::audit_checkpoint(
+                &paths.db(),
+                confirm,
+                interactive(),
+                &os_reauth(),
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "checkpoint_seq": checkpoint.seq,
+                    "head_hash": checkpoint.head_hash,
+                    "key_fingerprint": checkpoint.public_key_hex.chars().take(16).collect::<String>(),
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_journal(paths: &DaemonPaths, action: JournalAction) -> anyhow::Result<()> {
+    match action {
+        JournalAction::List {
+            limit,
+            capability,
+            state,
+            since,
+            json: _,
+        } => {
+            let rows = veytron_cli::surface::journal_list(
+                &paths.db(),
+                limit,
+                capability.as_deref(),
+                state.as_deref(),
+                since,
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "journal": rows,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_events(paths: &DaemonPaths, action: EventsAction) -> anyhow::Result<()> {
+    match action {
+        EventsAction::List {
+            subscriber,
+            topic,
+            publisher,
+            limit,
+            json: _,
+        } => {
+            let poll = veytron_cli::surface::events_poll(
+                &paths.db(),
+                &subscriber,
+                &topic,
+                &publisher,
+                limit,
+                false,
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "poll": poll,
+                }))?
+            );
+        }
+        EventsAction::Subscribe {
+            subscriber,
+            topic,
+            publisher,
+            limit,
+            ack,
+            json: _,
+        } => {
+            let poll = veytron_cli::surface::events_poll(
+                &paths.db(),
+                &subscriber,
+                &topic,
+                &publisher,
+                limit,
+                ack,
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "poll": poll,
+                }))?
+            );
+        }
+        EventsAction::Ack {
+            subscriber,
+            topic,
+            publisher,
+            seq,
+        } => {
+            let offset = veytron_cli::surface::events_ack(
+                &paths.db(),
+                &subscriber,
+                &topic,
+                &publisher,
+                seq,
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "subscriber": subscriber,
+                    "topic": topic,
+                    "publisher_id": publisher,
+                    "offset_seq": offset,
+                }))?
+            );
+        }
+        EventsAction::Offsets {
+            subscriber,
+            json: _,
+        } => {
+            let offsets = veytron_cli::surface::events_offsets(&paths.db(), subscriber.as_deref())?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "offsets": offsets,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_grant(paths: &DaemonPaths, action: GrantAction) -> anyhow::Result<()> {
+    match action {
+        GrantAction::List { json: _ } => {
+            let grants = veytron_cli::surface::grant_list(&paths.db())?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "grants": grants,
+                }))?
+            );
+        }
+        GrantAction::Revoke { target } => match target {
+            GrantRevokeTarget::Policy {
+                capability_id,
+                principal,
+                confirm,
+            } => {
+                let principal = parse_principal(&principal)?;
+                let version = veytron_cli::surface::grant_revoke_policy(
+                    &paths.db(),
+                    &capability_id,
+                    principal,
+                    confirm,
+                    interactive(),
+                    &os_reauth(),
+                )?;
+                println!(
+                    "policy grant revoked for {} (policy version {version})",
+                    sanitize_text(&capability_id)
+                );
+            }
+            GrantRevokeTarget::Path { path, confirm } => {
+                veytron_cli::surface::grant_revoke_path(
+                    &paths.db(),
+                    &path,
+                    confirm,
+                    interactive(),
+                    &os_reauth(),
+                )?;
+                println!(
+                    "path grant revoked for {}",
+                    sanitize_text(&path.to_string_lossy())
+                );
+            }
+        },
     }
     Ok(())
 }

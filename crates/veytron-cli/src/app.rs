@@ -566,6 +566,9 @@ pub fn policy_set_with_reauth(
             })
             .to_string()
         })?;
+    // Defined checkpoint point: anchor the head after a
+    // transactional audit write (see audit_checkpoint module docs).
+    guard.checkpoint_audit()?;
     Ok(version)
 }
 
@@ -682,6 +685,7 @@ pub fn path_grant_add_with_reauth(
             .to_string()
         },
     )?;
+    guard.checkpoint_audit()?;
     Ok(version)
 }
 
@@ -742,6 +746,7 @@ pub fn path_grant_remove_interactive(
             path.display()
         )));
     }
+    guard.checkpoint_audit()?;
     Ok(removed)
 }
 
@@ -973,6 +978,7 @@ impl SamplingGrantGuard {
             &self.server_id,
             &serde_json::json!({"server_id": self.server_id, "scope": "this_run"}).to_string(),
         )?;
+        guard.checkpoint_audit()?;
         Ok(())
     }
 
@@ -1141,6 +1147,7 @@ pub async fn mcp_run(
                 })
                 .to_string(),
             )?;
+            guard.checkpoint_audit()?;
             let written = guard.policy_rule(&capability_id, veytron_core::PrincipalKind::Tool)?;
             policy = guard.load_policy()?;
             (previous, outcome, written)

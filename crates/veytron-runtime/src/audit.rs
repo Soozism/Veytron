@@ -3,7 +3,8 @@
 //! Each entry hashes the previous entry's hash together with its own
 //! canonical fields. This is tamper-evidence, not uneditability: a local
 //! attacker can rewrite the whole chain, which is why signed checkpoints
-//! anchored in the OS keychain are layered on top in later phases.
+//! anchored outside the database are layered on top
+//! (`veytron_cli::audit_checkpoint`).
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
