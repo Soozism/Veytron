@@ -10,6 +10,9 @@ description = "Veytron desktop UI (GPUI, same library as Veyhost; ADR 0012)"
 veytron-cli = { path = "../veytron-cli" }
 serde_json.workspace = true
 directories.workspace = true
+tokio.workspace = true
+veytron-runtime = { path = "../veytron-runtime" }
+veytron-core = { path = "../veytron-core" }
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 

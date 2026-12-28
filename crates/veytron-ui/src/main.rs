@@ -1,36 +1,46 @@
 //! Veytron desktop UI (GPUI 0.3, same library as Veyhost; ADR 0012).
 //!
-//! First shell: sidebar navigation over real data — daemon status,
-//! registered agents with the main-agent designation, today's
-//! activity report, and the audit journal tail. Everything shown
-//! comes from the store/daemon on disk; nothing is fabricated, and
-//! an unreadable store says so instead of rendering empty numbers.
-//! Sensitive actions stay in the CLI/daemon approval path for now;
-//! this shell is read-only until the approval surface lands.
+//! Chat with the designated main agent over the authenticated
+//! daemon IPC (approvals relayed into a modal here), agents with
+//! designation, workflows/schedules, today's activity, facts,
+//! audit journal, and config. Everything shown comes from the
+//! store/daemon on disk; nothing is fabricated.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 
 use gpui::{
-    App, Bounds, Context, IntoElement, ParentElement, Render, Styled, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, Styled,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use veytron_cli::daemon::DaemonPaths;
 use veytron_cli::store::Store;
+use veytron_runtime::{ApprovalRequest, Approver};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Chat,
     Status,
     Agents,
+    Workflows,
     Activity,
+    Facts,
     Audit,
+    Settings,
 }
 
+#[derive(Default)]
 struct Snapshot {
     daemon_line: String,
-    agents: Vec<String>,
+    daemon_running: bool,
+    agents: Vec<(String, String, bool)>,
+    workflows: Vec<String>,
     activity: Vec<String>,
+    activity_bars: Vec<(String, f32)>,
+    facts: Vec<String>,
     audit: Vec<String>,
+    settings: Vec<String>,
     error: Option<String>,
 }
 
@@ -44,102 +54,318 @@ fn data_dir() -> PathBuf {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_snapshot() -> Snapshot {
-    let dir = data_dir();
-    let paths = DaemonPaths::new(dir.clone());
-    let daemon_line = match veytron_cli::daemon::status(&paths) {
-        Ok(status) if status.running => format!(
-            "daemon running (pid {}, schema {})",
-            status.pid.unwrap_or(0),
-            status.schema_version
+    let paths = DaemonPaths::new(data_dir());
+    let (daemon_line, daemon_running) = match veytron_cli::daemon::status(&paths) {
+        Ok(status) if status.running => (
+            format!(
+                "daemon running (pid {}, schema {})",
+                status.pid.unwrap_or(0),
+                status.schema_version
+            ),
+            true,
         ),
-        Ok(status) => format!("daemon stopped (schema {})", status.schema_version),
-        Err(error) => format!("daemon status unavailable: {error}"),
+        Ok(status) => (
+            format!("daemon stopped (schema {})", status.schema_version),
+            false,
+        ),
+        Err(error) => (format!("daemon status unavailable: {error}"), false),
+    };
+    let mut snapshot = Snapshot {
+        daemon_line,
+        daemon_running,
+        ..Default::default()
     };
     let store = match Store::open(&paths.db()) {
         Ok(store) => store,
         Err(error) => {
-            return Snapshot {
-                daemon_line,
-                agents: Vec::new(),
-                activity: Vec::new(),
-                audit: Vec::new(),
-                error: Some(format!("store unavailable: {error}")),
-            };
+            snapshot.error = Some(format!("store unavailable: {error}"));
+            return snapshot;
         }
     };
-    let designation = store.load_designation().ok();
-    let main_id = designation.as_ref().and_then(|d| d.main_agent_id.clone());
-    let agents = store
+    let main_id = store.load_designation().ok().and_then(|d| d.main_agent_id);
+    snapshot.agents = store
         .list_agents()
         .map(|agents| {
             agents
                 .iter()
                 .map(|agent| {
-                    let marker = if main_id.as_deref() == Some(agent.id.as_str()) {
-                        "  [main]"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "{} ({}){marker} — capabilities: {}",
-                        agent.display_name,
-                        agent.id,
-                        agent.allowed_capabilities.join(", ")
+                    (
+                        agent.id.clone(),
+                        format!(
+                            "{} — {}",
+                            agent.display_name,
+                            agent.allowed_capabilities.join(", ")
+                        ),
+                        main_id.as_deref() == Some(agent.id.as_str()),
                     )
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let now = veytron_cli::store::now_unix_ms();
-    let day_ms = 24 * 60 * 60 * 1000_i64;
-    let activity = store
-        .activity_sessions()
-        .map(|sessions| {
-            let report = veytron_cli::activity::daily_report(&sessions, (now / day_ms) * day_ms);
-            let mut lines = vec![format!(
-                "today: {} sessions, {} minutes",
-                report["session_count"],
-                report["total_ms"].as_i64().unwrap_or(0) / 60_000
-            )];
-            if let Some(apps) = report["apps"].as_array() {
-                for app in apps {
-                    lines.push(format!(
-                        "{} — {} min",
-                        app["app"].as_str().unwrap_or("?"),
-                        app["duration_minutes"]
-                    ));
-                }
-            }
-            lines
+    snapshot.workflows = store
+        .list_workflows()
+        .map(|workflows| {
+            workflows
+                .iter()
+                .map(|w| format!("workflow {}", w.definition.id))
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let audit = store
+    if let Ok(schedules) = store.list_schedules() {
+        for schedule in schedules {
+            snapshot
+                .workflows
+                .push(format!("schedule {} -> {:?}", schedule.id, schedule.target));
+        }
+    }
+    let now = veytron_cli::store::now_unix_ms();
+    let day_ms = 24 * 60 * 60 * 1000_i64;
+    if let Ok(sessions) = store.activity_sessions() {
+        let report = veytron_cli::activity::daily_report(&sessions, (now / day_ms) * day_ms);
+        snapshot.activity.push(format!(
+            "today: {} sessions, {} minutes",
+            report["session_count"],
+            report["total_ms"].as_i64().unwrap_or(0) / 60_000
+        ));
+        if let Some(apps) = report["apps"].as_array() {
+            let max = apps
+                .iter()
+                .filter_map(|a| a["duration_ms"].as_i64())
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            for app in apps {
+                let ms = app["duration_ms"].as_i64().unwrap_or(0);
+                snapshot.activity.push(format!(
+                    "{} — {} min",
+                    app["app"].as_str().unwrap_or("?"),
+                    app["duration_minutes"]
+                ));
+                #[allow(clippy::cast_precision_loss)]
+                snapshot.activity_bars.push((
+                    app["app"].as_str().unwrap_or("?").to_owned(),
+                    ms as f32 / max as f32,
+                ));
+            }
+        }
+    }
+    snapshot.facts = store
+        .list_facts("shared", None)
+        .map(|facts| {
+            facts
+                .iter()
+                .map(|fact| {
+                    format!(
+                        "{} {} {} [{}]",
+                        fact.subject, fact.predicate, fact.object, fact.status
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    snapshot.audit = store
         .audit_entries()
         .map(|entries| {
             entries
                 .iter()
                 .rev()
-                .take(50)
-                .map(|entry| format!("#{} {} {}", entry.seq, entry.kind, entry.correlation_id))
+                .take(80)
+                .map(|entry| format!("#{} {}", entry.seq, entry.kind))
                 .collect()
         })
         .unwrap_or_default();
-    Snapshot {
-        daemon_line,
-        agents,
-        activity,
-        audit,
-        error: None,
+    if let Ok(config) = veytron_cli::config::Config::load(&paths.data_dir) {
+        snapshot.settings = veytron_cli::config::CONFIG_KEYS
+            .iter()
+            .map(|key| {
+                format!(
+                    "{} = {} — {}",
+                    key.name,
+                    config.get(key.name),
+                    key.description
+                )
+            })
+            .collect();
+    }
+    snapshot
+}
+
+/// Approval bridge: the IPC thread blocks here while the UI shows
+/// the modal; the user's click releases it.
+#[derive(Default)]
+struct ApprovalBridge {
+    pending: Mutex<Option<(String, Option<bool>)>>,
+    ready: Condvar,
+}
+
+struct UiApprover {
+    bridge: Arc<ApprovalBridge>,
+}
+
+impl Approver for UiApprover {
+    fn approve(&self, request: &ApprovalRequest) -> bool {
+        let summary = format!(
+            "{} via {} ({})\n{}",
+            request.capability_id, request.provider_id, request.side_effect, request.input_summary
+        );
+        let mut guard = self
+            .bridge
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((summary, None));
+        loop {
+            if let Some((_, Some(decision))) = &*guard {
+                let decision = *decision;
+                *guard = None;
+                return decision;
+            }
+            let (next, timeout) = self
+                .bridge
+                .ready
+                .wait_timeout(guard, std::time::Duration::from_secs(110))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            if timeout.timed_out() {
+                *guard = None;
+                return false;
+            }
+        }
+    }
+}
+
+fn decide(bridge: &ApprovalBridge, decision: bool) {
+    let mut guard = bridge
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, slot)) = &mut *guard {
+        *slot = Some(decision);
+    }
+    bridge.ready.notify_all();
+}
+
+fn run_agent_task(task: &str, bridge: Arc<ApprovalBridge>) -> String {
+    let paths = DaemonPaths::new(data_dir());
+    if veytron_cli::daemon::status(&paths).map_or(true, |s| !s.running)
+        && let Err(error) = veytron_cli::daemon::start(&paths)
+    {
+        return format!("could not start daemon: {error}");
+    }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => return format!("runtime error: {error}"),
+    };
+    runtime.block_on(async move {
+        let approver: Arc<dyn Approver> = Arc::new(UiApprover { bridge });
+        let mut client = match veytron_cli::ipc::IpcClient::connect(&paths, true, approver).await {
+            Ok(client) => client,
+            Err(error) => return format!("daemon connection failed: {error}"),
+        };
+        match client
+            .request("agent.run", serde_json::json!({"task": task}))
+            .await
+        {
+            Ok(output) => output["text"]
+                .as_str()
+                .map_or_else(|| output.to_string(), str::to_owned),
+            Err(error) => format!("agent run failed: {error}"),
+        }
+    })
+}
+
+fn designate(agent_id: &str) -> String {
+    let paths = DaemonPaths::new(data_dir());
+    let store = match Store::open(&paths.db()) {
+        Ok(store) => Arc::new(Mutex::new(store)),
+        Err(error) => return format!("store unavailable: {error}"),
+    };
+    let service = veytron_cli::agent_host::AgentService::new(store);
+    match service.designate(&veytron_core::Principal::user(), true, Some(agent_id), None) {
+        Ok(_) => format!("{agent_id} is now the main agent"),
+        Err(error) => format!("designation refused: {error}"),
     }
 }
 
 struct VeytronUi {
     page: Page,
     snapshot: Snapshot,
+    focus: FocusHandle,
+    input: String,
+    chat: Vec<(bool, String)>,
+    busy: bool,
+    bridge: Arc<ApprovalBridge>,
+    notice: Option<String>,
 }
 
 impl VeytronUi {
+    fn send_chat(&mut self, cx: &mut Context<Self>) {
+        let task = self.input.trim().to_owned();
+        if task.is_empty() || self.busy {
+            return;
+        }
+        self.input.clear();
+        self.chat.push((true, task.clone()));
+        self.busy = true;
+        let bridge = Arc::clone(&self.bridge);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_agent_task(&task, bridge));
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(reply) => {
+                        let _ = this.update(cx, |ui, cx| {
+                            ui.chat.push((false, reply));
+                            ui.busy = false;
+                            ui.snapshot = load_snapshot();
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(150))
+                            .await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.page != Page::Chat {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" => self.send_chat(cx),
+            "backspace" => {
+                self.input.pop();
+                cx.notify();
+            }
+            "space" => {
+                self.input.push(' ');
+                cx.notify();
+            }
+            _ => {
+                if let Some(text) = &event.keystroke.key_char
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                {
+                    self.input.push_str(text);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn nav_item(
         &self,
         page: Page,
@@ -165,6 +391,24 @@ impl VeytronUi {
             }))
     }
 
+    fn button(
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgb(0x2d_4a_7a))
+            .text_color(rgb(0xff_ff_ff))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+    }
+
     fn lines(title: &'static str, lines: &[String]) -> impl IntoElement {
         let mut body = div()
             .flex()
@@ -179,37 +423,285 @@ impl VeytronUi {
         }
         body
     }
+
+    fn chat_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut messages = div().flex().flex_col().gap_2().flex_1();
+        if self.chat.is_empty() {
+            messages = messages.child(
+                div()
+                    .text_color(rgb(0x8a_94_a6))
+                    .child("Ask the main agent to do something. Approvals appear here."),
+            );
+        }
+        for (mine, text) in &self.chat {
+            messages = messages.child(
+                div().flex().when(*mine, gpui::Styled::justify_end).child(
+                    div()
+                        .max_w(px(640.0))
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .when(*mine, |el| el.bg(rgb(0x2d_4a_7a)))
+                        .when(!*mine, |el| el.bg(rgb(0x22_2a_3a)))
+                        .text_color(rgb(0xff_ff_ff))
+                        .child(text.clone()),
+                ),
+            );
+        }
+        if self.busy {
+            messages = messages.child(div().text_color(rgb(0x8a_94_a6)).child("working…"));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_3()
+            .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child("Chat"))
+            .child(messages)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("chat-input")
+                            .track_focus(&self.focus)
+                            .flex_1()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(0x22_2a_3a))
+                            .border_1()
+                            .border_color(rgb(0x3a_46_5e))
+                            .text_color(rgb(0xff_ff_ff))
+                            .child(if self.input.is_empty() {
+                                "Type a task and press Enter".to_owned()
+                            } else {
+                                self.input.clone()
+                            }),
+                    )
+                    .child(Self::button("send", "Send", cx, |this, cx| {
+                        this.send_chat(cx);
+                    })),
+            )
+    }
+
+    fn approval_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let summary = {
+            let guard = self
+                .bridge
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*guard {
+                Some((summary, None)) => summary.clone(),
+                _ => return None,
+            }
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .w(px(520.0))
+                        .p_5()
+                        .rounded_lg()
+                        .bg(rgb(0x1e_26_38))
+                        .border_1()
+                        .border_color(rgb(0x3a_46_5e))
+                        .child(
+                            div()
+                                .text_xl()
+                                .text_color(rgb(0xff_ff_ff))
+                                .child("Approval required"),
+                        )
+                        .child(div().text_color(rgb(0xd6_de_ea)).child(summary))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(Self::button("approve", "Approve", cx, |this, cx| {
+                                    decide(&this.bridge, true);
+                                    cx.notify();
+                                }))
+                                .child(Self::button("deny", "Deny", cx, |this, cx| {
+                                    decide(&this.bridge, false);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+    }
 }
 
 impl Render for VeytronUi {
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.page {
+            Page::Chat => self.chat_page(cx).into_any_element(),
             Page::Status => {
                 let mut lines = vec![self.snapshot.daemon_line.clone()];
                 if let Some(error) = &self.snapshot.error {
                     lines.push(error.clone());
                 }
                 lines.push(format!("agents registered: {}", self.snapshot.agents.len()));
-                Self::lines("Status", &lines).into_any_element()
+                if let Some(notice) = &self.notice {
+                    lines.push(notice.clone());
+                }
+                let running = self.snapshot.daemon_running;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Self::lines("Status", &lines))
+                    .child(if running {
+                        Self::button("daemon-stop", "Stop daemon", cx, |this, cx| {
+                            let paths = DaemonPaths::new(data_dir());
+                            this.notice = Some(match veytron_cli::daemon::stop(&paths) {
+                                Ok(()) => "daemon stopped".into(),
+                                Err(error) => format!("stop failed: {error}"),
+                            });
+                            this.snapshot = load_snapshot();
+                            cx.notify();
+                        })
+                        .into_any_element()
+                    } else {
+                        Self::button("daemon-start", "Start daemon", cx, |this, cx| {
+                            let paths = DaemonPaths::new(data_dir());
+                            this.notice = Some(match veytron_cli::daemon::start(&paths) {
+                                Ok(pid) => format!("daemon started (pid {pid})"),
+                                Err(error) => format!("start failed: {error}"),
+                            });
+                            this.snapshot = load_snapshot();
+                            cx.notify();
+                        })
+                        .into_any_element()
+                    })
+                    .into_any_element()
             }
-            Page::Agents => Self::lines("Agents", &self.snapshot.agents).into_any_element(),
+            Page::Agents => {
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child("Agents"));
+                if self.snapshot.agents.is_empty() {
+                    body = body.child(
+                        div()
+                            .text_color(rgb(0x8a_94_a6))
+                            .child("no agents registered yet"),
+                    );
+                }
+                for (id, label, is_main) in self.snapshot.agents.clone() {
+                    let id_for_click = id.clone();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_color(rgb(0xd6_de_ea))
+                                    .child(format!("{label} ({id})")),
+                            )
+                            .when(is_main, |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .rounded_md()
+                                        .bg(rgb(0x2d_4a_7a))
+                                        .text_color(rgb(0xff_ff_ff))
+                                        .child("main"),
+                                )
+                            })
+                            .when(!is_main, |el| {
+                                el.child(
+                                    div()
+                                        .id(format!("designate-{id}"))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(rgb(0x22_2a_3a))
+                                        .text_color(rgb(0xd6_de_ea))
+                                        .child("Make main")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.notice = Some(designate(&id_for_click));
+                                            this.snapshot = load_snapshot();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+                }
+                if let Some(notice) = &self.notice {
+                    body = body.child(div().text_color(rgb(0x8a_94_a6)).child(notice.clone()));
+                }
+                body.into_any_element()
+            }
+            Page::Workflows => {
+                Self::lines("Workflows & schedules", &self.snapshot.workflows).into_any_element()
+            }
             Page::Activity => {
-                Self::lines("Activity today", &self.snapshot.activity).into_any_element()
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Self::lines("Activity today", &self.snapshot.activity));
+                for (app, fraction) in &self.snapshot.activity_bars {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(140.0))
+                                    .text_color(rgb(0xd6_de_ea))
+                                    .child(app.clone()),
+                            )
+                            .child(
+                                div()
+                                    .h(px(12.0))
+                                    .w(px(420.0 * fraction))
+                                    .rounded_md()
+                                    .bg(rgb(0x2d_4a_7a)),
+                            ),
+                    );
+                }
+                body.into_any_element()
             }
+            Page::Facts => Self::lines("Facts (shared)", &self.snapshot.facts).into_any_element(),
             Page::Audit => {
                 Self::lines("Audit journal (latest first)", &self.snapshot.audit).into_any_element()
             }
+            Page::Settings => {
+                Self::lines("Settings (config.toml)", &self.snapshot.settings).into_any_element()
+            }
         };
+        let modal = self
+            .approval_modal(cx)
+            .map(gpui::IntoElement::into_any_element);
         div()
             .flex()
             .size_full()
             .bg(rgb(0x14_18_22))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.on_key(event, cx);
+            }))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .w(px(200.0))
+                    .w(px(210.0))
                     .p_3()
                     .bg(rgb(0x1a_20_2e))
                     .child(
@@ -219,27 +711,40 @@ impl Render for VeytronUi {
                             .pb_3()
                             .child("Veytron"),
                     )
+                    .child(self.nav_item(Page::Chat, "Chat", cx))
                     .child(self.nav_item(Page::Status, "Status", cx))
                     .child(self.nav_item(Page::Agents, "Agents", cx))
+                    .child(self.nav_item(Page::Workflows, "Workflows", cx))
                     .child(self.nav_item(Page::Activity, "Activity", cx))
-                    .child(self.nav_item(Page::Audit, "Audit", cx)),
+                    .child(self.nav_item(Page::Facts, "Facts", cx))
+                    .child(self.nav_item(Page::Audit, "Audit", cx))
+                    .child(self.nav_item(Page::Settings, "Settings", cx)),
             )
             .child(div().flex_1().p_5().child(content))
+            .children(modal)
     }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| {
+            |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
                 cx.new(|_| VeytronUi {
-                    page: Page::Status,
+                    page: Page::Chat,
                     snapshot: load_snapshot(),
+                    focus,
+                    input: String::new(),
+                    chat: Vec::new(),
+                    busy: false,
+                    bridge: Arc::new(ApprovalBridge::default()),
+                    notice: None,
                 })
             },
         )

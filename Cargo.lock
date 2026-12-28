@@ -5962,7 +5962,10 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "serde_json",
+ "tokio",
  "veytron-cli",
+ "veytron-core",
+ "veytron-runtime",
 ]
 
 [[package]]
