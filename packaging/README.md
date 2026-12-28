@@ -57,11 +57,20 @@ Implemented in `crates/veytron-cli/src/update.rs`, exposed as
   (`current.json`, temp file + fsync + rename); a running binary is
   never replaced in place.
 - TUF-lite metadata verification before install: monotonic sequence
-  (replayed metadata refused), expiry, anti-rollback floor, pinned
-  signer with a required signature field, artifact SHA-256.
-  Cryptographic signature verification against the offline release
-  key belongs to the release pipeline; the client refuses unsigned
-  or unpinned metadata and does not claim more than that.
+  (replayed metadata refused), expiry, anti-rollback floor, artifact
+  SHA-256, and a detached Ed25519 signature over the metadata
+  verified in the client against the release public key pinned in
+  the binary (`PINNED_UPDATE_PUBLIC_KEY` in
+  `crates/veytron-cli/src/update.rs`). There is no signer flag or
+  metadata field: metadata signed by any other key is refused. The
+  pinned key is currently a placeholder whose private half was
+  generated and discarded; the release owner must pin the
+  production offline key before any signed release ships, and until
+  then every update install fails closed.
+- Update install and rollback require an interactive terminal,
+  `--confirm` after reviewing the verified metadata/versions, and
+  OS re-authentication (Windows Hello or polkit), failing closed
+  on any refusal.
 - Post-install self-test (`veytron --version`); failure flips the
   pointer back automatically.
 - Expand/contract migration guard: rollback is refused across a
