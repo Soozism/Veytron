@@ -86,6 +86,10 @@ pub struct McpServerSpec {
     /// servers needing egress get it through a future explicit grant
     /// flow, not silently here.
     pub path_grants: Vec<PathGrant>,
+    /// Environment delivered only to this server process (secret
+    /// delivery for registered servers; values come from the OS
+    /// keychain at spawn and are never persisted).
+    pub env: Vec<(String, String)>,
     /// Adapter callbacks (sampling router, elicitation, audit).
     pub callbacks: McpCallbacks,
 }
@@ -130,6 +134,7 @@ impl McpHost {
         }
         let mut sandbox = SandboxSpec::new(spec.data_dir.clone());
         sandbox.provider_id.clone_from(&spec.config.server_id);
+        sandbox.env.clone_from(&spec.env);
         sandbox.grants = GrantSet {
             paths: spec.path_grants.clone(),
             network: Vec::new(),

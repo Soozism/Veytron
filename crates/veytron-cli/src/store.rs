@@ -66,6 +66,10 @@ pub enum StoreError {
     /// is reported failed (fail-closed) rather than left unanchored.
     #[error("audit checkpoint failed: {0}")]
     Checkpoint(String),
+    /// A stored record cannot be decoded; readers fail closed
+    /// instead of acting on a partial interpretation.
+    #[error("corrupt record: {0}")]
+    Corrupt(String),
 }
 
 /// Outcome of [`Store::ensure_internal_manual_allow`].
@@ -80,6 +84,23 @@ pub enum InternalGrant {
 
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        9,
+        "CREATE TABLE mcp_servers (
+            server_id TEXT PRIMARY KEY,
+            argv_json TEXT NOT NULL,
+            schemes_json TEXT NOT NULL,
+            path_grants_json TEXT NOT NULL,
+            secret_env_json TEXT NOT NULL,
+            sampling_max_tokens INTEGER,
+            sampling_local_only INTEGER NOT NULL DEFAULT 0,
+            sampling_max_requests INTEGER,
+            sampling_max_cost_micros INTEGER,
+            created_at_unix_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );",
+    ),
     (
         8,
         "CREATE TABLE audit_checkpoints (
@@ -409,6 +430,32 @@ const MIGRATIONS: &[(i64, &str)] = &[
         );",
     ),
 ];
+
+/// One persistently registered MCP server (#83). Secret *values*
+/// never live here: `secret_env` holds environment variable names
+/// whose values are read from the OS keychain at spawn time under
+/// `mcp:<server_id>:<NAME>` entries.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpServerRecord {
+    /// Stable server install id.
+    pub server_id: String,
+    /// Exact argv, no shell.
+    pub argv: Vec<String>,
+    /// Approved resource URI schemes.
+    pub schemes: Vec<String>,
+    /// Read-only filesystem grants.
+    pub path_grants: Vec<std::path::PathBuf>,
+    /// Environment names delivered from the keychain at spawn.
+    pub secret_env: Vec<String>,
+    /// Sampling output-token cap; `None` denies sampling.
+    pub sampling_max_tokens: Option<u32>,
+    /// Sampling restricted to local models.
+    pub sampling_local_only: bool,
+    /// Sampling request cap per session.
+    pub sampling_max_requests: Option<u32>,
+    /// Sampling cost cap in micro-units.
+    pub sampling_max_cost_micros: Option<u64>,
+}
 
 /// The SQLite-backed store. One writer connection; callers serialize
 /// access (writer-actor facade arrives with the executor phase).
@@ -1195,6 +1242,151 @@ impl Store {
         Ok(version)
     }
 
+    /// Registers (or replaces) one MCP server with its audit record
+    /// in a single transaction: a persistent grant never stands
+    /// unaudited. Callers gate registration behind interactive
+    /// confirmation and OS re-authentication.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure (registration not persisted).
+    pub fn register_mcp_server_with_audit(
+        &mut self,
+        record: &McpServerRecord,
+        detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO mcp_servers(server_id, argv_json, schemes_json, path_grants_json,
+                secret_env_json, sampling_max_tokens, sampling_local_only,
+                sampling_max_requests, sampling_max_cost_micros, created_at_unix_ms,
+                owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(server_id) DO UPDATE SET
+                argv_json = excluded.argv_json,
+                schemes_json = excluded.schemes_json,
+                path_grants_json = excluded.path_grants_json,
+                secret_env_json = excluded.secret_env_json,
+                sampling_max_tokens = excluded.sampling_max_tokens,
+                sampling_local_only = excluded.sampling_local_only,
+                sampling_max_requests = excluded.sampling_max_requests,
+                sampling_max_cost_micros = excluded.sampling_max_cost_micros",
+            params![
+                record.server_id,
+                serde_json::to_string(&record.argv).unwrap_or_default(),
+                serde_json::to_string(&record.schemes).unwrap_or_default(),
+                serde_json::to_string(&record.path_grants).unwrap_or_default(),
+                serde_json::to_string(&record.secret_env).unwrap_or_default(),
+                record.sampling_max_tokens.map(i64::from),
+                i64::from(record.sampling_local_only),
+                record.sampling_max_requests.map(i64::from),
+                record
+                    .sampling_max_cost_micros
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        append_audit_tx(&tx, "mcp_server_registered", &record.server_id, detail_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One registered MCP server by id.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure or a corrupt record (fail
+    /// closed: a corrupt registration never spawns anything).
+    pub fn mcp_server(&self, server_id: &str) -> Result<Option<McpServerRecord>, StoreError> {
+        let row = self.conn.query_row(
+            "SELECT argv_json, schemes_json, path_grants_json, secret_env_json,
+                    sampling_max_tokens, sampling_local_only, sampling_max_requests,
+                    sampling_max_cost_micros
+             FROM mcp_servers WHERE server_id = ?1",
+            params![server_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        );
+        match row {
+            Ok((argv, schemes, grants, secret_env, tokens, local, requests, cost)) => {
+                fn parse<T: serde::de::DeserializeOwned>(
+                    server_id: &str,
+                    text: &str,
+                ) -> Result<T, StoreError> {
+                    serde_json::from_str(text).map_err(|error| {
+                        StoreError::Corrupt(format!("mcp server {server_id}: {error}"))
+                    })
+                }
+                Ok(Some(McpServerRecord {
+                    server_id: server_id.to_owned(),
+                    argv: parse(server_id, &argv)?,
+                    schemes: parse(server_id, &schemes)?,
+                    path_grants: parse(server_id, &grants)?,
+                    secret_env: parse(server_id, &secret_env)?,
+                    sampling_max_tokens: tokens.and_then(|v| u32::try_from(v).ok()),
+                    sampling_local_only: local != 0,
+                    sampling_max_requests: requests.and_then(|v| u32::try_from(v).ok()),
+                    sampling_max_cost_micros: cost.and_then(|v| u64::try_from(v).ok()),
+                }))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every registered MCP server, ordered by id.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure or a corrupt record.
+    pub fn mcp_servers(&self) -> Result<Vec<McpServerRecord>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT server_id FROM mcp_servers ORDER BY server_id")?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self.mcp_server(&id)? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    /// Removes one MCP registration with its audit record. Returns
+    /// whether a registration was removed. Tightening needs no
+    /// re-authentication.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn remove_mcp_server_with_audit(&mut self, server_id: &str) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM mcp_servers WHERE server_id = ?1",
+            params![server_id],
+        )?;
+        if removed > 0 {
+            append_audit_tx(&tx, "mcp_server_removed", server_id, "{}")?;
+        }
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
     /// Removes one local-provider path grant, bumping the grant
     /// version when a row actually went away. Returns whether a
     /// grant was removed. Tightening needs no re-authentication, so
@@ -1854,7 +2046,7 @@ mod tests {
         .unwrap();
 
         let mut store = Store::from_connection(conn, None).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         // Pre-existing data survived the migration.
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
@@ -1876,7 +2068,7 @@ mod tests {
         assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
         // Reopening/migrating again is a no-op.
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
     }
 
     #[test]
@@ -2019,7 +2211,7 @@ mod tests {
         // Opening migrates through v6 to v7; the legacy rule survives with
         // unknown creation/expiry/scope...
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
         let rule = &policy.rules()[0];
