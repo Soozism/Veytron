@@ -551,11 +551,11 @@ fn snapshot() -> veytron_runtime::RegistrySnapshot {
 #[test]
 fn catalog_view_hides_denied_and_ungranted() {
     let mut policy = PolicyEngine::new();
-    policy.set_rule(&PolicyRule {
-        capability_id: CapabilityId::parse("notes.entry.create").unwrap(),
-        principal: PrincipalKind::Agent,
-        decision: Decision::Deny,
-    });
+    policy.set_rule(&PolicyRule::new(
+        CapabilityId::parse("notes.entry.create").unwrap(),
+        PrincipalKind::Agent,
+        Decision::Deny,
+    ));
     let mut agent = manifest("main");
     agent.allowed_capabilities = vec![
         "llm.chat".into(),

@@ -46,11 +46,11 @@ fn snapshot_version_increments_and_catalog_hides_denied_from_agent() {
     assert_eq!(registry.version(), v1 + 1);
     let snapshot = registry.snapshot();
     let mut policy = PolicyEngine::new();
-    policy.set_rule(&PolicyRule {
-        capability_id: CapabilityId::parse("notes.entry.create").expect("id"),
-        principal: PrincipalKind::Agent,
-        decision: Decision::Deny,
-    });
+    policy.set_rule(&PolicyRule::new(
+        CapabilityId::parse("notes.entry.create").expect("id"),
+        PrincipalKind::Agent,
+        Decision::Deny,
+    ));
     let agent_view = Catalog::derive(
         &snapshot,
         &policy,
@@ -138,6 +138,7 @@ fn policy_matrix_and_approval_binding() {
         trust_tier: TrustTier::T2,
         principal: PrincipalKind::Agent,
         trigger: TriggerSource::Manual,
+        now_unix_ms: 0,
     });
     assert_eq!(agent_write, Decision::Ask);
     let tool_external = policy.evaluate(&PolicyQuery {
@@ -146,6 +147,7 @@ fn policy_matrix_and_approval_binding() {
         trust_tier: TrustTier::T2,
         principal: PrincipalKind::Tool,
         trigger: TriggerSource::Manual,
+        now_unix_ms: 0,
     });
     assert_eq!(tool_external, Decision::Deny);
     // Approval for one input does not authorize a different input.
