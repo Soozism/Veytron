@@ -208,6 +208,7 @@ fn agent(id: &str, delegatees: Vec<String>) -> AgentManifest {
         },
         locality_pin: LocalityPin::Any,
         enabled: true,
+        entrypoint: None,
     }
 }
 

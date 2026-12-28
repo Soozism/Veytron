@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use veytron_core::{
     CapabilityId, DataClassification, ErrorKind, Principal, PrincipalChain, PrincipalKind,
+    TriggerSource,
 };
 
 use crate::agent::{
@@ -64,6 +65,7 @@ pub trait CapabilityInvoker: Send + Sync {
         preferred_provider_id: Option<&'a str>,
         input: Value,
         deadline: Duration,
+        trigger: TriggerSource,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>>;
 }
 
@@ -96,6 +98,9 @@ pub struct AgentRunRequest {
     /// Locality pin inherited from the chain (intersected with the
     /// manifest pin; can only tighten).
     pub inherited_locality: LocalityPin,
+    /// What started this run; propagated to every nested call so a
+    /// scheduled run never evaluates policy as manual.
+    pub trigger: TriggerSource,
 }
 
 /// Terminal state of an agent run.
@@ -344,6 +349,7 @@ pub async fn run_agent_loop(
                 None,
                 serde_json::to_value(&chat_request).unwrap_or(Value::Null),
                 deadline,
+                request.trigger,
             )
             .await;
         let chat: ChatResponse = match chat_result {
@@ -491,6 +497,7 @@ pub async fn run_agent_loop(
                         let agent_id = manifest.id.clone();
                         let chain = chain.clone();
                         let correlation_id = request.correlation_id.clone();
+                        let trigger = request.trigger;
                         let deadline = time_cap.saturating_sub(started.elapsed());
                         let call_id = call.id.clone();
                         let name = call.name.clone();
@@ -506,6 +513,7 @@ pub async fn run_agent_loop(
                                     prepared.preferred_provider_id.as_deref(),
                                     prepared.input,
                                     deadline,
+                                    trigger,
                                 )
                                 .await;
                             (call_id, name, prepared.child_account_id, result)

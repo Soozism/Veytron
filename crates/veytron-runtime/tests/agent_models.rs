@@ -41,6 +41,7 @@ fn manifest(id: &str) -> AgentManifest {
         delegation: DelegationRights::default(),
         locality_pin: LocalityPin::Any,
         enabled: true,
+        entrypoint: None,
     }
 }
 
@@ -625,6 +626,7 @@ impl CapabilityInvoker for FakeInvoker {
         _preferred_provider_id: Option<&'a str>,
         input: Value,
         _deadline: Duration,
+        _trigger: veytron_core::TriggerSource,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let capability = capability_id.as_str().to_owned();
         self.calls.lock().unwrap().push((capability.clone(), input));
@@ -677,6 +679,7 @@ async fn run_loop(
             classification: DataClassification::Personal,
             parent_allowed: None,
             inherited_locality: LocalityPin::Any,
+            trigger: veytron_core::TriggerSource::Manual,
         },
         &new_id,
     )

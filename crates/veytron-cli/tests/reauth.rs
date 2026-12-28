@@ -138,6 +138,7 @@ fn agent_manifest() -> AgentManifest {
         },
         locality_pin: LocalityPin::Any,
         enabled: true,
+        entrypoint: None,
     }
 }
 

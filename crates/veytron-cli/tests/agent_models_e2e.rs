@@ -172,6 +172,7 @@ fn agent(id: &str, delegatees: Vec<String>, locality: LocalityPin) -> AgentManif
         },
         locality_pin: locality,
         enabled: true,
+        entrypoint: None,
     }
 }
 
@@ -458,6 +459,7 @@ async fn streaming_cloud_and_ollama_assemble() {
             "corr-stream",
             request,
             Duration::from_secs(30),
+            veytron_core::TriggerSource::Manual,
         )
         .await
         .unwrap();
@@ -487,6 +489,7 @@ async fn streaming_cloud_and_ollama_assemble() {
             "corr-stream-2",
             request,
             Duration::from_secs(30),
+            veytron_core::TriggerSource::Manual,
         )
         .await
         .unwrap();
@@ -736,4 +739,74 @@ async fn cost_ceiling_refuses_before_provider_call() {
         0,
         "cost ceiling must refuse before any provider call"
     );
+}
+
+const EXTERNAL_AGENT_PY: &str = r#"
+import json, struct, sys
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+def read_msg():
+    head = inp.read(4)
+    if len(head) < 4: return None
+    (length,) = struct.unpack(">I", head)
+    return json.loads(inp.read(length))
+def send(msg):
+    body = json.dumps(msg).encode()
+    out.write(struct.pack(">I", len(body)) + body); out.flush()
+def reply(msg, kind, payload):
+    send({"type": kind,
+          "message_id": "00000000-0000-7000-8000-000000000001",
+          "request_id": msg.get("request_id"),
+          "correlation_id": msg.get("correlation_id", "x"),
+          "payload": payload})
+while True:
+    msg = read_msg()
+    if msg is None: break
+    kind = msg["type"]
+    if kind == "hello":
+        reply(msg, "hello_ack", {"protocol_versions": ["1.0"],
+              "provider_id": msg["payload"]["provider_id"]})
+    elif kind == "describe":
+        reply(msg, "describe_result", {"capabilities": [{"id": "agent.run"}]})
+    elif kind == "invoke":
+        # Ask the host to run a capability under our ceiling.
+        send({"type": "capability_request",
+              "message_id": "00000000-0000-7000-8000-000000000002",
+              "request_id": "00000000-0000-7000-8000-000000000003",
+              "correlation_id": msg.get("correlation_id", "x"),
+              "payload": {"capability_id": "text.trim.generate",
+                          "input": {"text": "  external hi  "}}})
+        result = read_msg()
+        trimmed = result["payload"]["output"]["text"]
+        reply(msg, "invoke_result", {"output": {
+            "summary": "external: " + trimmed, "status": "done",
+            "usage": {"tokens": 0}}})
+    elif kind == "shutdown":
+        break
+"#;
+
+#[tokio::test]
+#[allow(unsafe_code)]
+async fn external_agent_process_runs_in_sandbox_with_capability_requests() {
+    // SAFETY: test setup before any spawn.
+    unsafe {
+        std::env::set_var("VEYTRON_HELPER_EXE", env!("CARGO_BIN_EXE_veytron"));
+    }
+    let mut setup = setup("external-agent");
+    let script = setup.dir.join("external_agent.py");
+    std::fs::write(&script, EXTERNAL_AGENT_PY).unwrap();
+    let mut manifest = agent("ext", Vec::new(), LocalityPin::Any);
+    manifest.kind = AgentKind::ExternalProcess;
+    manifest.entrypoint = Some(vec![
+        "/usr/bin/python3".to_owned(),
+        script.to_string_lossy().into_owned(),
+    ]);
+    setup.agents.add_agent(&manifest, true, true).unwrap();
+    setup.bind();
+    let output = setup
+        .agents
+        .run_agent_as_user("ext", "trim it", None, DataClassification::Personal)
+        .await
+        .expect("external agent runs");
+    assert_eq!(output["summary"], "external: external hi");
+    assert_eq!(output["status"], "done");
 }

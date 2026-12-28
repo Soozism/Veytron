@@ -628,6 +628,7 @@ async fn ipc_agent_run_executes_daemon_side() {
                 },
                 locality_pin: LocalityPin::Any,
                 enabled: true,
+                entrypoint: None,
             },
             true,
             true,

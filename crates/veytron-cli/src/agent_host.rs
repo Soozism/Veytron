@@ -25,7 +25,7 @@ use veytron_core::{
 };
 use veytron_runtime::mcp::{SamplingOutcome, SamplingRequest, SamplingRouter};
 use veytron_runtime::{
-    AgentManifest, AgentRegistry, AgentRunRequest, AuthoringError, Budget, BudgetLedger,
+    AgentKind, AgentManifest, AgentRegistry, AgentRunRequest, AuthoringError, Budget, BudgetLedger,
     CancellationToken, CapabilityInvoker, ChatMessage, ChatRequest, ChatResponse, Designation,
     ExecutionRequest, Executor, InvokeContext, LlmChat, LlmChatRequest, LlmChatResponse, Locality,
     LocalityPin, ModelError, ModelProviderConfig, ModelUsageRecord, PolicyEngine, ProviderError,
@@ -864,6 +864,7 @@ impl AgentService {
         correlation_id: &str,
         request: ChatRequest,
         deadline: Duration,
+        trigger: TriggerSource,
     ) -> Result<ChatResponse, ProviderError> {
         let providers = self
             .providers()
@@ -896,7 +897,7 @@ impl AgentService {
             serde_json::to_value(&pinned).unwrap_or(Value::Null),
             principal,
             chain,
-            TriggerSource::Manual,
+            trigger,
         );
         execution.constraints.preferred_provider_id =
             ProviderId::new(format!("{MODEL_PROVIDER_PREFIX}{}", provider.id)).ok();
@@ -1259,6 +1260,11 @@ impl AgentService {
                 );
             }
         }
+        if manifest.kind == AgentKind::ExternalProcess {
+            return self
+                .run_external_agent(&manifest, &task, budget, &context, cancel)
+                .await;
+        }
         let system_prompt = resolve_system_prompt(&manifest)?;
         let (snapshot, policy) = self
             .snapshot_policy()
@@ -1295,6 +1301,7 @@ impl AgentService {
                 classification,
                 parent_allowed,
                 inherited_locality,
+                trigger: context.trigger,
             },
             &new_id,
         );
@@ -1373,6 +1380,155 @@ impl AgentService {
         }
     }
 
+    /// Runs one external-process agent (#87): sandboxed native
+    /// protocol process offering `agent.run`; its
+    /// `capability_request` messages re-enter the executor under
+    /// this agent's principal, ceiling and the run's trigger, so
+    /// policy/approval/journal apply exactly as for the loop.
+    #[allow(clippy::too_many_lines)]
+    async fn run_external_agent(
+        self: &Arc<Self>,
+        manifest: &AgentManifest,
+        task: &str,
+        budget: Budget,
+        context: &InvokeContext,
+        cancel: CancellationToken,
+    ) -> Result<Value, ProviderError> {
+        let argv = manifest.entrypoint.clone().ok_or_else(|| {
+            ProviderError::new(
+                ErrorKind::AgentUnavailable,
+                format!("external agent {} has no entrypoint", manifest.id),
+            )
+        })?;
+        let data_dir = {
+            let guard = self
+                .lock_store()
+                .map_err(|error| ProviderError::new(ErrorKind::Internal, error.to_string()))?;
+            guard
+                .path()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+                .ok_or_else(|| ProviderError::kind_only(ErrorKind::Internal))?
+        };
+        let agent_data = data_dir.join("agent-data").join(&manifest.id);
+        std::fs::create_dir_all(&agent_data)
+            .map_err(|error| ProviderError::new(ErrorKind::Internal, error.to_string()))?;
+        let helper_exe = std::env::var_os("VEYTRON_HELPER_EXE").map_or_else(
+            || {
+                std::env::current_exe()
+                    .map_err(|error| ProviderError::new(ErrorKind::Internal, error.to_string()))
+            },
+            |path| Ok(std::path::PathBuf::from(path)),
+        )?;
+        // Capability requests: ceiling check first, then executor
+        // under the agent principal with the run's trigger.
+        let service = Arc::downgrade(self);
+        let agent_id = manifest.id.clone();
+        let allowed = manifest.allowed_capabilities.clone();
+        let mut chain = context.chain.clone();
+        chain.principals.push(Principal {
+            kind: PrincipalKind::Agent,
+            id: manifest.id.clone(),
+        });
+        let correlation_id = context.correlation_id.clone();
+        let trigger = context.trigger;
+        let handler: crate::host::CapabilityRequestHandler = Arc::new(move |payload| {
+            let service = service.clone();
+            let agent_id = agent_id.clone();
+            let allowed = allowed.clone();
+            let chain = chain.clone();
+            let correlation_id = correlation_id.clone();
+            Box::pin(async move {
+                let capability_id = payload
+                    .get("capability_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !allowed.iter().any(|cap| cap == &capability_id) {
+                    return Err((
+                        "policy_denied".to_owned(),
+                        format!("capability {capability_id} is outside the agent ceiling"),
+                    ));
+                }
+                let capability = CapabilityId::parse(&capability_id).map_err(|_| {
+                    (
+                        "invalid_input".to_owned(),
+                        format!("invalid capability id {capability_id}"),
+                    )
+                })?;
+                let service = service.upgrade().ok_or_else(|| {
+                    (
+                        "internal".to_owned(),
+                        "agent service unavailable".to_owned(),
+                    )
+                })?;
+                let invoker = ExecutorInvoker {
+                    service: Arc::downgrade(&service),
+                };
+                invoker
+                    .invoke(
+                        &agent_id,
+                        &chain,
+                        &correlation_id,
+                        &capability,
+                        None,
+                        payload.get("input").cloned().unwrap_or(Value::Null),
+                        Duration::from_secs(120),
+                        trigger,
+                    )
+                    .await
+                    .map_err(|error| (error.kind.as_str().to_owned(), error.message))
+            })
+        });
+        let package_dir = argv.get(1).and_then(|script| {
+            std::path::Path::new(script)
+                .parent()
+                .filter(|parent| parent.is_absolute())
+                .map(std::path::Path::to_path_buf)
+        });
+        let mut spec = crate::host::ProviderSpec::new(
+            format!("{AGENT_PROVIDER_PREFIX}{}", manifest.id),
+            argv,
+            agent_data,
+            helper_exe,
+        );
+        spec.capability_handler = Some(handler);
+        spec.sandbox.package_dir = package_dir;
+        let mut host = crate::host::ProviderHost::start(spec)
+            .await
+            .map_err(|error| ProviderError::new(ErrorKind::AgentUnavailable, error.to_string()))?;
+        let input = json!({
+            "agent": manifest.id,
+            "task": task,
+            "budget": budget,
+            "allowed_capabilities": manifest.allowed_capabilities,
+        });
+        let deadline = Duration::from_millis(budget.max_time_ms.max(1_000));
+        let result = tokio::select! {
+            result = host.invoke("agent.run", input, deadline) => result,
+            () = cancel.cancelled() => {
+                host.shutdown().await;
+                return Err(ProviderError::new(ErrorKind::Cancelled, "agent run cancelled"));
+            }
+        };
+        host.shutdown().await;
+        let output = result
+            .map_err(|error| ProviderError::new(ErrorKind::AgentUnavailable, error.to_string()))?;
+        // Normalize to the agent.run output contract.
+        let summary = output
+            .get("summary")
+            .and_then(Value::as_str)
+            .or_else(|| output.get("text").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        Ok(json!({
+            "summary": summary,
+            "text": summary,
+            "status": output.get("status").and_then(Value::as_str).unwrap_or("done"),
+            "usage": output.get("usage").cloned().unwrap_or_else(|| json!({})),
+            "untrusted": true,
+        }))
+    }
+
     /// Authoring chat adapter: designated main agent when present,
     /// else a direct `llm.chat` call, else `model_unavailable`.
     #[must_use]
@@ -1445,6 +1601,7 @@ impl CapabilityInvoker for ExecutorInvoker {
         preferred_provider_id: Option<&'a str>,
         input: Value,
         deadline: Duration,
+        trigger: TriggerSource,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
         let service = self.service.upgrade();
         let agent_id = agent_id.to_owned();
@@ -1492,7 +1649,7 @@ impl CapabilityInvoker for ExecutorInvoker {
                     id: agent_id,
                 },
                 chain,
-                TriggerSource::Manual,
+                trigger,
             );
             request.constraints = ResolveRequest {
                 preferred_provider_id: preferred.as_deref().and_then(|id| ProviderId::new(id).ok()),
@@ -1599,6 +1756,7 @@ impl LlmChat for AgentAuthoringChat {
                     &uuid::Uuid::now_v7().to_string(),
                     chat_request,
                     Duration::from_secs(170),
+                    TriggerSource::Manual,
                 )
                 .await
                 .map_err(|error| {
@@ -1698,6 +1856,10 @@ impl SamplingRouter for AgentSamplingRouter {
                     &uuid::Uuid::now_v7().to_string(),
                     chat_request,
                     Duration::from_secs(170),
+                    // Sampling runs inside a user-confirmed MCP
+                    // session; its allowance rule is manual-scoped
+                    // and expiring by design.
+                    TriggerSource::Manual,
                 )
                 .await
                 .map_err(|error| error.kind)?;

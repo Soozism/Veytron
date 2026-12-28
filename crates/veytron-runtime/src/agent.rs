@@ -129,9 +129,10 @@ impl Budget {
 pub enum AgentKind {
     /// Runtime built-in loop over the registered definition (#21).
     BuiltinLoop,
-    /// Separate sandboxed process over the native protocol. Registered
-    /// manifests are accepted, but execution is out of scope for the
-    /// built-in loop and reports `agent_unavailable`.
+    /// Separate sandboxed process over the native protocol (#87):
+    /// the process offers `agent.run` and may send
+    /// `capability_request` messages, which the host routes through
+    /// the executor under this agent's principal and ceiling.
     ExternalProcess,
 }
 
@@ -223,6 +224,11 @@ pub struct AgentManifest {
     /// Whether the agent is enabled for selection.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Entrypoint argv for `ExternalProcess` agents, executed
+    /// without a shell in the sandbox. Required for external
+    /// agents, refused for built-in loop agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
 }
 
 const fn default_true() -> bool {
@@ -318,6 +324,21 @@ impl AgentManifest {
             return Err(AgentError::InvalidManifest(
                 "delegation max_parallel exceeds 16".into(),
             ));
+        }
+        match (self.kind, &self.entrypoint) {
+            (AgentKind::ExternalProcess, Some(argv)) if !argv.is_empty() && !argv[0].is_empty() => {
+            }
+            (AgentKind::ExternalProcess, _) => {
+                return Err(AgentError::InvalidManifest(
+                    "external agent requires a non-empty entrypoint argv".into(),
+                ));
+            }
+            (AgentKind::BuiltinLoop, Some(_)) => {
+                return Err(AgentError::InvalidManifest(
+                    "built-in loop agent must not declare an entrypoint".into(),
+                ));
+            }
+            (AgentKind::BuiltinLoop, None) => {}
         }
         self.budget.validate()
     }

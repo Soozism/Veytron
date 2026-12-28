@@ -606,3 +606,39 @@ async fn unsupported_schema_keyword_rejected_before_dispatch() {
         "handler not dispatched"
     );
 }
+
+#[test]
+fn resolver_prefers_allow_over_ask_regardless_of_score() {
+    // Same capability from two providers: the preferred, higher
+    // version offer evaluates to Ask (destructive), the other to
+    // Allow (read). The resolver must not pick the looser path.
+    let mut registry = Registry::new();
+    let mut ask = write_offer();
+    ask.provider_id = veytron_core::ProviderId::new("aaa-ask").unwrap();
+    ask.descriptor.side_effect = SideEffect::Destructive;
+    ask.descriptor.version = semver::Version::new(1, 9, 0);
+    let mut allow = write_offer();
+    allow.provider_id = veytron_core::ProviderId::new("zzz-allow").unwrap();
+    allow.descriptor.side_effect = SideEffect::Read;
+    allow.descriptor.version = semver::Version::new(1, 0, 0);
+    registry.register(ask).unwrap();
+    registry.register(allow).unwrap();
+    let snapshot = registry.snapshot();
+    let policy = PolicyEngine::new();
+    let mut request = ResolveRequest {
+        major_version: 1,
+        ..ResolveRequest::default()
+    };
+    request.preferred_provider_id = Some(veytron_core::ProviderId::new("aaa-ask").unwrap());
+    let (resolution, offer) = resolve(
+        &snapshot,
+        &policy,
+        PrincipalKind::User,
+        TriggerSource::Manual,
+        &request,
+        &CapabilityId::parse("notes.entry.create").unwrap(),
+    )
+    .expect("resolves");
+    assert_eq!(offer.provider_id.as_str(), "zzz-allow");
+    assert_eq!(resolution.decision, Decision::Allow);
+}

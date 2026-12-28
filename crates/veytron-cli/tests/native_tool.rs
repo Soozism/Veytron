@@ -1,4 +1,8 @@
-#![allow(clippy::expect_used, clippy::format_push_string, clippy::items_after_statements)]
+#![allow(
+    clippy::expect_used,
+    clippy::format_push_string,
+    clippy::items_after_statements
+)]
 
 //! Native tool package lifecycle (#82): signed install, hash
 //! tamper refusal, sandboxed execution.
