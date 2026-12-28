@@ -253,6 +253,28 @@ pub struct AgentService {
     policy: RwLock<PolicyEngine>,
 }
 
+/// Usage to account for a provider reply. Unreported usage (all
+/// zeros with actual output) must not record zero cost: charge a
+/// conservative estimate of input and output instead.
+fn effective_usage(
+    request: &ChatRequest,
+    reply: &crate::model_http::ProviderReply,
+) -> veytron_runtime::TokenUsage {
+    if reply.usage.total() != 0 || (reply.text.is_empty() && reply.tool_calls.is_empty()) {
+        return reply.usage;
+    }
+    let output_bytes = reply.text.len()
+        + reply
+            .tool_calls
+            .iter()
+            .map(|call| call.arguments.to_string().len())
+            .sum::<usize>();
+    veytron_runtime::TokenUsage {
+        input_tokens: veytron_runtime::estimate_input_tokens(&request.messages, &request.tools),
+        output_tokens: u64::try_from(output_bytes).unwrap_or(u64::MAX).div_ceil(2),
+    }
+}
+
 impl AgentService {
     /// Service with the OS keychain and platform OS re-authentication
     /// (Windows Hello / polkit; fail-closed where neither exists).
@@ -985,14 +1007,15 @@ impl AgentService {
             .map(|p| p.id.clone());
         match reply {
             Ok(reply) => {
-                let cost = model.cost_micros(reply.usage.input_tokens, reply.usage.output_tokens);
+                let usage = effective_usage(&request, &reply);
+                let cost = model.cost_micros(usage.input_tokens, usage.output_tokens);
                 let response = ChatResponse {
                     text: reply.text,
                     tool_calls: reply.tool_calls,
                     model: model.model.clone(),
                     provider_id: provider.id.clone(),
                     locality: provider.locality,
-                    usage: reply.usage,
+                    usage,
                     cost_micros: cost,
                     finish_reason: reply.finish_reason,
                     streamed_chunks: reply.streamed_chunks,
@@ -1004,8 +1027,8 @@ impl AgentService {
                     agent_id,
                     &provider,
                     &model.model,
-                    reply.usage.input_tokens,
-                    reply.usage.output_tokens,
+                    usage.input_tokens,
+                    usage.output_tokens,
                     cost,
                     started,
                     "succeeded",
@@ -1649,12 +1672,12 @@ impl SamplingRouter for AgentSamplingRouter {
                 tools: Vec::new(),
                 provider_id: None,
                 model: None,
-                locality_pin: LocalityPin::Any,
-                classification: DataClassification::Personal,
+                locality_pin: request.locality_pin,
+                classification: request.classification,
                 max_output_tokens: request.max_tokens,
                 min_context_window_tokens: 0,
                 stream: false,
-                max_cost_micros: None,
+                max_cost_micros: Some(request.max_cost_micros),
             };
             let chain = PrincipalChain {
                 principals: vec![
@@ -1681,6 +1704,7 @@ impl SamplingRouter for AgentSamplingRouter {
             Ok(SamplingOutcome {
                 model: response.model,
                 text: response.text,
+                cost_micros: Some(response.cost_micros),
             })
         })
     }

@@ -738,21 +738,57 @@ fn rejection_reason(
     None
 }
 
-/// Rough pessimistic token estimate for reservation before a call:
-/// UTF-8 bytes / 3 plus per-message overhead. Deliberately an upper
-/// bound for typical tokenizers; settlement uses reported usage.
+/// Conservative token estimate for a text: UTF-8 bytes / 2,
+/// rounded up. Real tokenizers average 3-4 bytes per token for
+/// English but far fewer for code, CJK and dense punctuation, so
+/// bytes/3 under-estimated and let cost ceilings be breached;
+/// bytes/2 keeps the estimate an upper bound in practice. A
+/// tokenizer can still emit one token per byte for adversarial
+/// input, which is why settlement uses reported usage and
+/// unreported usage is charged at the full reservation.
+#[must_use]
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    u64::try_from(text.len()).unwrap_or(u64::MAX).div_ceil(2)
+}
+
+/// Pessimistic input-token estimate for reservation before a call:
+/// [`estimate_text_tokens`] over message/tool content plus
+/// per-message overhead for roles and framing.
 #[must_use]
 pub fn estimate_input_tokens(messages: &[ChatMessage], tools: &[ToolSpec]) -> u64 {
     let mut bytes: u64 = 0;
     for message in messages {
-        bytes += u64::try_from(message.content.len()).unwrap_or(u64::MAX);
+        bytes = bytes.saturating_add(u64::try_from(message.content.len()).unwrap_or(u64::MAX));
         for call in &message.tool_calls {
-            bytes += u64::try_from(call.arguments.to_string().len()).unwrap_or(u64::MAX);
+            bytes = bytes.saturating_add(
+                u64::try_from(call.arguments.to_string().len()).unwrap_or(u64::MAX),
+            );
         }
     }
     for tool in tools {
-        bytes += u64::try_from(tool.description.len() + tool.input_schema.to_string().len())
-            .unwrap_or(u64::MAX);
+        bytes = bytes.saturating_add(
+            u64::try_from(tool.description.len() + tool.input_schema.to_string().len())
+                .unwrap_or(u64::MAX),
+        );
     }
-    bytes / 3 + 64 * u64::try_from(messages.len() + tools.len()).unwrap_or(0)
+    bytes
+        .div_ceil(2)
+        .saturating_add(64 * u64::try_from(messages.len() + tools.len()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod estimate_tests {
+    use super::{ChatMessage, estimate_input_tokens, estimate_text_tokens};
+
+    #[test]
+    fn token_estimate_is_conservative_bytes_over_two() {
+        // bytes/3 under-estimated dense text; the ceiling math now
+        // uses ceil(bytes/2).
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert_eq!(estimate_text_tokens("ab"), 1);
+        assert_eq!(estimate_text_tokens("abc"), 2);
+        assert_eq!(estimate_text_tokens(&"x".repeat(300)), 150);
+        let messages = vec![ChatMessage::user("x".repeat(300))];
+        assert_eq!(estimate_input_tokens(&messages, &[]), 150 + 64);
+    }
 }
