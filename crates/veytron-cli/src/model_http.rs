@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -676,4 +677,338 @@ fn parse_ollama_stream(text: &str) -> Result<ProviderReply, ModelError> {
     let mut reply = ollama_reply_from(&last, chunks)?;
     reply.text = content;
     Ok(reply)
+}
+
+/// One JSON POST to a provider path with the same error masking as
+/// chat. Returns the parsed JSON body.
+///
+/// # Errors
+/// Normalized [`ModelError`]; raw provider bodies are never returned.
+async fn post_json(
+    provider: &ModelProviderConfig,
+    path_suffix: &str,
+    payload: &Value,
+    secret: Option<&SecretValue>,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<Value, ModelError> {
+    let endpoint = parse_endpoint(&provider.base_url)?;
+    let path = format!("{}{path_suffix}", endpoint.path_prefix);
+    let body = serde_json::to_vec(payload).unwrap_or_default();
+    let raw = tokio::select! {
+        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret)) => {
+            result.map_err(|_| ModelError::Provider {
+                kind: ErrorKind::Timeout,
+                message: "model provider call timed out".into(),
+            })?
+        }
+        () = cancel.cancelled() => {
+            return Err(ModelError::Provider {
+                kind: ErrorKind::Cancelled,
+                message: "model provider call cancelled".into(),
+            });
+        }
+    }?;
+    let (status, response_body) = raw;
+    if !(200..300).contains(&status) {
+        let kind = match status {
+            401 | 403 => ErrorKind::PermissionDenied,
+            404 => ErrorKind::ModelUnavailable,
+            429 => ErrorKind::RateLimited,
+            408 => ErrorKind::Timeout,
+            _ => ErrorKind::ProviderUnavailable,
+        };
+        return Err(ModelError::Provider {
+            kind,
+            message: format!("model provider {} returned HTTP {status}", provider.id),
+        });
+    }
+    let text = String::from_utf8_lossy(&response_body).into_owned();
+    let text = match secret {
+        Some(secret) => secret.scrub(&text),
+        None => text,
+    };
+    serde_json::from_str(&text).map_err(|_| ModelError::Provider {
+        kind: ErrorKind::InvalidOutput,
+        message: "model provider returned invalid JSON".into(),
+    })
+}
+
+/// `llm.embed`: embeddings for one or more texts. OpenAI-compatible
+/// `/embeddings`, Ollama `/api/embed`.
+///
+/// # Errors
+/// Normalized [`ModelError`].
+pub async fn embed(
+    provider: &ModelProviderConfig,
+    model: &ModelTrait,
+    texts: &[String],
+    secret: Option<&SecretValue>,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<Value, ModelError> {
+    let (path, payload) = match provider.kind {
+        ModelProviderKind::OpenAiCompatible => {
+            ("/embeddings", json!({"model": model.model, "input": texts}))
+        }
+        ModelProviderKind::Ollama => ("/api/embed", json!({"model": model.model, "input": texts})),
+    };
+    let reply = post_json(provider, path, &payload, secret, deadline, cancel).await?;
+    let embeddings: Vec<Value> = match provider.kind {
+        ModelProviderKind::OpenAiCompatible => reply["data"]
+            .as_array()
+            .map(|rows| rows.iter().map(|row| row["embedding"].clone()).collect())
+            .unwrap_or_default(),
+        ModelProviderKind::Ollama => reply["embeddings"].as_array().cloned().unwrap_or_default(),
+    };
+    if embeddings.len() != texts.len() || embeddings.iter().any(|e| !e.is_array()) {
+        return Err(ModelError::Provider {
+            kind: ErrorKind::InvalidOutput,
+            message: "embedding provider returned a malformed result".into(),
+        });
+    }
+    let dimensions = embeddings
+        .first()
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Ok(json!({
+        "embeddings": embeddings,
+        "dimensions": dimensions,
+        "model": model.model,
+        "provider_id": provider.id,
+        "usage": reply.get("usage").cloned().unwrap_or_else(|| json!({})),
+    }))
+}
+
+/// `llm.vision`: one image (data URL or https URL) plus a prompt,
+/// through chat completions with an image part (OpenAI-compatible)
+/// or Ollama `images` (base64 without the data-URL prefix).
+///
+/// # Errors
+/// Normalized [`ModelError`].
+pub async fn vision(
+    provider: &ModelProviderConfig,
+    model: &ModelTrait,
+    prompt: &str,
+    image: &str,
+    secret: Option<&SecretValue>,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<Value, ModelError> {
+    let (path, payload) = match provider.kind {
+        ModelProviderKind::OpenAiCompatible => (
+            "/chat/completions",
+            json!({
+                "model": model.model,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": image}},
+                    ],
+                }],
+            }),
+        ),
+        ModelProviderKind::Ollama => {
+            let base64 = image.split_once("base64,").map_or(image, |(_, rest)| rest);
+            (
+                "/api/chat",
+                json!({
+                    "model": model.model,
+                    "stream": false,
+                    "messages": [{
+                        "role": "user",
+                        "content": prompt,
+                        "images": [base64],
+                    }],
+                }),
+            )
+        }
+    };
+    let reply = post_json(provider, path, &payload, secret, deadline, cancel).await?;
+    let text = match provider.kind {
+        ModelProviderKind::OpenAiCompatible => reply["choices"][0]["message"]["content"].as_str(),
+        ModelProviderKind::Ollama => reply["message"]["content"].as_str(),
+    }
+    .ok_or_else(|| ModelError::Provider {
+        kind: ErrorKind::InvalidOutput,
+        message: "vision provider returned no text".into(),
+    })?;
+    Ok(json!({
+        "text": text,
+        "model": model.model,
+        "provider_id": provider.id,
+        "usage": reply.get("usage").cloned().unwrap_or_else(|| json!({})),
+    }))
+}
+
+/// `llm.transcribe`: base64 audio to text. OpenAI-compatible
+/// providers take a multipart upload; the body is built here with a
+/// fixed boundary. Ollama has no transcription endpoint, so it is
+/// refused as unavailable instead of faked.
+///
+/// # Errors
+/// Normalized [`ModelError`].
+pub async fn transcribe(
+    provider: &ModelProviderConfig,
+    model: &ModelTrait,
+    audio_base64: &str,
+    filename: &str,
+    secret: Option<&SecretValue>,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<Value, ModelError> {
+    if provider.kind == ModelProviderKind::Ollama {
+        return Err(ModelError::Provider {
+            kind: ErrorKind::ModelUnavailable,
+            message: "Ollama has no transcription endpoint".into(),
+        });
+    }
+    let audio = base64::engine::general_purpose::STANDARD
+        .decode(audio_base64)
+        .map_err(|_| ModelError::InvalidConfig("audio_base64 is not valid base64".into()))?;
+    if audio.len() > 25 * 1024 * 1024 {
+        return Err(ModelError::InvalidConfig(
+            "audio exceeds the 25 MiB transcription cap".into(),
+        ));
+    }
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "audio.wav".to_owned()
+    } else {
+        safe_name
+    };
+    let boundary = "veytron-transcribe-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+            model.model
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&audio);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let endpoint = parse_endpoint(&provider.base_url)?;
+    let path = format!("{}/audio/transcriptions", endpoint.path_prefix);
+    let raw = tokio::select! {
+        result = tokio::time::timeout(
+            deadline,
+            http_post_multipart(&endpoint, &path, &body, boundary, secret),
+        ) => {
+            result.map_err(|_| ModelError::Provider {
+                kind: ErrorKind::Timeout,
+                message: "model provider call timed out".into(),
+            })?
+        }
+        () = cancel.cancelled() => {
+            return Err(ModelError::Provider {
+                kind: ErrorKind::Cancelled,
+                message: "model provider call cancelled".into(),
+            });
+        }
+    }?;
+    let (status, response_body) = raw;
+    if !(200..300).contains(&status) {
+        return Err(ModelError::Provider {
+            kind: ErrorKind::ProviderUnavailable,
+            message: format!("model provider {} returned HTTP {status}", provider.id),
+        });
+    }
+    let text = String::from_utf8_lossy(&response_body).into_owned();
+    let text = match secret {
+        Some(secret) => secret.scrub(&text),
+        None => text,
+    };
+    let reply: Value = serde_json::from_str(&text).map_err(|_| ModelError::Provider {
+        kind: ErrorKind::InvalidOutput,
+        message: "transcription provider returned invalid JSON".into(),
+    })?;
+    let transcript = reply["text"].as_str().ok_or_else(|| ModelError::Provider {
+        kind: ErrorKind::InvalidOutput,
+        message: "transcription provider returned no text".into(),
+    })?;
+    Ok(json!({
+        "text": transcript,
+        "model": model.model,
+        "provider_id": provider.id,
+    }))
+}
+
+async fn http_post_multipart(
+    endpoint: &Endpoint,
+    path: &str,
+    body: &[u8],
+    boundary: &str,
+    secret: Option<&SecretValue>,
+) -> Result<(u16, Vec<u8>), ModelError> {
+    // Reuse the JSON transport by swapping the content type through
+    // a thin wrapper: build the request here, same TLS/loopback rules.
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: multipart/form-data; \
+         boundary={boundary}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n\
+         Connection: close\r\nContent-Length: {}\r\n",
+        endpoint.host,
+        body.len()
+    );
+    if let Some(secret) = secret {
+        use std::fmt::Write as _;
+        let _ = write!(request, "Authorization: Bearer {}\r\n", secret.expose());
+    }
+    request.push_str("\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    send_raw(endpoint, bytes).await
+}
+
+async fn send_raw(endpoint: &Endpoint, bytes: Vec<u8>) -> Result<(u16, Vec<u8>), ModelError> {
+    let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|_| ModelError::Provider {
+            kind: ErrorKind::ProviderUnavailable,
+            message: format!(
+                "model provider {}:{} is unreachable",
+                endpoint.host, endpoint.port
+            ),
+        })?;
+    let raw = if endpoint.https {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ModelError::InvalidConfig("TLS protocol versions unavailable".into()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(endpoint.host.clone())
+            .map_err(|_| ModelError::InvalidConfig("invalid TLS server name".into()))?;
+        let mut stream =
+            connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|_| ModelError::Provider {
+                    kind: ErrorKind::ProviderUnavailable,
+                    message: "model provider TLS handshake failed".into(),
+                })?;
+        stream.write_all(&bytes).await.map_err(io_error)?;
+        Box::pin(read_response(&mut stream)).await?
+    } else {
+        let mut stream = tcp;
+        stream.write_all(&bytes).await.map_err(io_error)?;
+        Box::pin(read_response(&mut stream)).await?
+    };
+    parse_http_response(&raw)
 }

@@ -413,7 +413,7 @@ impl Automation {
                     guard
                         .list_model_providers()?
                         .iter()
-                        .map(crate::agent_host::model_offer),
+                        .flat_map(crate::agent_host::model_offers),
                 );
                 offers
             };
