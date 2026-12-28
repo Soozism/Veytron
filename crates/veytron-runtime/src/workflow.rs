@@ -27,7 +27,7 @@ use veytron_core::{
 use crate::policy::{Decision, PolicyEngine, PolicyQuery};
 use crate::registry::RegistrySnapshot;
 use crate::scheduler::AgentBudget;
-use crate::validate::validate;
+use crate::validate::{check_schema, validate};
 
 /// Maximum steps in one sequential definition (workflow.md §9).
 pub const MAX_STEPS: usize = 100;
@@ -512,6 +512,14 @@ pub fn validate_definition(
             None,
             "run_input_schema must be a JSON Schema object",
         ));
+    } else if let Err(reason) = check_schema(&definition.run_input_schema) {
+        // Fail closed at registration: unsupported schema keywords are
+        // refused, never silently under-validated at run time.
+        issues.push(ValidationIssue::new(
+            "invalid_schema",
+            None,
+            format!("run_input_schema unsupported: {reason}"),
+        ));
     }
 
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
@@ -643,6 +651,12 @@ pub fn validate_definition(
                         "invalid_schema",
                         Some(&step.id),
                         "agent output_schema must be a JSON Schema object",
+                    ));
+                } else if let Err(reason) = check_schema(output_schema) {
+                    issues.push(ValidationIssue::new(
+                        "invalid_schema",
+                        Some(&step.id),
+                        format!("agent output_schema unsupported: {reason}"),
                     ));
                 }
                 if let Err(error) = budget.validate() {
