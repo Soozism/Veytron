@@ -13,6 +13,12 @@
 //! composition (`allOf`/`anyOf`/`oneOf`/`not`/`if`/`then`/`else`),
 //! boolean schemas, and local `$ref` into `$defs`/`definitions`.
 //!
+//! Validation is work-bounded: composition over shared `$ref`
+//! targets is memoized per (schema, value) pair and a step budget
+//! fails closed on schemas that would otherwise take exponential
+//! time. Unused `$defs` entries constrain nothing and are only
+//! checked when a `$ref` reaches them.
+//!
 //! Anything outside that subset fails closed instead of being silently
 //! ignored: an unknown keyword, a keyword this validator does not
 //! enforce (`pattern`, `format`, `patternProperties`,
@@ -26,7 +32,7 @@
 //! and are accepted after a shape check.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Number, Value};
 
@@ -38,6 +44,17 @@ const MAX_SCHEMA_DEPTH: usize = 128;
 /// `$ref` cycle that consumes nothing hits this bound and fails closed
 /// instead of looping.
 const MAX_VALIDATE_DEPTH: usize = 192;
+/// Total `validate_at` steps one validation may take. Composition
+/// (`oneOf`/`anyOf`) over shared `$ref` targets is memoized, so a
+/// chained `d_i = oneOf[$ref d_{i-1}, $ref d_{i-1}]` schema costs
+/// linear steps; a schema that still needs more than this budget
+/// (e.g. a huge flat `anyOf`) fails closed with a budget error
+/// instead of hanging the caller.
+const MAX_VALIDATE_STEPS: usize = 100_000;
+/// Total schema nodes the shape check walks. Inline schema trees are
+/// linear in their serialized size; this bounds programmatically
+/// built schemas the same way.
+const MAX_SCHEMA_NODES: usize = 500_000;
 
 const TYPES: [&str; 7] = [
     "object", "array", "string", "boolean", "null", "number", "integer",
@@ -64,7 +81,29 @@ const SUPPORTED_DIALECTS: [&str; 5] = [
 /// 'pattern' (fail-closed)`.
 pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
     check_schema(schema)?;
-    validate_at(schema, schema, value, "$", 0, &mut Vec::new()).map_err(VErr::into_message)
+    let mut ctx = ValidateCtx::new();
+    validate_at(schema, schema, value, "$", 0, &mut ctx).map_err(VErr::into_message)
+}
+
+/// Per-validation state: step budget, the active (schema, value)
+/// stack for cycle detection, and memoized results for completed
+/// (schema, value) pairs. Memoization is what keeps composition
+/// over shared `$ref` targets polynomial: each distinct pair is
+/// evaluated once, however many branches reach it.
+struct ValidateCtx {
+    steps_remaining: usize,
+    active: Vec<(usize, usize)>,
+    memo: HashMap<(usize, usize, Option<String>), Result<(), String>>,
+}
+
+impl ValidateCtx {
+    fn new() -> Self {
+        Self {
+            steps_remaining: MAX_VALIDATE_STEPS,
+            active: Vec::new(),
+            memo: HashMap::new(),
+        }
+    }
 }
 
 /// Validation failure: a value violation (a composition branch simply
@@ -101,7 +140,15 @@ pub(crate) fn check_schema(schema: &Value) -> Result<(), String> {
     // The root pointer is already being checked; a `$ref: "#"` back to
     // it must not restart the walk.
     visited_refs.insert(String::new());
-    check_at(schema, schema, "$", 0, &mut visited_refs)
+    let mut nodes_remaining = MAX_SCHEMA_NODES;
+    check_at(
+        schema,
+        schema,
+        "$",
+        0,
+        &mut visited_refs,
+        &mut nodes_remaining,
+    )
 }
 
 fn unsupported(path: &str, keyword: &str) -> String {
@@ -119,7 +166,14 @@ fn check_at(
     path: &str,
     depth: usize,
     visited_refs: &mut BTreeSet<String>,
+    nodes_remaining: &mut usize,
 ) -> Result<(), String> {
+    if *nodes_remaining == 0 {
+        return Err(format!(
+            "{path}: schema complexity budget of {MAX_SCHEMA_NODES} nodes exceeded (fail-closed)"
+        ));
+    }
+    *nodes_remaining -= 1;
     if depth > MAX_SCHEMA_DEPTH {
         return Err(format!("{path}: schema nesting exceeds {MAX_SCHEMA_DEPTH}"));
     }
@@ -162,17 +216,13 @@ fn check_at(
                 }
             }
             "$defs" | "definitions" => {
-                let defs = value
-                    .as_object()
-                    .ok_or_else(|| malformed(path, keyword, "an object of schemas"))?;
-                for (name, subschema) in defs {
-                    check_at(
-                        subschema,
-                        root,
-                        &format!("{path}.{keyword}.{name}"),
-                        depth + 1,
-                        visited_refs,
-                    )?;
+                // Only the container shape is checked here. A def is
+                // shape-checked when a `$ref` actually reaches it
+                // (see the `$ref` arm), so an unused def carrying an
+                // unsupported keyword does not reject the whole
+                // schema — it constrains nothing.
+                if !value.is_object() {
+                    return Err(malformed(path, keyword, "an object of schemas"));
                 }
             }
             "$ref" => {
@@ -192,6 +242,7 @@ fn check_at(
                         &format!("{path} ($ref {reference})"),
                         depth + 1,
                         visited_refs,
+                        nodes_remaining,
                     )?;
                 }
             }
@@ -237,6 +288,7 @@ fn check_at(
                         &format!("{path}.{keyword}.{name}"),
                         depth + 1,
                         visited_refs,
+                        nodes_remaining,
                     )?;
                 }
             }
@@ -263,6 +315,7 @@ fn check_at(
                             &format!("{path}.{keyword}.{name}"),
                             depth + 1,
                             visited_refs,
+                            nodes_remaining,
                         )?;
                     }
                 }
@@ -281,6 +334,7 @@ fn check_at(
                     &format!("{path}.{keyword}"),
                     depth + 1,
                     visited_refs,
+                    nodes_remaining,
                 )?;
             }
             "items" => match value {
@@ -292,6 +346,7 @@ fn check_at(
                             &format!("{path}.items[{index}]"),
                             depth + 1,
                             visited_refs,
+                            nodes_remaining,
                         )?;
                     }
                 }
@@ -301,6 +356,7 @@ fn check_at(
                     &format!("{path}.items"),
                     depth + 1,
                     visited_refs,
+                    nodes_remaining,
                 )?,
             },
             "prefixItems" => {
@@ -314,6 +370,7 @@ fn check_at(
                         &format!("{path}.prefixItems[{index}]"),
                         depth + 1,
                         visited_refs,
+                        nodes_remaining,
                     )?;
                 }
             }
@@ -329,6 +386,7 @@ fn check_at(
                         &format!("{path}.{keyword}[{index}]"),
                         depth + 1,
                         visited_refs,
+                        nodes_remaining,
                     )?;
                 }
             }
@@ -490,7 +548,7 @@ fn validate_at(
     value: &Value,
     path: &str,
     depth: usize,
-    active: &mut Vec<(usize, usize)>,
+    ctx: &mut ValidateCtx,
 ) -> VResult {
     if depth > MAX_VALIDATE_DEPTH {
         return Err(VErr::Schema(format!(
@@ -507,14 +565,49 @@ fn validate_at(
         std::ptr::from_ref(schema) as usize,
         std::ptr::from_ref(value) as usize,
     );
-    if active.contains(&pair) {
+    if ctx.active.contains(&pair) {
         return Err(VErr::Schema(format!(
             "{path}: schema reference cycle (fail-closed)"
         )));
     }
-    active.push(pair);
-    let result = validate_inner(schema, root, value, path, depth, active);
-    active.pop();
+    // Memoized pair: composition over shared `$ref` targets reaches
+    // the same (schema, value) pair exponentially often; evaluate it
+    // once. Scalar values carry a fingerprint in the key because
+    // `propertyNames` validates synthetic strings whose allocation
+    // can be reused after drop; composite values always belong to
+    // the input tree, which outlives the validation, so pointer
+    // identity is exact for them. Only completed Ok/violation
+    // results are memoized — a schema defect (cycle, budget)
+    // propagates and is never cached as a branch outcome.
+    let memo_key = (
+        pair.0,
+        pair.1,
+        match value {
+            Value::Array(_) | Value::Object(_) => None,
+            scalar => Some(canonical_key(scalar)),
+        },
+    );
+    if let Some(cached) = ctx.memo.get(&memo_key) {
+        return cached.clone().map_err(violation);
+    }
+    if ctx.steps_remaining == 0 {
+        return Err(VErr::Schema(format!(
+            "{path}: schema validation budget of {MAX_VALIDATE_STEPS} steps exceeded (fail-closed)"
+        )));
+    }
+    ctx.steps_remaining -= 1;
+    ctx.active.push(pair);
+    let result = validate_inner(schema, root, value, path, depth, ctx);
+    ctx.active.pop();
+    match &result {
+        Ok(()) => {
+            ctx.memo.insert(memo_key, Ok(()));
+        }
+        Err(VErr::Violation(message)) => {
+            ctx.memo.insert(memo_key, Err(message.clone()));
+        }
+        Err(VErr::Schema(_)) => {}
+    }
     result
 }
 
@@ -550,9 +643,9 @@ fn branch_matches(
     value: &Value,
     path: &str,
     depth: usize,
-    active: &mut Vec<(usize, usize)>,
+    ctx: &mut ValidateCtx,
 ) -> Result<bool, VErr> {
-    match validate_at(schema, root, value, path, depth, active) {
+    match validate_at(schema, root, value, path, depth, ctx) {
         Ok(()) => Ok(true),
         Err(VErr::Violation(_)) => Ok(false),
         Err(defect @ VErr::Schema(_)) => Err(defect),
@@ -566,7 +659,7 @@ fn validate_inner(
     value: &Value,
     path: &str,
     depth: usize,
-    active: &mut Vec<(usize, usize)>,
+    ctx: &mut ValidateCtx,
 ) -> VResult {
     // Follow ref-only schemas iteratively, detecting a pure cycle
     // (a -> b -> a) by node identity within this frame.
@@ -608,7 +701,7 @@ fn validate_inner(
         // $ref with sibling constraints: both apply (Draft 2020-12).
         let target = resolve_ref(root, reference)
             .map_err(|reason| VErr::Schema(format!("{path}: {reason}")))?;
-        validate_at(target, root, value, path, depth + 1, active)?;
+        validate_at(target, root, value, path, depth + 1, ctx)?;
     }
     if let Some(constant) = map.get("const")
         && !json_equal(constant, value)
@@ -651,22 +744,22 @@ fn validate_inner(
         }
     }
     if let Some(items) = value.as_array() {
-        validate_array(map, root, items, path, depth, active)?;
+        validate_array(map, root, items, path, depth, ctx)?;
     }
     if let Some(object) = value.as_object() {
-        validate_object(map, root, value, object, path, depth, active)?;
+        validate_object(map, root, value, object, path, depth, ctx)?;
     }
 
     // Composition applies regardless of instance type.
     if let Some(branches) = map.get("allOf").and_then(Value::as_array) {
         for branch in branches {
-            validate_at(branch, root, value, path, depth + 1, active)?;
+            validate_at(branch, root, value, path, depth + 1, ctx)?;
         }
     }
     if let Some(branches) = map.get("anyOf").and_then(Value::as_array) {
         let mut matched = false;
         for branch in branches {
-            if branch_matches(branch, root, value, path, depth + 1, active)? {
+            if branch_matches(branch, root, value, path, depth + 1, ctx)? {
                 matched = true;
                 break;
             }
@@ -680,7 +773,7 @@ fn validate_inner(
     if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
         let mut matches = 0_usize;
         for branch in branches {
-            if branch_matches(branch, root, value, path, depth + 1, active)? {
+            if branch_matches(branch, root, value, path, depth + 1, ctx)? {
                 matches += 1;
             }
         }
@@ -691,17 +784,17 @@ fn validate_inner(
         }
     }
     if let Some(branch) = map.get("not")
-        && branch_matches(branch, root, value, path, depth + 1, active)?
+        && branch_matches(branch, root, value, path, depth + 1, ctx)?
     {
         return Err(violation(format!("{path}: matches forbidden 'not' schema")));
     }
     if let Some(condition) = map.get("if") {
-        if branch_matches(condition, root, value, path, depth + 1, active)? {
+        if branch_matches(condition, root, value, path, depth + 1, ctx)? {
             if let Some(then) = map.get("then") {
-                validate_at(then, root, value, path, depth + 1, active)?;
+                validate_at(then, root, value, path, depth + 1, ctx)?;
             }
         } else if let Some(otherwise) = map.get("else") {
-            validate_at(otherwise, root, value, path, depth + 1, active)?;
+            validate_at(otherwise, root, value, path, depth + 1, ctx)?;
         }
     }
     Ok(())
@@ -728,20 +821,25 @@ fn type_matches(kind: &str, value: &Value) -> bool {
 }
 
 fn validate_number(map: &Map<String, Value>, number: &Number, path: &str) -> VResult {
-    // (bound keyword, exclusive keyword, is-minimum)
+    // Every declared bound applies: a numeric `exclusiveMinimum`
+    // does not replace `minimum` (Draft 2020-12 treats them as
+    // independent keywords), and the legacy boolean form makes its
+    // inclusive bound strict. `{minimum: 10, exclusiveMinimum: 5}`
+    // therefore rejects 7.
     for (bound_key, exclusive_key, is_minimum) in [
         ("minimum", "exclusiveMinimum", true),
         ("maximum", "exclusiveMaximum", false),
     ] {
         let exclusive = map.get(exclusive_key);
-        // Numeric exclusive bound replaces the inclusive one; boolean
-        // exclusive modifies it (legacy form, shape-checked earlier).
-        let (bound, strict) = match exclusive {
-            Some(Value::Number(bound)) => (Some(bound), true),
-            Some(Value::Bool(strict)) => (map.get(bound_key).and_then(Value::as_number), *strict),
-            _ => (map.get(bound_key).and_then(Value::as_number), false),
-        };
-        if let Some(bound) = bound {
+        let boolean_strict = matches!(exclusive, Some(Value::Bool(true)));
+        let mut checks: Vec<(&Number, bool)> = Vec::new();
+        if let Some(bound) = map.get(bound_key).and_then(Value::as_number) {
+            checks.push((bound, boolean_strict));
+        }
+        if let Some(Value::Number(bound)) = exclusive {
+            checks.push((bound, true));
+        }
+        for (bound, strict) in checks {
             let ordering = cmp_number(number, bound);
             let violated = if is_minimum {
                 ordering == Ordering::Less || (strict && ordering == Ordering::Equal)
@@ -773,7 +871,7 @@ fn validate_array(
     items: &[Value],
     path: &str,
     depth: usize,
-    active: &mut Vec<(usize, usize)>,
+    ctx: &mut ValidateCtx,
 ) -> VResult {
     let length = u64::try_from(items.len()).unwrap_or(u64::MAX);
     if let Some(min) = map.get("minItems").and_then(Value::as_u64)
@@ -804,7 +902,7 @@ fn validate_array(
                     item,
                     &format!("{path}[{index}]"),
                     depth + 1,
-                    active,
+                    ctx,
                 )?;
             }
         }
@@ -821,7 +919,7 @@ fn validate_array(
                         item,
                         &format!("{path}[{index}]"),
                         depth + 1,
-                        active,
+                        ctx,
                     )?;
                 }
             }
@@ -833,7 +931,7 @@ fn validate_array(
                         item,
                         &format!("{path}[{index}]"),
                         depth + 1,
-                        active,
+                        ctx,
                     )?;
                 }
             }
@@ -849,7 +947,7 @@ fn validate_array(
                     item,
                     &format!("{path}[{index}]"),
                     depth + 1,
-                    active,
+                    ctx,
                 )?;
             }
         }
@@ -858,7 +956,7 @@ fn validate_array(
     if let Some(contains) = map.get("contains") {
         let mut matches = 0_usize;
         for item in items {
-            if branch_matches(contains, root, item, path, depth + 1, active)? {
+            if branch_matches(contains, root, item, path, depth + 1, ctx)? {
                 matches += 1;
             }
         }
@@ -888,7 +986,7 @@ fn validate_object(
     object: &Map<String, Value>,
     path: &str,
     depth: usize,
-    active: &mut Vec<(usize, usize)>,
+    ctx: &mut ValidateCtx,
 ) -> VResult {
     let length = u64::try_from(object.len()).unwrap_or(u64::MAX);
     if let Some(min) = map.get("minProperties").and_then(Value::as_u64)
@@ -920,7 +1018,7 @@ fn validate_object(
                     child,
                     &format!("{path}.{key}"),
                     depth + 1,
-                    active,
+                    ctx,
                 )?;
             }
         }
@@ -946,7 +1044,7 @@ fn validate_object(
                         child,
                         &format!("{path}.{key}"),
                         depth + 1,
-                        active,
+                        ctx,
                     )?;
                 }
             }
@@ -960,7 +1058,7 @@ fn validate_object(
                 &Value::String(key.clone()),
                 &format!("{path}.{key}"),
                 depth + 1,
-                active,
+                ctx,
             )
             .map_err(|error| match error {
                 VErr::Violation(reason) => {
@@ -988,7 +1086,7 @@ fn validate_object(
     if let Some(deps) = map.get("dependentSchemas").and_then(Value::as_object) {
         for (key, subschema) in deps {
             if object.contains_key(key) {
-                validate_at(subschema, root, value, path, depth + 1, active)?;
+                validate_at(subschema, root, value, path, depth + 1, ctx)?;
             }
         }
     }
@@ -1008,7 +1106,7 @@ fn validate_object(
                     }
                 }
                 subschema => {
-                    validate_at(subschema, root, value, path, depth + 1, active)?;
+                    validate_at(subschema, root, value, path, depth + 1, ctx)?;
                 }
             }
         }
@@ -1517,5 +1615,107 @@ mod tests {
         });
         assert!(validate(&schema, &json!({"text": "hi"})).is_ok());
         assert!(validate(&schema, &json!({"text": 1})).is_err());
+    }
+    #[test]
+    fn schema_minimum_and_numeric_exclusive_minimum_both_apply() {
+        // Draft 2020-12: the two keywords are independent; the
+        // numeric exclusive bound must not replace the inclusive one.
+        let schema = json!({"minimum": 10, "exclusiveMinimum": 5});
+        assert!(
+            validate(&schema, &json!(7)).is_err(),
+            "7 is below minimum 10"
+        );
+        assert!(validate(&schema, &json!(10)).is_ok());
+        let schema = json!({"maximum": 10, "exclusiveMaximum": 20});
+        assert!(
+            validate(&schema, &json!(15)).is_err(),
+            "15 is above maximum 10"
+        );
+        assert!(validate(&schema, &json!(10)).is_ok());
+        // And the stricter exclusive bound still bites on its own.
+        let schema = json!({"minimum": 5, "exclusiveMinimum": 10});
+        assert!(validate(&schema, &json!(10)).is_err());
+        assert!(validate(&schema, &json!(11)).is_ok());
+        let schema = json!({"maximum": 20, "exclusiveMaximum": 10});
+        assert!(validate(&schema, &json!(10)).is_err());
+        assert!(validate(&schema, &json!(9)).is_ok());
+    }
+
+    #[test]
+    fn schema_unused_defs_do_not_reject_whole_schema() {
+        // An unused def constrains nothing, even with an unsupported
+        // keyword inside; a used one still fails closed.
+        let schema = json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "$defs": {"unused": {"type": "string", "pattern": "^x$"}}
+        });
+        assert!(validate(&schema, &json!({"text": "hi"})).is_ok());
+        let used = json!({
+            "$ref": "#/$defs/used",
+            "$defs": {"used": {"type": "string", "pattern": "^x$"}}
+        });
+        assert!(validate(&used, &json!("xyz")).is_err());
+    }
+
+    #[test]
+    fn schema_exponential_ref_chain_is_memoized_not_hanging() {
+        // d_i = oneOf[$ref d_{i-1}, $ref d_{i-1}]: naive evaluation
+        // is 2^40 branch evaluations; memoization makes it linear
+        // and the answer is still exact.
+        let mut defs = serde_json::Map::new();
+        defs.insert("d0".to_owned(), json!({"const": "x"}));
+        for i in 1..=40 {
+            let prev = format!("#/$defs/d{}", i - 1);
+            defs.insert(
+                format!("d{i}"),
+                json!({"oneOf": [{"$ref": prev}, {"$ref": prev}]}),
+            );
+        }
+        let schema = json!({"$ref": "#/$defs/d40", "$defs": defs});
+        let started = std::time::Instant::now();
+        assert!(validate(&schema, &json!("y")).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "memoized chain must finish fast, took {:?}",
+            started.elapsed()
+        );
+        // anyOf form of the same chain accepts the matching value.
+        let mut defs = serde_json::Map::new();
+        defs.insert("d0".to_owned(), json!({"const": "x"}));
+        for i in 1..=40 {
+            let prev = format!("#/$defs/d{}", i - 1);
+            defs.insert(
+                format!("d{i}"),
+                json!({"anyOf": [{"$ref": prev}, {"$ref": prev}]}),
+            );
+        }
+        let schema = json!({"$ref": "#/$defs/d40", "$defs": defs});
+        assert!(validate(&schema, &json!("x")).is_ok());
+        assert!(validate(&schema, &json!("y")).is_err());
+    }
+
+    #[test]
+    fn schema_validation_step_budget_fails_closed_not_hanging() {
+        // A flat anyOf wider than the step budget is refused with a
+        // clear budget error instead of being evaluated to the end.
+        let branches: Vec<serde_json::Value> = (0..=100_000).map(|i| json!({"const": i})).collect();
+        let schema = json!({"anyOf": branches});
+        let error = validate(&schema, &json!(-1)).expect_err("budget must fail closed");
+        assert!(error.contains("budget"), "{error}");
+    }
+
+    #[test]
+    fn schema_property_names_memo_does_not_cross_contaminate() {
+        // propertyNames validates synthetic key strings; results for
+        // one object must not leak into the next via reused
+        // allocations.
+        let schema = json!({
+            "type": "array",
+            "items": {"type": "object", "propertyNames": {"maxLength": 2}}
+        });
+        assert!(validate(&schema, &json!([{"ab": 1}, {"abc": 1}])).is_err());
+        assert!(validate(&schema, &json!([{"abc": 1}, {"ab": 1}])).is_err());
+        assert!(validate(&schema, &json!([{"ab": 1}, {"cd": 1}])).is_ok());
     }
 }

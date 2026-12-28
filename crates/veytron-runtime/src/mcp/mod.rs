@@ -461,6 +461,14 @@ pub enum McpEvent {
     },
     /// Elicitation asking for credentials was refused.
     ElicitationCredentialRefused,
+    /// A tool whose schema the validator does not enforce was
+    /// dropped at discovery; the rest of the server stays usable.
+    ToolSchemaRejected {
+        /// Dropped tool name (untrusted display data).
+        tool_name: String,
+        /// Why its schema was refused.
+        detail: String,
+    },
     /// Refresh after `list_changed` failed; provider offers removed.
     RefreshFailed {
         /// Masked failure detail.
@@ -550,7 +558,8 @@ pub fn descriptor_hash(parts: &Value) -> String {
 /// Fail closed at discovery: a schema using keywords the runtime
 /// validator does not enforce (pattern, format, external $ref, ...)
 /// is refused here instead of being registered and silently
-/// under-validated at invocation.
+/// under-validated at invocation. The caller drops only that tool
+/// (with a warning), not the whole server.
 fn check_tool_schemas(
     name: &str,
     input_schema: &Value,
@@ -571,6 +580,24 @@ fn check_tool_schemas(
         })?;
     }
     Ok(())
+}
+
+/// Why a tool's schema cannot be registered, if it cannot: too
+/// deep, or keywords the validator does not enforce. `None` means
+/// the tool may be registered.
+fn tool_schema_defect(
+    name: &str,
+    input_schema: &Value,
+    output_schema: Option<&Value>,
+) -> Option<String> {
+    if json_depth(input_schema) > MAX_SCHEMA_DEPTH
+        || output_schema.is_some_and(|schema| json_depth(schema) > MAX_SCHEMA_DEPTH)
+    {
+        return Some(format!("schema exceeds depth {MAX_SCHEMA_DEPTH}"));
+    }
+    check_tool_schemas(name, input_schema, output_schema)
+        .err()
+        .map(|error| error.detail)
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -1286,6 +1313,32 @@ impl McpSession {
         }
     }
 
+    /// Records the warning for a tool dropped at discovery over an
+    /// unsupported schema: audit entry plus a session event. The
+    /// dropped tool is never registered, so it can never be invoked
+    /// under-validated; the rest of the server stays usable.
+    fn record_tool_schema_rejected(&self, name: &str, detail: &str) {
+        let detail = truncate_chars(detail, 500);
+        self.audit(
+            "mcp_tool_schema_rejected",
+            &json!({
+                "server_id": self.server_id(),
+                "tool_name": name,
+                "detail": detail,
+            }),
+        );
+        if let Ok(mut events) = self.inner.handler_events.lock() {
+            events.push(McpEvent::ToolSchemaRejected {
+                tool_name: name.to_owned(),
+                detail,
+            });
+            let excess = events.len().saturating_sub(1000);
+            if excess > 0 {
+                events.drain(..excess);
+            }
+        }
+    }
+
     async fn discover(&self) -> Result<(usize, usize), McpError> {
         let (tools, resources) = self.list_all().await?;
         let counts = (tools.len(), resources.len());
@@ -1646,17 +1699,10 @@ impl McpSession {
                 .output_schema
                 .as_ref()
                 .map(|schema| Value::Object(schema.as_ref().clone()));
-            if json_depth(&input_schema) > MAX_SCHEMA_DEPTH
-                || output_schema
-                    .as_ref()
-                    .is_some_and(|schema| json_depth(schema) > MAX_SCHEMA_DEPTH)
-            {
-                return Err(McpError::new(
-                    ErrorKind::InvalidOutput,
-                    format!("tool {name} schema exceeds depth {MAX_SCHEMA_DEPTH}"),
-                ));
+            if let Some(detail) = tool_schema_defect(&name, &input_schema, output_schema.as_ref()) {
+                self.record_tool_schema_rejected(&name, &detail);
+                continue;
             }
-            check_tool_schemas(&name, &input_schema, output_schema.as_ref())?;
             let annotations = serde_json::to_value(&tool.annotations).unwrap_or(Value::Null);
             let metadata = serde_json::to_value(&tool.meta).unwrap_or(Value::Null);
             let hash = descriptor_hash(&json!({

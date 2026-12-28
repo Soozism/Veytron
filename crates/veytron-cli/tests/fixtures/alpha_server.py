@@ -19,7 +19,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--protocol", default=None, help="force negotiated version")
 parser.add_argument("--data-dir", default="/tmp")
 parser.add_argument("--variant", default="normal",
-                    choices=["normal", "many-tools", "long-name", "deep-schema"])
+                    choices=["normal", "many-tools", "long-name", "deep-schema", "bad-schema-tool"])
 args = parser.parse_args()
 
 write_lock = threading.Lock()
@@ -69,6 +69,24 @@ def tools():
     if args.variant == "long-name":
         return [{"name": "x" * 200, "description": "long",
                  "inputSchema": {"type": "object", "properties": {}}}]
+    if args.variant == "bad-schema-tool":
+        return [
+            {"name": "echo", "description": "Echo text back",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string"}},
+                             "required": ["text"], "additionalProperties": False}},
+            {"name": "pattern_tool", "description": "Unsupported schema",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string",
+                                                     "pattern": "^[a-z]+$"}},
+                             "additionalProperties": False}},
+            {"name": "unused_defs_tool", "description": "Unused defs only",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string"}},
+                             "additionalProperties": False,
+                             "$defs": {"unused": {"type": "string",
+                                                  "pattern": "^x$"}}}},
+        ]
     if args.variant == "deep-schema":
         schema = {"type": "string"}
         for _ in range(20):

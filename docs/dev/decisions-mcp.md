@@ -96,8 +96,15 @@
   `pattern`, `format`, `patternProperties`, `unevaluated*`, external
   or dynamic references, content keywords, any unknown keyword — and
   malformed keyword values or non-object/non-boolean schemas are
-  refused explicitly at MCP discovery, at workflow registration, and
-  again before dispatch at invocation, never silently ignored. No
+  refused explicitly at workflow registration and again before
+  dispatch at invocation, never silently ignored. At MCP discovery
+  only the offending tool is dropped (audit warning
+  `mcp_tool_schema_rejected` plus a `ToolSchemaRejected` event);
+  the rest of the server stays usable. Unused `$defs` entries
+  constrain nothing and do not reject a schema. Validation work is
+  bounded: composition over shared `$ref` targets is memoized per
+  (schema, value) pair and a step budget fails closed instead of
+  hanging on exponential schemas. No
   JSON Schema library was added: the enforced subset covers the
   schemas built-ins, manifests and typical MCP tools declare, and a
   full validator would still need a policy for `pattern`/`format`
