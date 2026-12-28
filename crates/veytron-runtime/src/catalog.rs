@@ -267,9 +267,18 @@ pub fn resolve(
             )
         })
         .collect();
+    // Policy-aware: an allowed offer always beats an ask offer,
+    // whatever the score; the resolver never picks the looser path
+    // when a stricter one is available (#88).
+    let decision_rank = |decision: Decision| match decision {
+        Decision::Allow => 0,
+        Decision::Ask => 1,
+        Decision::Deny => 2,
+    };
     scored.sort_by(|a, b| {
-        b.0.score
-            .cmp(&a.0.score)
+        decision_rank(a.2)
+            .cmp(&decision_rank(b.2))
+            .then_with(|| b.0.score.cmp(&a.0.score))
             .then_with(|| a.0.provider_id.cmp(&b.0.provider_id))
     });
     let candidates: Vec<CandidateScore> = scored.iter().map(|(c, _, _)| c.clone()).collect();

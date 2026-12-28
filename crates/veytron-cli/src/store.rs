@@ -988,6 +988,62 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Ensures a schedule-trigger internal allow for an external
+    /// capability, widening a live manual-only allow to also cover
+    /// `Schedule`. Called only from schedule creation, which is
+    /// confirm + OS re-authentication gated: the user explicitly
+    /// authorizes unattended execution. A user `ask`/`deny` is
+    /// never overwritten.
+    ///
+    /// # Errors
+    /// [`StoreError::PolicyRuleConflict`] on a user `ask`/`deny`;
+    /// [`StoreError`] on write failure.
+    pub fn ensure_internal_schedule_allow(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+        now_unix_ms: i64,
+    ) -> Result<InternalGrant, StoreError> {
+        let existing = self.policy_rule(capability_id, principal)?;
+        if let Some(rule) = &existing {
+            if rule.decision != Decision::Allow {
+                return Err(conflict_error(rule));
+            }
+            if !rule.is_expired(now_unix_ms) {
+                let covers = rule
+                    .triggers
+                    .as_ref()
+                    .is_none_or(|triggers| triggers.contains(&TriggerSource::Schedule));
+                if covers {
+                    return Ok(InternalGrant::KeptExisting);
+                }
+                let mut widened = rule.clone();
+                let mut triggers = widened.triggers.take().unwrap_or_default();
+                triggers.push(TriggerSource::Schedule);
+                widened.triggers = Some(triggers);
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                upsert_policy_rule_tx(&tx, &widened)?;
+                tx.commit()?;
+                return Ok(InternalGrant::Created);
+            }
+        }
+        let mut rule = PolicyRule::expiring_allow(
+            capability_id.clone(),
+            principal,
+            now_unix_ms,
+            MAX_NON_MANUAL_ALLOW_MS,
+        );
+        rule.triggers = Some(vec![TriggerSource::Manual, TriggerSource::Schedule]);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        upsert_policy_rule_tx(&tx, &rule)?;
+        tx.commit()?;
+        Ok(InternalGrant::Created)
+    }
+
     /// [`Store::ensure_internal_manual_allow`] plus its audit record
     /// in the same transaction: an audit failure rolls the grant
     /// back, so no unaudited grant is left behind.

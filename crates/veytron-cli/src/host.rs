@@ -1342,8 +1342,26 @@ fn restrict_and_report(
     }
 }
 
+/// Handler for provider-initiated `capability_request` messages
+/// (external agents calling capabilities from inside `agent.run`).
+/// The payload is `{capability_id, input}`; the returned value is
+/// sent back as `capability_result` payload, errors as
+/// `{error: {kind, message}}`. Routing through policy/executor is
+/// the handler's job; the host only transports.
+pub type CapabilityRequestHandler = Arc<
+    dyn Fn(
+            serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<serde_json::Value, (String, String)>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 /// Launch specification for one provider instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderSpec {
     /// Registered provider id; the handshake must confirm it.
     pub provider_id: String,
@@ -1360,6 +1378,9 @@ pub struct ProviderSpec {
     /// Grace period after the shutdown message before the process
     /// tree is killed.
     pub shutdown_drain: Duration,
+    /// Capability-request handler (external agents); `None`
+    /// refuses provider-initiated capability requests.
+    pub capability_handler: Option<CapabilityRequestHandler>,
 }
 
 impl ProviderSpec {
@@ -1380,6 +1401,7 @@ impl ProviderSpec {
             proxy_url: None,
             handshake_timeout: Duration::from_secs(10),
             shutdown_drain: Duration::from_secs(10),
+            capability_handler: None,
         }
     }
 }
@@ -1401,7 +1423,7 @@ type PendingMap = Arc<Mutex<HashMap<Uuid, oneshot::Sender<Result<Envelope, Strin
 pub struct ProviderHost {
     provider_id: String,
     pid: u32,
-    stdin: tokio::sync::Mutex<tokio::process::ChildStdin>,
+    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pending: PendingMap,
     aliases: Arc<Mutex<HashMap<Uuid, Uuid>>>,
     stderr: Arc<Mutex<StderrState>>,
@@ -1458,18 +1480,21 @@ impl ProviderHost {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let aliases: Arc<Mutex<HashMap<Uuid, Uuid>>> = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
         tokio::spawn(read_stdout(
             stdout,
             Arc::clone(&pending),
             Arc::clone(&aliases),
             Arc::clone(&alive),
             pid,
+            spec.capability_handler.clone(),
+            Arc::clone(&stdin),
         ));
 
         let mut host = Self {
             provider_id: spec.provider_id.clone(),
             pid,
-            stdin: tokio::sync::Mutex::new(stdin),
+            stdin,
             pending,
             aliases,
             stderr,
@@ -1957,6 +1982,8 @@ async fn read_stdout(
     aliases: Arc<Mutex<HashMap<Uuid, Uuid>>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
     pid: u32,
+    capability_handler: Option<CapabilityRequestHandler>,
+    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
 ) {
     let mut decoder = FrameDecoder::new();
     let mut chunk = [0u8; 8192];
@@ -1967,7 +1994,17 @@ async fn read_stdout(
                 Ok(frames) => {
                     for frame in frames {
                         match serde_json::from_value::<Envelope>(frame) {
-                            Ok(envelope) => dispatch(envelope, &pending, &aliases),
+                            Ok(envelope) => {
+                                if envelope.message_type == MessageType::CapabilityRequest {
+                                    let handler = capability_handler.clone();
+                                    let stdin = Arc::clone(&stdin);
+                                    tokio::spawn(async move {
+                                        answer_capability_request(envelope, handler, stdin).await;
+                                    });
+                                } else {
+                                    dispatch(envelope, &pending, &aliases);
+                                }
+                            }
                             Err(error) => {
                                 kill_process_tree(pid, true);
                                 break 'read format!("provider sent an invalid envelope: {error}");
@@ -1988,6 +2025,43 @@ async fn read_stdout(
         for (_, sender) in pending.drain() {
             let _ = sender.send(Err(failure.clone()));
         }
+    }
+}
+
+/// Answers one provider-initiated capability request through the
+/// registered handler (or refuses when none is registered).
+async fn answer_capability_request(
+    request: Envelope,
+    handler: Option<CapabilityRequestHandler>,
+    stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
+) {
+    let payload = match handler {
+        Some(handler) => match handler(request.payload.clone()).await {
+            Ok(output) => serde_json::json!({ "output": output }),
+            Err((kind, message)) => {
+                serde_json::json!({ "error": { "kind": kind, "message": message } })
+            }
+        },
+        None => serde_json::json!({
+            "error": {
+                "kind": "policy_denied",
+                "message": "capability requests are not accepted from this provider"
+            }
+        }),
+    };
+    let mut reply = Envelope::new(
+        MessageType::CapabilityResult,
+        request.correlation_id.clone(),
+        payload,
+    );
+    reply.request_id = request.request_id;
+    reply.in_reply_to = Some(request.message_id);
+    if let Ok(value) = serde_json::to_value(&reply)
+        && let Ok(frame) = encode_frame(&value)
+    {
+        let mut guard = stdin.lock().await;
+        let _ = guard.write_all(&frame).await;
+        let _ = guard.flush().await;
     }
 }
 

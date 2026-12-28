@@ -241,6 +241,7 @@ impl Setup {
                     },
                     locality_pin: LocalityPin::Any,
                     enabled: true,
+                    entrypoint: None,
                 },
                 true,
                 true,

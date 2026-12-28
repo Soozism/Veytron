@@ -895,10 +895,31 @@ impl Automation {
             schedule.state = ScheduleState::Enabled;
         }
         {
-            let guard = self
+            let mut guard = self
                 .store
                 .lock()
                 .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+            // A main-agent schedule is explicit unattended
+            // authority (confirm + reauth above): widen the
+            // internal llm.chat/agent.run grants to the Schedule
+            // trigger so nested calls evaluate honestly as
+            // scheduled instead of resetting to manual (#88). A
+            // user ask/deny still blocks creation.
+            if matches!(schedule.target, ScheduleTarget::MainAgent { .. }) {
+                for (capability, principal) in [
+                    ("llm.chat", PrincipalKind::Agent),
+                    ("agent.run", PrincipalKind::Agent),
+                    ("agent.run", PrincipalKind::User),
+                ] {
+                    let capability_id = CapabilityId::parse(capability)
+                        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+                    guard.ensure_internal_schedule_allow(
+                        &capability_id,
+                        principal,
+                        now_unix_ms(),
+                    )?;
+                }
+            }
             guard.upsert_schedule(&schedule)?;
         }
         self.audit(
