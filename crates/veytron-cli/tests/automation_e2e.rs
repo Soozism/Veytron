@@ -111,7 +111,7 @@ async fn daily_report_runs_unattended_on_consecutive_days() {
     let dir = temp_dir("daily");
     let reports = dir.join("reports");
     std::fs::create_dir_all(&reports).unwrap();
-    let automation = open_automation(&dir);
+    let mut automation = open_automation(&dir);
     seed_sessions(&automation, "2026-12-26"); // Saturday
     seed_sessions(&automation, "2026-12-27"); // Sunday
     let definition = daily_report_definition(&reports.to_string_lossy(), "Asia/Tehran", None);
@@ -175,7 +175,7 @@ async fn missed_run_once_catches_up_exactly_once_after_sleep() {
     let dir = temp_dir("missed");
     let reports = dir.join("reports");
     std::fs::create_dir_all(&reports).unwrap();
-    let automation = open_automation(&dir);
+    let mut automation = open_automation(&dir);
     seed_sessions(&automation, "2026-12-28");
     automation
         .register_workflow(
@@ -223,7 +223,7 @@ async fn scope_deviation_denied_unattended_and_writes_nothing() {
     let dir = temp_dir("deviation");
     let reports = dir.join("reports");
     std::fs::create_dir_all(&reports).unwrap();
-    let automation = open_automation(&dir);
+    let mut automation = open_automation(&dir);
     automation
         .register_workflow(
             daily_report_definition(&reports.to_string_lossy(), "Asia/Tehran", None),
@@ -351,7 +351,7 @@ async fn daily_report_with_mcp_step_through_policy() {
 #[tokio::test]
 async fn main_agent_target_queues_or_fails_without_touching_deterministic() {
     let dir = temp_dir("agent-target");
-    let automation = open_automation(&dir);
+    let mut automation = open_automation(&dir);
     let budget = AgentBudget {
         max_tokens: 1000,
         max_cost_micros: 1000,
@@ -444,7 +444,7 @@ async fn authored_draft_cannot_schedule_until_approved_then_runs() {
     let dir = temp_dir("authoring");
     let reports = dir.join("reports");
     std::fs::create_dir_all(&reports).unwrap();
-    let automation = open_automation(&dir);
+    let mut automation = open_automation(&dir);
     seed_sessions(&automation, "2026-12-26");
     let definition = daily_report_definition(&reports.to_string_lossy(), "Asia/Tehran", None);
     let chat = Arc::new(ScriptedChat {
@@ -554,8 +554,8 @@ async fn restart_resumes_incomplete_run_without_repeating_steps() {
         }
     }
     // Fresh service instance = daemon restart.
-    let restarted = open_automation(&dir);
-    let resumed = restarted.resume_incomplete().await;
+    let mut restarted = open_automation(&dir);
+    let resumed = restarted.resume_incomplete().await.resumed;
     assert_eq!(resumed, 1);
     let markdown = std::fs::read_to_string(reports.join("2026-12-26.md")).expect("report");
     assert_eq!(markdown, "# resumed\n");
@@ -594,7 +594,7 @@ async fn registration_creates_no_path_grant_and_file_step_fails_closed() {
     let dir = temp_dir("no-auto-grant");
     let reports = dir.join("reports");
     std::fs::create_dir_all(&reports).unwrap();
-    let automation = open_automation(&dir);
+    let mut automation = open_automation(&dir);
     seed_sessions(&automation, "2026-12-26");
     automation
         .register_workflow(

@@ -102,6 +102,12 @@ pub struct DaemonStatus {
     pub recovered_unknown: usize,
     /// Daemon start time, unix milliseconds.
     pub started_at_unix_ms: Option<i64>,
+    /// Most recent scheduler failure (refresh, tick, resume or
+    /// startup), with sanitized message. Historical: it stays
+    /// until a newer failure replaces it, so `status`/`doctor`
+    /// never hide that the scheduler failed.
+    #[serde(default)]
+    pub scheduler_last_error: Option<crate::automation::SchedulerFailure>,
 }
 
 fn read_pid(path: &Path) -> Option<u32> {
@@ -127,6 +133,126 @@ fn process_alive(pid: u32) -> bool {
         let _ = pid;
         false
     }
+}
+
+/// Publishes the status snapshot the running daemon reports.
+fn publish_status(paths: &DaemonPaths, status: &DaemonStatus) {
+    if let Err(error) = std::fs::write(
+        paths.status_file(),
+        serde_json::to_string(status).unwrap_or_default(),
+    ) {
+        tracing::error!(
+            error = %crate::terminal::sanitize_bounded(&error.to_string(), 1024),
+            "publishing daemon status failed"
+        );
+    }
+}
+
+/// Records a scheduler failure in the published status so
+/// `veytron status`/`doctor` show it while the daemon runs. The
+/// audit record (written by the automation service, or by the
+/// daemon for startup failures) keeps it visible after shutdown.
+fn note_scheduler_failure(
+    paths: &DaemonPaths,
+    status: &mut DaemonStatus,
+    failure: crate::automation::SchedulerFailure,
+) {
+    tracing::error!(error = %failure.message, "scheduler failure");
+    status.scheduler_last_error = Some(failure);
+    publish_status(paths, status);
+}
+
+/// Audits a scheduler failure the automation service could not
+/// record itself (it failed to open at all).
+fn audit_scheduler_failure(store: &mut Store, failure: &crate::automation::SchedulerFailure) {
+    let detail = serde_json::json!({
+        "at_unix_ms": failure.at_unix_ms,
+        "phase": "startup",
+        "message": failure.message,
+    });
+    if let Err(error) = store.append_audit(
+        crate::automation::SCHEDULER_FAILURE_AUDIT_KIND,
+        "scheduler",
+        &detail.to_string(),
+    ) {
+        tracing::error!(
+            error = %crate::terminal::sanitize_bounded(&error.to_string(), 1024),
+            "auditing scheduler failure failed"
+        );
+    }
+}
+
+/// Opens the automation service for the daemon, mapping failure to
+/// a publishable scheduler failure instead of a log line.
+fn open_automation(
+    paths: &DaemonPaths,
+) -> Result<crate::automation::Automation, crate::automation::SchedulerFailure> {
+    crate::automation::Automation::open(
+        &paths.db(),
+        None,
+        std::sync::Arc::new(veytron_runtime::DenyApprover),
+    )
+    .map_err(|error| {
+        crate::automation::SchedulerFailure::new(
+            now_unix_ms(),
+            "startup",
+            &format!("automation unavailable; scheduler not running: {error}"),
+        )
+    })
+}
+
+/// Startup recovery once the automation service is open: resume
+/// incomplete runs, reconcile claimed occurrences, then catch up
+/// missed occurrences from downtime right away. Each failure is
+/// published in the daemon status (and audited by the service).
+async fn startup_scheduler(
+    paths: &DaemonPaths,
+    status: &mut DaemonStatus,
+    automation: &mut crate::automation::Automation,
+) {
+    let resume = automation.resume_incomplete().await;
+    if resume.resumed > 0 {
+        tracing::info!(resumed = resume.resumed, "resumed incomplete workflow runs");
+    }
+    if let Some(failure) = resume.error {
+        note_scheduler_failure(paths, status, failure);
+    }
+    let reconcile = automation.reconcile_occurrences();
+    if let Some(failure) = reconcile.error {
+        note_scheduler_failure(paths, status, failure);
+    }
+    let report = automation.tick(now_unix_ms()).await;
+    if let Some(failure) = report.error {
+        note_scheduler_failure(paths, status, failure);
+    }
+}
+
+/// Opens the automation service and runs startup recovery, or
+/// publishes and audits the failure. Used at daemon startup and
+/// when retrying a scheduler that never opened, so fixing the
+/// cause recovers without a daemon restart. An identical repeated
+/// failure is audited once; it stays published meanwhile.
+async fn open_scheduler(
+    paths: &DaemonPaths,
+    status: &mut DaemonStatus,
+    store: &mut Store,
+    last_startup_failure: &mut Option<String>,
+) -> Result<crate::automation::Automation, crate::automation::SchedulerFailure> {
+    let mut automation = open_automation(paths);
+    match &mut automation {
+        Ok(automation) => {
+            *last_startup_failure = None;
+            startup_scheduler(paths, status, automation).await;
+        }
+        Err(failure) => {
+            if last_startup_failure.as_deref() != Some(failure.message.as_str()) {
+                audit_scheduler_failure(store, failure);
+                *last_startup_failure = Some(failure.message.clone());
+            }
+            note_scheduler_failure(paths, status, failure.clone());
+        }
+    }
+    automation
 }
 
 /// Runs the daemon in the foreground until a stop file appears or
@@ -176,17 +302,15 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     crate::ipc::write_token_file(&paths.session_token_file(), &token)?;
     let ipc_listener = crate::ipc::bind(paths, token)?;
     let ipc_task = tokio::spawn(ipc_listener.serve());
-    let status = DaemonStatus {
+    let mut status = DaemonStatus {
         running: true,
         pid: Some(std::process::id()),
         schema_version: store.schema_version()?,
         recovered_unknown,
         started_at_unix_ms: Some(started_at),
+        scheduler_last_error: None,
     };
-    std::fs::write(
-        paths.status_file(),
-        serde_json::to_string(&status).unwrap_or_default(),
-    )?;
+    publish_status(paths, &status);
     tracing::info!(
         pid = std::process::id(),
         recovered_unknown,
@@ -197,29 +321,13 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     // when the next occurrence is due, on a 30 s clock-check wake, or
     // immediately when a wall/monotonic jump shows sleep/wake. Idle
     // CPU budget: no polling loop beyond the stop-file check.
-    let automation = match crate::automation::Automation::open(
-        &paths.db(),
-        None,
-        std::sync::Arc::new(veytron_runtime::DenyApprover),
-    ) {
-        Ok(automation) => Some(automation),
-        Err(error) => {
-            tracing::error!(
-                error = %crate::terminal::sanitize_text(&error.to_string()),
-                "automation unavailable; scheduler not running"
-            );
-            None
-        }
-    };
-    if let Some(automation) = &automation {
-        let resumed = automation.resume_incomplete().await;
-        if resumed > 0 {
-            tracing::info!(resumed, "resumed incomplete workflow runs");
-        }
-        let _ = automation.reconcile_occurrences();
-        // Catch up missed occurrences from downtime right away.
-        automation.tick(now_unix_ms()).await;
-    }
+    // Every tick refreshes registry/policy from the store first, so
+    // policy changes and agent removals apply without a restart;
+    // every scheduler failure is published in the status and
+    // audited, never swallowed.
+    let mut last_startup_failure: Option<String> = None;
+    let mut automation =
+        open_scheduler(paths, &mut status, &mut store, &mut last_startup_failure).await;
     let mono_start = std::time::Instant::now();
     let mut last_wall_ms = now_unix_ms();
     let mut last_mono_ms = 0_i64;
@@ -230,23 +338,42 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
                 if paths.stop_file().exists() {
                     break;
                 }
-                if let Some(automation) = &automation {
-                    let wall_ms = now_unix_ms();
-                    let mono_ms = i64::try_from(mono_start.elapsed().as_millis()).unwrap_or(i64::MAX);
-                    let jumped = veytron_runtime::clock_jump_ms(
-                        last_wall_ms, last_mono_ms, wall_ms, mono_ms, 2_000,
-                    );
-                    last_wall_ms = wall_ms;
-                    last_mono_ms = mono_ms;
-                    let due = automation
-                        .next_wake_ms()
-                        .is_some_and(|next| next <= wall_ms);
-                    if jumped.is_some() || due || last_tick.elapsed() >= Duration::from_secs(30) {
-                        if let Some(jump) = jumped {
-                            tracing::info!(jump_ms = jump, "clock jump detected; applying missed-run policies");
+                let wall_ms = now_unix_ms();
+                let mono_ms = i64::try_from(mono_start.elapsed().as_millis()).unwrap_or(i64::MAX);
+                let jumped = veytron_runtime::clock_jump_ms(
+                    last_wall_ms, last_mono_ms, wall_ms, mono_ms, 2_000,
+                );
+                last_wall_ms = wall_ms;
+                last_mono_ms = mono_ms;
+                match &mut automation {
+                    Ok(automation) => {
+                        let due = automation
+                            .next_wake_ms()
+                            .is_some_and(|next| next <= wall_ms);
+                        if jumped.is_some() || due || last_tick.elapsed() >= Duration::from_secs(30) {
+                            if let Some(jump) = jumped {
+                                tracing::info!(jump_ms = jump, "clock jump detected; applying missed-run policies");
+                            }
+                            let report = automation.tick(wall_ms).await;
+                            if let Some(failure) = report.error {
+                                note_scheduler_failure(paths, &mut status, failure);
+                            }
+                            last_tick = std::time::Instant::now();
                         }
-                        automation.tick(wall_ms).await;
-                        last_tick = std::time::Instant::now();
+                    }
+                    Err(_) => {
+                        // Scheduler never opened: retry on the
+                        // tick cadence (see `open_scheduler`).
+                        if last_tick.elapsed() >= Duration::from_secs(30) {
+                            last_tick = std::time::Instant::now();
+                            automation = open_scheduler(
+                                paths,
+                                &mut status,
+                                &mut store,
+                                &mut last_startup_failure,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -366,7 +493,36 @@ pub fn stop(paths: &DaemonPaths) -> Result<(), DaemonError> {
     Err(DaemonError::StopTimeout(pid))
 }
 
-/// Reports daemon status without requiring it to be running.
+/// Latest audited scheduler failure, parsed from its audit detail.
+/// The message is re-sanitized on the way out: audit content is
+/// data, not trusted terminal text.
+fn audited_scheduler_failure(
+    store: &Store,
+) -> Result<Option<crate::automation::SchedulerFailure>, DaemonError> {
+    let Some(entry) = store.latest_audit_entry(crate::automation::SCHEDULER_FAILURE_AUDIT_KIND)?
+    else {
+        return Ok(None);
+    };
+    let detail: serde_json::Value =
+        serde_json::from_str(&entry.detail_json).unwrap_or(serde_json::Value::Null);
+    let at_unix_ms = detail
+        .get("at_unix_ms")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(entry.at_unix_ms);
+    let message = detail
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("scheduler failure (detail unreadable)");
+    Ok(Some(crate::automation::SchedulerFailure {
+        at_unix_ms,
+        message: crate::terminal::sanitize_bounded(message, 1024),
+    }))
+}
+
+/// Reports daemon status without requiring it to be running. The
+/// last scheduler failure comes from whichever is newer: the
+/// running daemon's published status or the audit log, so it
+/// remains visible after the daemon stops.
 ///
 /// # Errors
 /// [`DaemonError`] when the store cannot be opened for inspection.
@@ -375,10 +531,24 @@ pub fn status(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     let published: Option<DaemonStatus> = std::fs::read_to_string(paths.status_file())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok());
-    let schema_version = if paths.db().exists() {
-        Store::open(&paths.db())?.schema_version()?
+    let (schema_version, audited_failure) = if paths.db().exists() {
+        let store = Store::open(&paths.db())?;
+        (store.schema_version()?, audited_scheduler_failure(&store)?)
     } else {
-        0
+        (0, None)
+    };
+    let published_failure = published
+        .as_ref()
+        .and_then(|s| s.scheduler_last_error.clone());
+    let scheduler_last_error = match (published_failure, audited_failure) {
+        (Some(published), Some(audited)) => {
+            if published.at_unix_ms >= audited.at_unix_ms {
+                Some(published)
+            } else {
+                Some(audited)
+            }
+        }
+        (published, audited) => published.or(audited),
     };
     Ok(DaemonStatus {
         running: pid.is_some(),
@@ -386,5 +556,45 @@ pub fn status(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
         schema_version,
         recovered_unknown: published.as_ref().map_or(0, |s| s.recovered_unknown),
         started_at_unix_ms: published.and_then(|s| s.started_at_unix_ms),
+        scheduler_last_error,
+    })
+}
+
+/// Report behind `veytron doctor`: platform, sandbox probe, daemon
+/// status and the last scheduler failure at top level, so a broken
+/// scheduler is visible in doctor output, not only in logs. A
+/// store that cannot be inspected is reported as an explicit
+/// error field instead of hiding the rest of the report.
+#[must_use]
+pub fn doctor_report(paths: &DaemonPaths, helper_exe: &Path) -> serde_json::Value {
+    let probe_dir = paths.data_dir.join("sandbox-probe");
+    let sandbox = match std::fs::create_dir_all(&probe_dir) {
+        Ok(()) => serde_json::to_value(crate::host::sandbox_report(helper_exe, &probe_dir))
+            .unwrap_or(serde_json::Value::Null),
+        Err(error) => serde_json::json!({
+            "error": crate::terminal::sanitize_bounded(&error.to_string(), 1024),
+        }),
+    };
+    let (daemon, scheduler_last_error) = match status(paths) {
+        Ok(status) => {
+            let failure = status.scheduler_last_error.clone();
+            (
+                serde_json::to_value(&status).unwrap_or(serde_json::Value::Null),
+                failure,
+            )
+        }
+        Err(error) => (
+            serde_json::json!({
+                "error": crate::terminal::sanitize_bounded(&error.to_string(), 1024),
+            }),
+            None,
+        ),
+    };
+    serde_json::json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "sandbox": sandbox,
+        "daemon": daemon,
+        "scheduler_last_error": scheduler_last_error,
     })
 }
