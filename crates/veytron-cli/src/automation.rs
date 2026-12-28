@@ -455,6 +455,14 @@ impl Automation {
                 "scope_steps": registered.approved_scope.steps.len(),
                 "channel": "interactive_cli",
                 "auth_method": auth_method,
+                // Registration creates no path grant (fail-closed);
+                // these are the grants the user must add manually.
+                "required_path_grants_not_created": crate::providers::derive_path_grants(
+                    &registered.definition,
+                )
+                .iter()
+                .map(|grant| grant.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             }),
         );
         Ok(registered)
@@ -524,6 +532,12 @@ impl Automation {
                 "channel": "interactive_cli",
                 "auth_method": auth_method,
                 "draft_id": draft_id,
+                "required_path_grants_not_created": crate::providers::derive_path_grants(
+                    &registered.definition,
+                )
+                .iter()
+                .map(|grant| grant.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             }),
         );
         Ok(registered)

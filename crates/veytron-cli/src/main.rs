@@ -399,6 +399,31 @@ enum PolicyAction {
         #[arg(long)]
         confirm_again: bool,
     },
+    /// List local file path grants (empty denies every file.* call).
+    PathGrantList,
+    /// Grant a path to local file capabilities: interactive
+    /// terminal, confirmation and OS re-authentication required;
+    /// absolute path, never the root, the home directory as a
+    /// whole, ~/.ssh, or Veytron's own data directory.
+    PathGrantAdd {
+        /// Absolute directory or file path to grant.
+        path: PathBuf,
+        /// Allow writes/deletes under the path (file.* requires it).
+        #[arg(long)]
+        write: bool,
+        /// Confirm the grant explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Revoke a local file path grant (interactive terminal +
+    /// confirm; tightening needs no re-authentication).
+    PathGrantRemove {
+        /// Granted path to revoke.
+        path: PathBuf,
+        /// Confirm the removal explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -547,60 +572,96 @@ async fn run() -> anyhow::Result<()> {
         Command::Update { action } => run_update(&paths, &action)?,
         Command::Schedule { action } => run_schedule(&paths, action).await?,
         Command::Workflow { action } => run_workflow(&paths, action).await?,
-        Command::Policy { action } => match action {
-            PolicyAction::List => {
-                let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "policy_version": version,
-                        "rules": rules.iter().map(|r| serde_json::json!({
-                            "capability_id": r.capability_id.as_str(),
-                            "principal": format!("{:?}", r.principal),
-                            "decision": r.decision.as_str(),
-                            "created_at_unix_ms": r.created_at_unix_ms,
-                            "expires_at_unix_ms": r.expires_at_unix_ms,
-                            "triggers": r.triggers,
-                        })).collect::<Vec<_>>(),
-                    }))?
-                );
-            }
-            PolicyAction::Set {
-                capability_id,
+        Command::Policy { action } => run_policy(&paths, action)?,
+    }
+    Ok(())
+}
+
+fn run_policy(paths: &DaemonPaths, action: PolicyAction) -> anyhow::Result<()> {
+    match action {
+        PolicyAction::List => {
+            let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "policy_version": version,
+                    "rules": rules.iter().map(|r| serde_json::json!({
+                        "capability_id": r.capability_id.as_str(),
+                        "principal": format!("{:?}", r.principal),
+                        "decision": r.decision.as_str(),
+                        "created_at_unix_ms": r.created_at_unix_ms,
+                        "expires_at_unix_ms": r.expires_at_unix_ms,
+                        "triggers": r.triggers,
+                    })).collect::<Vec<_>>(),
+                }))?
+            );
+        }
+        PolicyAction::Set {
+            capability_id,
+            principal,
+            decision,
+            confirm,
+            expires_days,
+            triggers,
+            confirm_again,
+        } => {
+            let principal = parse_principal(&principal)?;
+            let decision = parse_decision(&decision)?;
+            let triggers = if triggers.is_empty() {
+                None
+            } else {
+                Some(
+                    triggers
+                        .iter()
+                        .map(|trigger| parse_trigger(trigger))
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                )
+            };
+            let version = veytron_cli::app::policy_set(
+                &paths.db(),
+                &capability_id,
                 principal,
                 decision,
                 confirm,
-                expires_days,
-                triggers,
-                confirm_again,
-            } => {
-                let principal = parse_principal(&principal)?;
-                let decision = parse_decision(&decision)?;
-                let triggers = if triggers.is_empty() {
-                    None
+                &veytron_cli::app::PolicySetOptions {
+                    expires_days,
+                    triggers,
+                    double_confirmed: confirm_again,
+                },
+            )?;
+            println!("policy updated (version {version})");
+        }
+        PolicyAction::PathGrantList => {
+            let grants = veytron_cli::app::path_grant_list(&paths.db())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path_grants": grants.iter().map(|g| serde_json::json!({
+                        "path": g.path.to_string_lossy(),
+                        "write": g.write,
+                    })).collect::<Vec<_>>(),
+                }))?
+            );
+        }
+        PolicyAction::PathGrantAdd {
+            path,
+            write,
+            confirm,
+        } => {
+            let version = veytron_cli::app::path_grant_add(&paths.db(), &path, write, confirm)?;
+            println!("path grant added (grant version {version})");
+        }
+        PolicyAction::PathGrantRemove { path, confirm } => {
+            let removed = veytron_cli::app::path_grant_remove(&paths.db(), &path, confirm)?;
+            println!(
+                "{}",
+                if removed {
+                    "path grant removed"
                 } else {
-                    Some(
-                        triggers
-                            .iter()
-                            .map(|trigger| parse_trigger(trigger))
-                            .collect::<anyhow::Result<Vec<_>>>()?,
-                    )
-                };
-                let version = veytron_cli::app::policy_set(
-                    &paths.db(),
-                    &capability_id,
-                    principal,
-                    decision,
-                    confirm,
-                    &veytron_cli::app::PolicySetOptions {
-                        expires_days,
-                        triggers,
-                        double_confirmed: confirm_again,
-                    },
-                )?;
-                println!("policy updated (version {version})");
-            }
-        },
+                    "no such path grant"
+                }
+            );
+        }
     }
     Ok(())
 }
@@ -771,6 +832,10 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             .map_err(|error| anyhow::anyhow!("{error}"))?;
             let preview = veytron_runtime::build_preview(&definition, &scope, None);
             println!("{}", preview.text);
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&definition)
+            );
             if !interactive() || !confirm {
                 anyhow::bail!(
                     "registration requires an interactive terminal and --confirm after reviewing the preview"
@@ -866,6 +931,10 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 "{}",
                 veytron_runtime::build_preview(&definition, &scope, None).text
             );
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&definition)
+            );
             if !interactive() || !confirm {
                 anyhow::bail!(
                     "daily-report setup requires an interactive terminal and --confirm after reviewing the preview"
@@ -905,6 +974,10 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             println!("{}", draft.preview.text);
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&draft.definition)
+            );
             println!("draft {} pending approval", draft.draft_id);
         }
         WorkflowAction::Drafts => {
@@ -932,11 +1005,26 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .load_draft(&draft_id)?
                 .ok_or_else(|| anyhow::anyhow!("draft {draft_id} not found"))?;
             println!("{}", draft.preview.text);
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&draft.definition)
+            );
             println!("{}", serde_json::to_string_pretty(&draft.cost)?);
         }
         WorkflowAction::DraftApprove { draft_id, confirm } => {
             if !interactive() || !confirm {
                 anyhow::bail!("draft approval requires an interactive terminal and --confirm");
+            }
+            {
+                let store = automation.store();
+                let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+                if let Some(draft) = guard.load_draft(&draft_id)? {
+                    println!("{}", draft.preview.text);
+                    print!(
+                        "{}",
+                        veytron_cli::providers::required_path_grants_preview(&draft.definition)
+                    );
+                }
             }
             let registered = automation.approve_draft(&draft_id, true)?;
             println!(
