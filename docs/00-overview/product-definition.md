@@ -40,7 +40,7 @@ MVP دقیقاً این اجزا را دارد و نه بیشتر:
 
 موارد زیر صریحاً در MVP نیستند و افزودن آن‌ها نیازمند ADR است:
 
-- Slint UI، موبایل، Web UI؛
+- UI دسکتاپ GPUI، موبایل، Web UI؛
 - Server، Sync و Remote؛
 - DuckDB، Knowledge Graph و Fact معنایی؛
 - NATS و هر Transport دوم؛
@@ -102,7 +102,7 @@ MVP دقیقاً این اجزا را دارد و نه بیشتر:
 
 ترتیب گسترش بر اساس نیاز اندازه‌گیری‌شده است، نه فهرست آرزوها:
 
-۱. Slint UI روی همان Runtime API که CLI مصرف می‌کند، شامل مدیریت Agentها و تعیین Agent اصلی.
+۱. UI دسکتاپ GPUI (همان کتابخانه Veyhost، ADR 0012) روی همان Runtime API که CLI مصرف می‌کند، شامل مدیریت Agentها و تعیین Agent اصلی.
 ۲. Capabilityهای `llm.embed` و `llm.vision` و `llm.transcribe` و Providerهای مدل بیشتر و فرایند Agent خارجی Sandboxed، با همان قرارداد `llm.*` و `agent.run`.
 ۳. موتور Workflow پایدار با Idempotency و Compensation، وقتی Workflow واقعی
    به آن نیاز پیدا کرد.

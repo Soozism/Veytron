@@ -81,7 +81,7 @@ Principal احرازشده (User، Agent اصلی، Sub-agent، Workflow-run ی�
 ### 07-product — محصول و تحویل
 - [mvp-vertical-slice.md](07-product/mvp-vertical-slice.md) — برش عمودی MVP، برنامه هفته‌به‌هفته و معیار خروج
 - [roadmap-and-phases.md](07-product/roadmap-and-phases.md) — مراحل بعد از MVP با دروازه نیاز اندازه‌گیری‌شده
-- [ui-and-cli.md](07-product/ui-and-cli.md) — CLI اول، Slint بعد، رفتار Approval
+- [ui-and-cli.md](07-product/ui-and-cli.md) — CLI اول، UI دسکتاپ GPUI بعد، رفتار Approval
 - [packaging-and-update.md](07-product/packaging-and-update.md) — نصب امضاشده و Update با Rollback از MVP
 
 ### 08-engineering — مهندسی
