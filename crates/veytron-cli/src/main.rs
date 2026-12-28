@@ -214,11 +214,15 @@ enum BudgetAction {
 
 #[derive(Debug, Subcommand)]
 enum ScheduleAction {
-    /// Create a schedule from a JSON definition file.
+    /// Create a schedule from a JSON definition file (interactive;
+    /// OS re-authentication required).
     Create {
         /// JSON schedule definition file.
         #[arg(long)]
         file: PathBuf,
+        /// Confirm explicitly.
+        #[arg(long)]
+        confirm: bool,
     },
     /// List schedules with next fire times.
     List,
@@ -391,9 +395,13 @@ enum McpAction {
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
         /// Allow MCP sampling via llm.chat with this output-token cap
-        /// (default: sampling denied).
+        /// (default: sampling denied; requires --sampling-confirm and
+        /// OS re-authentication, scoped to this run).
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
+        /// Confirm the sampling allowance explicitly.
+        #[arg(long)]
+        sampling_confirm: bool,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -415,9 +423,13 @@ enum McpAction {
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
         /// Allow MCP sampling via llm.chat with this output-token cap
-        /// (default: sampling denied).
+        /// (default: sampling denied; requires --sampling-confirm and
+        /// OS re-authentication, scoped to this run).
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
+        /// Confirm the sampling allowance explicitly.
+        #[arg(long)]
+        sampling_confirm: bool,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -586,6 +598,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             schemes,
             path_grants,
             sampling_max_tokens,
+            sampling_confirm,
             argv,
         } => {
             let output = veytron_cli::app::mcp_run(
@@ -598,6 +611,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 None,
                 serde_json::json!({}),
                 sampling_max_tokens,
+                sampling_confirm,
+                &(std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
+                    as std::sync::Arc<dyn veytron_runtime::Reauthenticator>),
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -609,6 +625,7 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             schemes,
             path_grants,
             sampling_max_tokens,
+            sampling_confirm,
             argv,
         } => {
             let input: serde_json::Value = serde_json::from_str(&input)?;
@@ -622,6 +639,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 Some(&capability_id),
                 input,
                 sampling_max_tokens,
+                sampling_confirm,
+                &(std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
+                    as std::sync::Arc<dyn veytron_runtime::Reauthenticator>),
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -652,10 +672,10 @@ async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Re
     let automation = automation(paths)?;
     let now = veytron_cli::store::now_unix_ms();
     match action {
-        ScheduleAction::Create { file } => {
+        ScheduleAction::Create { file, confirm } => {
             let schedule: veytron_runtime::Schedule =
                 serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-            let created = automation.create_schedule(schedule, now)?;
+            let created = automation.create_schedule(schedule, now, confirm)?;
             println!("{}", serde_json::to_string_pretty(&created)?);
         }
         ScheduleAction::List => {
@@ -821,6 +841,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             let schedule = automation.create_schedule(
                 veytron_cli::automation::daily_report_schedule(&timezone),
                 veytron_cli::store::now_unix_ms(),
+                confirm,
             )?;
             println!(
                 "registered {} v{}; schedule {} next fire {:?}",

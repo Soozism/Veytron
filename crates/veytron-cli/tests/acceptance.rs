@@ -81,6 +81,7 @@ async fn acceptance_deterministic_no_agent() {
         .create_schedule(
             daily_report_schedule("Asia/Tehran"),
             fire_at - 9 * 3600 * 1000,
+            true,
         )
         .expect("create schedule");
 

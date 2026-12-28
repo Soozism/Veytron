@@ -594,7 +594,13 @@ impl Automation {
         &self,
         mut schedule: Schedule,
         now_ms: i64,
+        confirmed: bool,
     ) -> Result<Schedule, AppError> {
+        if !confirmed {
+            return Err(AppError::InvalidInput(
+                "schedule creation requires explicit confirmation".into(),
+            ));
+        }
         schedule
             .validate()
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
@@ -617,6 +623,12 @@ impl Automation {
             }
             ScheduleTarget::MainAgent { .. } => {}
         }
+        // A persistent schedule is standing authority to run work
+        // unattended: OS re-authentication before it is stored.
+        let auth_method = self.reauthenticate(
+            &schedule.id,
+            &format!("create persistent schedule {}", schedule.id),
+        )?;
         let next = schedule
             .next_occurrence_after(now_ms)
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
@@ -640,6 +652,7 @@ impl Automation {
                 "schedule_id": schedule.id,
                 "next_fire_at_ms": schedule.next_fire_at_ms,
                 "missed_policy": format!("{:?}", schedule.missed_policy),
+                "auth_method": auth_method,
             }),
         );
         Ok(schedule)
@@ -671,6 +684,11 @@ impl Automation {
             )));
         }
         if enabled {
+            // Re-enabling restores standing unattended authority.
+            self.reauthenticate(
+                schedule_id,
+                &format!("enable persistent schedule {schedule_id}"),
+            )?;
             schedule.state = ScheduleState::Enabled;
             schedule.next_fire_at_ms = schedule
                 .next_occurrence_after(now_ms)

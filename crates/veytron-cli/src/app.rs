@@ -600,33 +600,72 @@ pub async fn mcp_run(
     capability_id: Option<&str>,
     input: Value,
     sampling_max_tokens: Option<u32>,
+    sampling_confirmed: bool,
+    reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
 ) -> Result<Value, AppError> {
-    let (store, registry, policy) = open_app(db_path)?;
+    let (store, registry, mut policy) = open_app(db_path)?;
     let agents = agent_service(&store);
     let registry = Arc::new(Mutex::new(registry));
     let host = Arc::new(crate::mcp_host::McpHost::new());
     let mut config = veytron_runtime::mcp::McpServerConfig::new(server_id);
     config.allowed_schemes = allowed_schemes;
     config.path_grants.clone_from(&path_grants);
+    // Sampling allowance is a persistent-grant path: explicit
+    // confirmation plus OS re-authentication, scoped to this run.
+    // The previous llm.chat/tool rule (if any) is restored afterwards
+    // so the allowance never outlives the server session.
+    let mut sampling_restore: Option<Option<PolicyRule>> = None;
     if let Some(max_tokens) = sampling_max_tokens {
-        // Explicit user allowance for this server: sampling routes
-        // through llm.chat under tool-principal policy and accounting.
-        // The grant is recorded as a policy rule the user can revoke.
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if !interactive || !sampling_confirmed {
+            return Err(AppError::InvalidInput(
+                "MCP sampling allowance requires an interactive terminal and --sampling-confirm"
+                    .into(),
+            ));
+        }
+        let audited = crate::reauth::AuditedReauthenticator::new(
+            Arc::clone(reauth),
+            Arc::clone(&store),
+            server_id,
+        );
+        let proof = veytron_runtime::Reauthenticator::reauthenticate(
+            &audited,
+            &format!("allow MCP sampling for server {server_id} in this run"),
+        )
+        .map_err(|error| AppError::Execution {
+            kind: error.kind(),
+            message: error.to_string(),
+        })?;
         config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
-        if let Ok(capability_id) = CapabilityId::parse("llm.chat")
-            && let Ok(mut guard) = store.lock()
+        let capability_id = CapabilityId::parse("llm.chat")
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let previous = policy.rules().into_iter().find(|rule| {
+            rule.capability_id == capability_id
+                && rule.principal == veytron_core::PrincipalKind::Tool
+        });
         {
-            let _ = guard.set_policy_rule(&PolicyRule {
+            let mut guard = store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+            guard.set_policy_rule(&PolicyRule {
                 capability_id,
                 principal: veytron_core::PrincipalKind::Tool,
                 decision: veytron_runtime::Decision::Allow,
-            });
-            let _ = guard.append_audit(
+            })?;
+            guard.append_audit(
                 "mcp_sampling_allowed",
                 server_id,
-                &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
-            );
+                &serde_json::json!({
+                    "server_id": server_id,
+                    "max_tokens": max_tokens,
+                    "scope": "this_run",
+                    "auth_method": proof.method,
+                })
+                .to_string(),
+            )?;
+            policy = guard.load_policy()?;
         }
+        sampling_restore = Some(previous);
     }
     // Sampling needs an executor bound before the session can ask;
     // bind with the pre-discovery snapshot, then rebind after.
@@ -727,5 +766,27 @@ pub async fn mcp_run(
     };
     host.shutdown().await;
     let _ = report;
+    if let Some(previous) = sampling_restore {
+        // End of run: restore the prior rule exactly, or remove the
+        // allowance. Failure here is reported, never swallowed.
+        let capability_id = CapabilityId::parse("llm.chat")
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let mut guard = store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+        match previous {
+            Some(rule) => {
+                guard.set_policy_rule(&rule)?;
+            }
+            None => {
+                guard.delete_policy_rule(&capability_id, veytron_core::PrincipalKind::Tool)?;
+            }
+        }
+        guard.append_audit(
+            "mcp_sampling_allowance_ended",
+            server_id,
+            &serde_json::json!({"server_id": server_id, "scope": "this_run"}).to_string(),
+        )?;
+    }
     result
 }

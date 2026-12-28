@@ -151,12 +151,14 @@ fn designation_setup(
     let automation =
         Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover)).unwrap();
     let (reauth, calls) = reauthenticator(mode, interactive, timeout);
+    let (allow_reauth, _allow_calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
     let agents = Arc::new(AgentService::with_parts(
         automation.store(),
         Arc::new(InMemorySecretStore::default()),
-        reauth,
+        allow_reauth,
     ));
     agents.add_agent(&agent_manifest(), true, true).unwrap();
+    agents.set_reauth(reauth);
     (automation, agents, calls, dir)
 }
 
@@ -452,5 +454,82 @@ fn draft_approval_requires_reauth_and_refusal_leaves_draft_pending() {
         &audit_kinds(&automation),
         "verified",
         "approve workflow draft draft-1",
+    );
+}
+
+#[test]
+fn agent_and_model_registration_require_reauth_and_removal_revokes_rules() {
+    let dir = temp_dir("grant-paths");
+    let db = dir.join("veytron.db");
+    let automation = Automation::open(&db, None, Arc::new(DenyApprover)).unwrap();
+    let (deny_reauth, _calls) = reauthenticator(Mode::Deny, true, Duration::from_secs(5));
+    let agents = Arc::new(AgentService::with_parts(
+        automation.store(),
+        Arc::new(InMemorySecretStore::default()),
+        deny_reauth,
+    ));
+
+    // Denied re-auth: agent registration persists nothing.
+    assert!(agents.add_agent(&agent_manifest(), true, true).is_err());
+    assert_eq!(agents.registry().unwrap().list().len(), 0);
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(rules.is_empty(), "no grant rules on refusal: {rules:?}");
+
+    // Verified: registration writes the persistent allow rules.
+    let (allow_reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    agents.set_reauth(allow_reauth);
+    agents.add_agent(&agent_manifest(), true, true).unwrap();
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.capability_id.as_str() == "agent.run"
+                && rule.decision == Decision::Allow),
+        "registration grant persisted: {rules:?}"
+    );
+
+    // Removal revokes the grants registration wrote.
+    agents.remove_agent("lead", true, true).unwrap();
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(
+        !rules.iter().any(|rule| rule.decision == Decision::Allow),
+        "orphan allow rules revoked on removal: {rules:?}"
+    );
+}
+
+#[test]
+fn schedule_creation_requires_confirmation_and_reauth() {
+    let dir = temp_dir("schedule-reauth");
+    let db = dir.join("veytron.db");
+    let mut automation = Automation::open(&db, None, Arc::new(DenyApprover)).unwrap();
+    let (allow_reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    automation.set_reauth(allow_reauth);
+    automation
+        .register_workflow(
+            daily_report_definition(&dir.to_string_lossy(), "Asia/Tehran", None),
+            true,
+        )
+        .unwrap();
+    let schedule = veytron_cli::automation::daily_report_schedule("Asia/Tehran");
+
+    // Unconfirmed creation is refused before any prompt.
+    assert!(
+        automation
+            .create_schedule(schedule.clone(), 0, false)
+            .is_err()
+    );
+
+    // Denied re-auth persists no schedule.
+    let (deny_reauth, _calls) = reauthenticator(Mode::Deny, true, Duration::from_secs(5));
+    automation.set_reauth(deny_reauth);
+    assert!(
+        automation
+            .create_schedule(schedule.clone(), 0, true)
+            .is_err()
+    );
+    assert_reauth_audit(
+        &audit_kinds(&automation),
+        "denied",
+        "create persistent schedule",
     );
 }

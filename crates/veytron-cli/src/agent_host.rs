@@ -201,7 +201,7 @@ pub fn model_offer(config: &ModelProviderConfig) -> ProviderOffer {
 pub struct AgentService {
     store: SharedStore,
     secrets: Arc<dyn SecretStore>,
-    reauth: Arc<dyn Reauthenticator>,
+    reauth: RwLock<Arc<dyn Reauthenticator>>,
     ledger: Arc<BudgetLedger>,
     executor: RwLock<Option<Arc<RuntimeExecutor>>>,
     snapshot: RwLock<Option<RegistrySnapshot>>,
@@ -230,12 +230,26 @@ impl AgentService {
         Self {
             store,
             secrets,
-            reauth,
+            reauth: RwLock::new(reauth),
             ledger: Arc::new(BudgetLedger::new()),
             executor: RwLock::new(None),
             snapshot: RwLock::new(None),
             policy: RwLock::new(PolicyEngine::new()),
         }
+    }
+
+    /// Replaces the OS re-authenticator (tests inject a fake).
+    pub fn set_reauth(&self, reauth: Arc<dyn Reauthenticator>) {
+        if let Ok(mut guard) = self.reauth.write() {
+            *guard = reauth;
+        }
+    }
+
+    fn reauthenticator(&self) -> Arc<dyn Reauthenticator> {
+        self.reauth.read().map_or_else(
+            |error| Arc::clone(&error.into_inner()),
+            |guard| Arc::clone(&guard),
+        )
     }
 
     /// Secret store backend name (diagnostics; never a value).
@@ -310,6 +324,23 @@ impl AgentService {
         Ok(offers)
     }
 
+    /// Audited OS re-authentication for one persistent grant.
+    /// Refusal persists nothing.
+    fn reauthenticate(&self, correlation_id: &str, reason: &str) -> Result<String, AppError> {
+        let audited = crate::reauth::AuditedReauthenticator::new(
+            self.reauthenticator(),
+            Arc::clone(&self.store),
+            correlation_id,
+        );
+        audited
+            .reauthenticate(reason)
+            .map(|proof| proof.method)
+            .map_err(|error| AppError::Execution {
+                kind: error.kind(),
+                message: error.to_string(),
+            })
+    }
+
     fn audit(&self, kind: &str, correlation_id: &str, detail: &Value) {
         if let Ok(mut guard) = self.store.lock() {
             let _ = guard.append_audit(kind, correlation_id, &detail.to_string());
@@ -338,14 +369,24 @@ impl AgentService {
         registry
             .add(&Principal::user(), manifest.clone())
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        // Registration writes persistent allow rules, so it is a
+        // standing-authority grant: OS re-authentication first,
+        // nothing persisted on refusal.
+        let auth_method = self.reauthenticate(
+            &manifest.id,
+            &format!(
+                "register agent {} with persistent policy grants",
+                manifest.id
+            ),
+        )?;
         {
             let guard = self.lock_store()?;
             guard.upsert_agent(manifest)?;
         }
-        self.grant_agent_capabilities(manifest);
+        self.grant_agent_capabilities(manifest)?;
         // Registering an agent is the user's grant to run it and to
         // schedule it as main; tighten later with `policy set`.
-        self.set_policy_rule("agent.run", PrincipalKind::User);
+        self.set_policy_rule("agent.run", PrincipalKind::User)?;
         self.audit(
             "agent_registered",
             &manifest.id,
@@ -355,34 +396,55 @@ impl AgentService {
                 "allowed_capabilities": manifest.allowed_capabilities,
                 "allowed_delegatees": manifest.allowed_delegatees,
                 "locality_pin": manifest.effective_locality().as_str(),
+                "auth_method": auth_method,
                 "channel": "interactive_cli",
             }),
         );
         Ok(())
     }
 
-    fn grant_agent_capabilities(&self, manifest: &AgentManifest) {
+    fn grant_agent_capabilities(&self, manifest: &AgentManifest) -> Result<(), AppError> {
         for capability in ["llm.chat", "agent.run"] {
             if manifest
                 .allowed_capabilities
                 .iter()
                 .any(|allowed| allowed == capability)
             {
-                self.set_policy_rule(capability, PrincipalKind::Agent);
+                self.set_policy_rule(capability, PrincipalKind::Agent)?;
             }
         }
+        Ok(())
     }
 
-    fn set_policy_rule(&self, capability_id: &str, principal: PrincipalKind) {
-        if let Ok(capability_id) = CapabilityId::parse(capability_id)
-            && let Ok(mut guard) = self.store.lock()
-        {
-            let _ = guard.set_policy_rule(&veytron_runtime::PolicyRule {
-                capability_id,
-                principal,
-                decision: veytron_runtime::Decision::Allow,
-            });
-        }
+    /// Writes one persistent allow rule. Failures surface: a grant
+    /// that silently did not persist (or silently did) is a security
+    /// bug either way.
+    fn set_policy_rule(
+        &self,
+        capability_id: &str,
+        principal: PrincipalKind,
+    ) -> Result<(), AppError> {
+        let capability_id = CapabilityId::parse(capability_id)
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let mut guard = self.lock_store()?;
+        guard.set_policy_rule(&veytron_runtime::PolicyRule {
+            capability_id,
+            principal,
+            decision: veytron_runtime::Decision::Allow,
+        })?;
+        Ok(())
+    }
+
+    fn revoke_policy_rule(
+        &self,
+        capability_id: &str,
+        principal: PrincipalKind,
+    ) -> Result<(), AppError> {
+        let capability_id = CapabilityId::parse(capability_id)
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+        let mut guard = self.lock_store()?;
+        guard.delete_policy_rule(&capability_id, principal)?;
+        Ok(())
     }
 
     /// Removes an agent (interactive; designated agents must be
@@ -409,6 +471,24 @@ impl AgentService {
             let guard = self.lock_store()?;
             guard.delete_agent(agent_id)?;
         }
+        // Revoke the persistent grants registration wrote, unless a
+        // remaining agent still needs the shared capability/principal
+        // rule. Orphan allow rules must not outlive their grant.
+        let remaining = self.registry()?;
+        let remaining_agents: Vec<_> = remaining.list();
+        if remaining_agents.is_empty() {
+            self.revoke_policy_rule("agent.run", PrincipalKind::User)?;
+            self.revoke_policy_rule("agent.run", PrincipalKind::Agent)?;
+        }
+        let llm_still_granted = remaining_agents.iter().any(|agent| {
+            agent
+                .allowed_capabilities
+                .iter()
+                .any(|capability| capability == "llm.chat")
+        });
+        if !llm_still_granted && self.providers()?.is_empty() {
+            self.revoke_policy_rule("llm.chat", PrincipalKind::Agent)?;
+        }
         self.audit(
             "agent_removed",
             agent_id,
@@ -433,7 +513,7 @@ impl AgentService {
         let mut registry = self.registry()?;
         let previous = registry.designation().clone();
         let audited_reauth = crate::reauth::AuditedReauthenticator::new(
-            Arc::clone(&self.reauth),
+            self.reauthenticator(),
             Arc::clone(&self.store),
             "agent-designation",
         );
@@ -495,6 +575,15 @@ impl AgentService {
                 "cloud model provider needs an API key for the OS keychain".into(),
             ));
         }
+        // Registration writes persistent llm.chat allow rules: OS
+        // re-authentication before the key or config is stored.
+        let auth_method = self.reauthenticate(
+            &config.id,
+            &format!(
+                "register model provider {} with persistent llm.chat grants",
+                config.id
+            ),
+        )?;
         if let Some(key) = api_key {
             self.secrets
                 .set(&config.keychain_entry(LOCAL_OWNER), key)
@@ -507,8 +596,8 @@ impl AgentService {
             let guard = self.lock_store()?;
             guard.upsert_model_provider(config)?;
         }
-        self.set_policy_rule("llm.chat", PrincipalKind::User);
-        self.set_policy_rule("llm.chat", PrincipalKind::Agent);
+        self.set_policy_rule("llm.chat", PrincipalKind::User)?;
+        self.set_policy_rule("llm.chat", PrincipalKind::Agent)?;
         self.audit(
             "model_provider_registered",
             &config.id,
@@ -518,6 +607,7 @@ impl AgentService {
                 "locality": config.locality.as_str(),
                 "models": config.models.iter().map(|m| m.model.clone()).collect::<Vec<_>>(),
                 "secret_backend": self.secrets.backend_name(),
+                "auth_method": auth_method,
                 "channel": "interactive_cli",
             }),
         );
@@ -544,16 +634,35 @@ impl AgentService {
             .providers()?
             .into_iter()
             .find(|provider| provider.id == provider_id);
+        let Some(config) = config else {
+            return Err(AppError::InvalidInput(format!(
+                "model provider {provider_id} is not registered"
+            )));
+        };
+        // Delete the key first and surface failure: reporting removal
+        // while an orphan key remains would be a false claim.
+        self.secrets
+            .delete(&config.keychain_entry(LOCAL_OWNER))
+            .map_err(|error| AppError::Execution {
+                kind: error.kind(),
+                message: error.to_string(),
+            })?;
         {
             let guard = self.lock_store()?;
-            if !guard.delete_model_provider(provider_id)? {
-                return Err(AppError::InvalidInput(format!(
-                    "model provider {provider_id} is not registered"
-                )));
-            }
+            guard.delete_model_provider(provider_id)?;
         }
-        if let Some(config) = config {
-            let _ = self.secrets.delete(&config.keychain_entry(LOCAL_OWNER));
+        if self.providers()?.is_empty() {
+            self.revoke_policy_rule("llm.chat", PrincipalKind::User)?;
+            let registry = self.registry()?;
+            let llm_still_granted = registry.list().iter().any(|agent| {
+                agent
+                    .allowed_capabilities
+                    .iter()
+                    .any(|capability| capability == "llm.chat")
+            });
+            if !llm_still_granted {
+                self.revoke_policy_rule("llm.chat", PrincipalKind::Agent)?;
+            }
         }
         self.audit(
             "model_provider_removed",

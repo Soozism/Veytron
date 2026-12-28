@@ -805,6 +805,33 @@ impl Store {
         ))
     }
 
+    /// Deletes one persisted policy rule and bumps the policy version.
+    /// Returns whether a rule existed.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn delete_policy_rule(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+            params![capability_id.as_str(), principal_kind_name(principal)],
+        )?;
+        if removed > 0 {
+            tx.execute(
+                "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
     /// Counts journal records in a given state.
     ///
     /// # Errors
