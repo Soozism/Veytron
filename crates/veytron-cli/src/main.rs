@@ -47,6 +47,11 @@ enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Install and run signed native tool packages.
+    Tool {
+        #[command(subcommand)]
+        action: ToolAction,
+    },
     /// Manage schedules (IANA timezone, DST and missed-run policies).
     Schedule {
         #[command(subcommand)]
@@ -918,6 +923,7 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Mcp { action } => run_mcp(&paths, action).await?,
+        Command::Tool { action } => run_tool(&paths, action).await?,
         Command::Agent { action } => run_agent(&paths, action).await?,
         Command::Model { action } => run_model(&paths, action)?,
         Command::Budget { action } => run_budget(&paths, &action)?,
@@ -1278,6 +1284,167 @@ fn parse_decision(raw: &str) -> anyhow::Result<veytron_runtime::Decision> {
         "deny" => Ok(veytron_runtime::Decision::Deny),
         other => anyhow::bail!("unknown decision: {other}"),
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolAction {
+    /// Verify and install a signed package directory (interactive
+    /// confirm + OS re-authentication; the public key is pinned).
+    Install {
+        /// Package directory containing veytron-tool.json,
+        /// SHA256SUMS and signature.hex.
+        package_dir: PathBuf,
+        /// Ed25519 public key (hex) the package signature must
+        /// verify under; pinned for every later load.
+        #[arg(long)]
+        public_key: String,
+        /// Confirm the install explicitly after reviewing grants.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// List installed native tools.
+    List,
+    /// Remove one installed native tool and its install tree.
+    Remove {
+        /// Tool id.
+        tool_id: String,
+    },
+    /// Run one capability of an installed tool in the sandbox.
+    Run {
+        /// Tool id.
+        tool_id: String,
+        /// Capability id.
+        capability_id: String,
+        /// JSON input file (never argv).
+        #[arg(long)]
+        input_file: Option<PathBuf>,
+        /// Read JSON input from stdin.
+        #[arg(long)]
+        input_stdin: bool,
+    },
+}
+
+async fn run_tool(paths: &DaemonPaths, action: ToolAction) -> anyhow::Result<()> {
+    match action {
+        ToolAction::Install {
+            package_dir,
+            public_key,
+            confirm,
+        } => {
+            // Verify first so the user confirms the real manifest
+            // and grants, then re-authenticate the persistent grant.
+            let manifest = veytron_cli::native_tool::verify_package(&package_dir, &public_key)?;
+            eprintln!(
+                "install tool {} {} capabilities={:?} path_permissions={:?} network_permissions={:?} secrets={:?}",
+                manifest.id,
+                manifest.version,
+                manifest
+                    .capabilities
+                    .iter()
+                    .map(|c| &c.id)
+                    .collect::<Vec<_>>(),
+                manifest.path_permissions,
+                manifest.network_permissions,
+                manifest.secrets,
+            );
+            let interactive = interactive();
+            if !interactive || !confirm {
+                anyhow::bail!(
+                    "installing a native tool requires an interactive terminal and --confirm"
+                );
+            }
+            let store = std::sync::Arc::new(std::sync::Mutex::new(
+                veytron_cli::store::Store::open(&paths.db())?,
+            ));
+            let audited = veytron_cli::reauth::AuditedReauthenticator::new(
+                std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
+                    as std::sync::Arc<dyn veytron_runtime::Reauthenticator>,
+                std::sync::Arc::clone(&store),
+                &manifest.id,
+            );
+            veytron_runtime::Reauthenticator::reauthenticate(
+                &audited,
+                &format!("install native tool {} {}", manifest.id, manifest.version),
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let mut guard = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+            let output = veytron_cli::native_tool::install_package(
+                &mut guard,
+                &paths.data_dir,
+                &package_dir,
+                &public_key,
+            )?;
+            println!("{}", json_pretty(&output)?);
+        }
+        ToolAction::List => {
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let tools: Vec<_> = store
+                .native_tools()?
+                .iter()
+                .map(|record| {
+                    serde_json::json!({
+                        "tool_id": record.tool_id,
+                        "version": record.version,
+                        "install_dir": record.install_dir,
+                    })
+                })
+                .collect();
+            println!("{}", json_pretty(&serde_json::json!({ "tools": tools }))?);
+        }
+        ToolAction::Remove { tool_id } => {
+            let mut store = veytron_cli::store::Store::open(&paths.db())?;
+            let record = store.native_tool(&tool_id)?;
+            if !store.remove_native_tool_with_audit(&tool_id)? {
+                anyhow::bail!("no native tool installed as {tool_id}");
+            }
+            if let Some(record) = record {
+                // Install files are read-only; restore writability
+                // for removal of exactly the recorded tree.
+                fn make_writable(dir: &std::path::Path) {
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                make_writable(&path);
+                            } else if let Ok(meta) = std::fs::metadata(&path) {
+                                let mut permissions = meta.permissions();
+                                #[allow(clippy::permissions_set_readonly_false)]
+                                permissions.set_readonly(false);
+                                let _ = std::fs::set_permissions(&path, permissions);
+                            }
+                        }
+                    }
+                }
+                make_writable(&record.install_dir);
+                std::fs::remove_dir_all(&record.install_dir)?;
+            }
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({ "removed": tool_id }))?
+            );
+        }
+        ToolAction::Run {
+            tool_id,
+            capability_id,
+            input_file,
+            input_stdin,
+        } => {
+            let input =
+                veytron_cli::secret_input::read_sensitive_json(input_file.as_deref(), input_stdin)
+                    .map_err(anyhow::Error::msg)?;
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let record = store
+                .native_tool(&tool_id)?
+                .ok_or_else(|| anyhow::anyhow!("no native tool installed as {tool_id}"))?;
+            let output =
+                veytron_cli::native_tool::run_tool(&record, &paths.data_dir, &capability_id, input)
+                    .await?;
+            println!("{}", json_pretty(&output)?);
+        }
+    }
+    Ok(())
 }
 
 async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
