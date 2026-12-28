@@ -197,6 +197,41 @@ pub fn model_offer(config: &ModelProviderConfig) -> ProviderOffer {
     }
 }
 
+fn capability_id(id: &str) -> Result<CapabilityId, AppError> {
+    CapabilityId::parse(id).map_err(|error| AppError::InvalidInput(error.to_string()))
+}
+
+/// Persistent grants agent registration writes: manifest
+/// `llm.chat`/`agent.run` for the agent principal, `agent.run` for
+/// the user.
+fn agent_internal_grants(manifest: &AgentManifest) -> Vec<(CapabilityId, PrincipalKind)> {
+    let mut grants = Vec::new();
+    for capability in ["llm.chat", "agent.run"] {
+        if manifest
+            .allowed_capabilities
+            .iter()
+            .any(|allowed| allowed == capability)
+            && let Ok(id) = CapabilityId::parse(capability)
+        {
+            grants.push((id, PrincipalKind::Agent));
+        }
+    }
+    if let Ok(id) = CapabilityId::parse("agent.run") {
+        grants.push((id, PrincipalKind::User));
+    }
+    grants
+}
+
+/// Persistent grants model registration writes: `llm.chat` for the
+/// user and agent principals.
+fn model_internal_grants() -> Result<Vec<(CapabilityId, PrincipalKind)>, AppError> {
+    let id = capability_id("llm.chat")?;
+    Ok(vec![
+        (id.clone(), PrincipalKind::User),
+        (id, PrincipalKind::Agent),
+    ])
+}
+
 /// Agent/model service over the shared store.
 pub struct AgentService {
     store: SharedStore,
@@ -341,10 +376,13 @@ impl AgentService {
             })
     }
 
-    fn audit(&self, kind: &str, correlation_id: &str, detail: &Value) {
-        if let Ok(mut guard) = self.store.lock() {
-            let _ = guard.append_audit(kind, correlation_id, &detail.to_string());
-        }
+    /// Appends an audit record; failures surface to the caller
+    /// instead of being swallowed — an action whose audit record
+    /// could not be written must not report clean success.
+    fn audit(&self, kind: &str, correlation_id: &str, detail: &Value) -> Result<(), AppError> {
+        let mut guard = self.lock_store()?;
+        guard.append_audit(kind, correlation_id, &detail.to_string())?;
+        Ok(())
     }
 
     /// Registers an agent (interactive user act; never designates it).
@@ -379,71 +417,26 @@ impl AgentService {
                 manifest.id
             ),
         )?;
-        {
-            let guard = self.lock_store()?;
-            guard.upsert_agent(manifest)?;
-        }
-        self.grant_agent_capabilities(manifest)?;
-        // Registering an agent is the user's grant to run it and to
-        // schedule it as main; tighten later with `policy set`.
-        self.set_policy_rule("agent.run", PrincipalKind::User)?;
-        self.audit(
+        // Agent row, persistent grants and audit record commit in
+        // one transaction: a mid-way failure persists nothing, so
+        // registration can simply be retried.
+        let grants = agent_internal_grants(manifest);
+        let detail = json!({
+            "agent_id": manifest.id,
+            "manifest_hash": manifest.manifest_hash(),
+            "allowed_capabilities": manifest.allowed_capabilities,
+            "allowed_delegatees": manifest.allowed_delegatees,
+            "locality_pin": manifest.effective_locality().as_str(),
+            "auth_method": auth_method,
+            "channel": "interactive_cli",
+        });
+        let mut guard = self.lock_store()?;
+        guard.register_agent_with_grants(
+            manifest,
+            &grants,
             "agent_registered",
-            &manifest.id,
-            &json!({
-                "agent_id": manifest.id,
-                "manifest_hash": manifest.manifest_hash(),
-                "allowed_capabilities": manifest.allowed_capabilities,
-                "allowed_delegatees": manifest.allowed_delegatees,
-                "locality_pin": manifest.effective_locality().as_str(),
-                "auth_method": auth_method,
-                "channel": "interactive_cli",
-            }),
-        );
-        Ok(())
-    }
-
-    fn grant_agent_capabilities(&self, manifest: &AgentManifest) -> Result<(), AppError> {
-        for capability in ["llm.chat", "agent.run"] {
-            if manifest
-                .allowed_capabilities
-                .iter()
-                .any(|allowed| allowed == capability)
-            {
-                self.set_policy_rule(capability, PrincipalKind::Agent)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes one persistent allow rule. Failures surface: a grant
-    /// that silently did not persist (or silently did) is a security
-    /// bug either way.
-    fn set_policy_rule(
-        &self,
-        capability_id: &str,
-        principal: PrincipalKind,
-    ) -> Result<(), AppError> {
-        let capability_id = CapabilityId::parse(capability_id)
-            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-        let mut guard = self.lock_store()?;
-        guard.set_policy_rule(&veytron_runtime::PolicyRule {
-            capability_id,
-            principal,
-            decision: veytron_runtime::Decision::Allow,
-        })?;
-        Ok(())
-    }
-
-    fn revoke_policy_rule(
-        &self,
-        capability_id: &str,
-        principal: PrincipalKind,
-    ) -> Result<(), AppError> {
-        let capability_id = CapabilityId::parse(capability_id)
-            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-        let mut guard = self.lock_store()?;
-        guard.delete_policy_rule(&capability_id, principal)?;
+            &detail.to_string(),
+        )?;
         Ok(())
     }
 
@@ -467,33 +460,34 @@ impl AgentService {
         registry
             .remove(&Principal::user(), agent_id)
             .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-        {
-            let guard = self.lock_store()?;
-            guard.delete_agent(agent_id)?;
-        }
         // Revoke the persistent grants registration wrote, unless a
-        // remaining agent still needs the shared capability/principal
-        // rule. Orphan allow rules must not outlive their grant.
-        let remaining = self.registry()?;
-        let remaining_agents: Vec<_> = remaining.list();
-        if remaining_agents.is_empty() {
-            self.revoke_policy_rule("agent.run", PrincipalKind::User)?;
-            self.revoke_policy_rule("agent.run", PrincipalKind::Agent)?;
+        // remaining agent/model still needs the shared
+        // capability/principal rule. Only `allow` rules are deleted:
+        // a user-made ask/deny survives removal untouched. Agent
+        // row, revocation and audit commit in one transaction.
+        let remaining: Vec<_> = registry.list();
+        let mut revoke: Vec<(CapabilityId, PrincipalKind)> = Vec::new();
+        if remaining.is_empty() {
+            revoke.push((capability_id("agent.run")?, PrincipalKind::User));
+            revoke.push((capability_id("agent.run")?, PrincipalKind::Agent));
         }
-        let llm_still_granted = remaining_agents.iter().any(|agent| {
+        let llm_still_granted = remaining.iter().any(|agent| {
             agent
                 .allowed_capabilities
                 .iter()
                 .any(|capability| capability == "llm.chat")
         });
         if !llm_still_granted && self.providers()?.is_empty() {
-            self.revoke_policy_rule("llm.chat", PrincipalKind::Agent)?;
+            revoke.push((capability_id("llm.chat")?, PrincipalKind::Agent));
         }
-        self.audit(
-            "agent_removed",
+        let detail = json!({"agent_id": agent_id, "channel": "interactive_cli"});
+        let mut guard = self.lock_store()?;
+        guard.remove_agent_with_revocation(
             agent_id,
-            &json!({"agent_id": agent_id, "channel": "interactive_cli"}),
-        );
+            &revoke,
+            "agent_removed",
+            &detail.to_string(),
+        )?;
         Ok(())
     }
 
@@ -527,7 +521,7 @@ impl AgentService {
                 now_unix_ms(),
             )
             .map_err(|error| {
-                self.audit(
+                let audit = self.audit(
                     "main_agent_designation_refused",
                     "agent-designation",
                     &json!({
@@ -538,9 +532,15 @@ impl AgentService {
                         "reason": error.to_string(),
                     }),
                 );
+                let message = match audit {
+                    Ok(()) => error.to_string(),
+                    Err(audit_error) => {
+                        format!("{error}; additionally the refusal audit failed: {audit_error}")
+                    }
+                };
                 AppError::Execution {
                     kind: error.kind(),
-                    message: error.to_string(),
+                    message,
                 }
             })?;
         let mut guard = self.lock_store()?;
@@ -592,25 +592,27 @@ impl AgentService {
                     message: error.to_string(),
                 })?;
         }
-        {
-            let guard = self.lock_store()?;
-            guard.upsert_model_provider(config)?;
-        }
-        self.set_policy_rule("llm.chat", PrincipalKind::User)?;
-        self.set_policy_rule("llm.chat", PrincipalKind::Agent)?;
-        self.audit(
+        // Config, persistent grants and audit commit in one
+        // transaction. If it fails, nothing is registered and the
+        // (idempotently overwritten) keychain entry is harmless:
+        // retrying registration completes cleanly.
+        let grants = model_internal_grants()?;
+        let detail = json!({
+            "provider_id": config.id,
+            "kind": format!("{:?}", config.kind),
+            "locality": config.locality.as_str(),
+            "models": config.models.iter().map(|m| m.model.clone()).collect::<Vec<_>>(),
+            "secret_backend": self.secrets.backend_name(),
+            "auth_method": auth_method,
+            "channel": "interactive_cli",
+        });
+        let mut guard = self.lock_store()?;
+        guard.register_model_with_grants(
+            config,
+            &grants,
             "model_provider_registered",
-            &config.id,
-            &json!({
-                "provider_id": config.id,
-                "kind": format!("{:?}", config.kind),
-                "locality": config.locality.as_str(),
-                "models": config.models.iter().map(|m| m.model.clone()).collect::<Vec<_>>(),
-                "secret_backend": self.secrets.backend_name(),
-                "auth_method": auth_method,
-                "channel": "interactive_cli",
-            }),
-        );
+            &detail.to_string(),
+        )?;
         Ok(())
     }
 
@@ -640,19 +642,22 @@ impl AgentService {
             )));
         };
         // Delete the key first and surface failure: reporting removal
-        // while an orphan key remains would be a false claim.
+        // while an orphan key remains would be a false claim. Key
+        // deletion is idempotent, so if the database transaction
+        // below fails the config is still present and removal can
+        // simply be retried.
         self.secrets
             .delete(&config.keychain_entry(LOCAL_OWNER))
             .map_err(|error| AppError::Execution {
                 kind: error.kind(),
                 message: error.to_string(),
             })?;
-        {
-            let guard = self.lock_store()?;
-            guard.delete_model_provider(provider_id)?;
-        }
-        if self.providers()?.is_empty() {
-            self.revoke_policy_rule("llm.chat", PrincipalKind::User)?;
+        // Revoke registration grants no remaining provider/agent
+        // needs; only `allow` rules are deleted, a user ask/deny
+        // survives. Config, revocation and audit commit together.
+        let mut revoke: Vec<(CapabilityId, PrincipalKind)> = Vec::new();
+        if self.providers()?.len() <= 1 {
+            revoke.push((capability_id("llm.chat")?, PrincipalKind::User));
             let registry = self.registry()?;
             let llm_still_granted = registry.list().iter().any(|agent| {
                 agent
@@ -661,14 +666,17 @@ impl AgentService {
                     .any(|capability| capability == "llm.chat")
             });
             if !llm_still_granted {
-                self.revoke_policy_rule("llm.chat", PrincipalKind::Agent)?;
+                revoke.push((capability_id("llm.chat")?, PrincipalKind::Agent));
             }
         }
-        self.audit(
-            "model_provider_removed",
+        let detail = json!({"provider_id": provider_id, "channel": "interactive_cli"});
+        let mut guard = self.lock_store()?;
+        guard.remove_model_with_revocation(
             provider_id,
-            &json!({"provider_id": provider_id, "channel": "interactive_cli"}),
-        );
+            &revoke,
+            "model_provider_removed",
+            &detail.to_string(),
+        )?;
         Ok(())
     }
 
@@ -790,8 +798,13 @@ impl AgentService {
             .providers()
             .map_err(|error| ProviderError::new(ErrorKind::Internal, error.to_string()))?;
         let (provider, _model, _decision) = route_chat(&providers, &request).map_err(|error| {
-            self.record_failed_usage(&principal, &chain, correlation_id, &error);
-            ProviderError::new(error.kind(), error.to_string())
+            match self.record_failed_usage(&principal, &chain, correlation_id, &error) {
+                Ok(()) => ProviderError::new(error.kind(), error.to_string()),
+                Err(audit_error) => ProviderError::new(
+                    error.kind(),
+                    format!("{error}; additionally the audit record failed: {audit_error}"),
+                ),
+            }
         })?;
         let executor = self
             .executor
@@ -831,7 +844,7 @@ impl AgentService {
         chain: &PrincipalChain,
         correlation_id: &str,
         error: &ModelError,
-    ) {
+    ) -> Result<(), AppError> {
         self.audit(
             "llm_chat_unavailable",
             correlation_id,
@@ -842,7 +855,7 @@ impl AgentService {
                     .map(|p| format!("{:?}:{}", p.kind, p.id)).collect::<Vec<_>>(),
                 "error_kind": error.kind().as_str(),
             }),
-        );
+        )
     }
 
     /// Handles one `llm.chat` invocation for the routed provider
@@ -851,6 +864,7 @@ impl AgentService {
     /// # Errors
     /// [`ProviderError`] with the normalized kind on routing,
     /// secret, provider or accounting failure.
+    #[allow(clippy::too_many_lines)]
     pub async fn handle_llm_chat(
         &self,
         offer: &ProviderOffer,
@@ -947,12 +961,18 @@ impl AgentService {
                     started,
                     "succeeded",
                     &decision,
-                );
+                )
+                .map_err(|error| {
+                    ProviderError::new(
+                        ErrorKind::Internal,
+                        format!("usage/audit accounting failed: {error}"),
+                    )
+                })?;
                 serde_json::to_value(&response)
                     .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))
             }
             Err(error) => {
-                self.record_usage(
+                let accounting = self.record_usage(
                     &context,
                     chain_display,
                     agent_id,
@@ -965,7 +985,15 @@ impl AgentService {
                     error.kind().as_str(),
                     &decision,
                 );
-                Err(ProviderError::new(error.kind(), error.to_string()))
+                match accounting {
+                    Ok(()) => Err(ProviderError::new(error.kind(), error.to_string())),
+                    Err(audit_error) => Err(ProviderError::new(
+                        error.kind(),
+                        format!(
+                            "{error}; additionally usage/audit accounting failed: {audit_error}"
+                        ),
+                    )),
+                }
             }
         }
     }
@@ -984,7 +1012,7 @@ impl AgentService {
         started: Instant,
         status: &str,
         decision: &veytron_runtime::RoutingDecision,
-    ) {
+    ) -> Result<(), AppError> {
         let record = ModelUsageRecord {
             correlation_id: context.correlation_id.clone(),
             principal_chain: chain_display,
@@ -1000,8 +1028,9 @@ impl AgentService {
             status: status.to_owned(),
             routing_json: serde_json::to_string(decision).unwrap_or_default(),
         };
-        if let Ok(guard) = self.store.lock() {
-            let _ = guard.record_model_usage(&record);
+        {
+            let guard = self.lock_store()?;
+            guard.record_model_usage(&record)?;
         }
         self.audit(
             "llm_chat_routed",
@@ -1016,7 +1045,7 @@ impl AgentService {
                 "status": status,
                 "chain": record.principal_chain,
             }),
-        );
+        )
     }
 
     /// Handles one `agent.run` invocation: validates the target and
@@ -1214,32 +1243,53 @@ impl AgentService {
             ),
             Err(error) => ("failed".to_owned(), Some(error.kind)),
         };
-        if let Ok(guard) = self.store.lock() {
-            let _ = guard.record_budget_movement(
+        let accounting = (|| -> Result<(), AppError> {
+            {
+                let guard = self.lock_store()?;
+                guard.record_budget_movement(
+                    &context.correlation_id,
+                    &account_id,
+                    Some(&manifest.id),
+                    "tokens",
+                    "commit",
+                    committed.tokens,
+                    Some(&format!("{account_id}:commit")),
+                )?;
+                guard.finish_delegation(
+                    &delegation_id,
+                    &status,
+                    error_kind.map(ErrorKind::as_str),
+                )?;
+            }
+            self.audit(
+                "agent_run_finished",
                 &context.correlation_id,
-                &account_id,
-                Some(&manifest.id),
-                "tokens",
-                "commit",
-                committed.tokens,
-                Some(&format!("{account_id}:commit")),
-            );
-            let _ =
-                guard.finish_delegation(&delegation_id, &status, error_kind.map(ErrorKind::as_str));
+                &json!({
+                    "agent_id": manifest.id,
+                    "status": status,
+                    "tokens": committed.tokens,
+                    "cost_micros": committed.cost_micros,
+                    "steps": committed.steps,
+                    "chain": context.chain.principals.iter()
+                        .map(|p| format!("{:?}:{}", p.kind, p.id)).collect::<Vec<_>>(),
+                }),
+            )
+        })();
+        if let Err(audit_error) = accounting {
+            return Err(match result {
+                Ok(_) => ProviderError::new(
+                    ErrorKind::Internal,
+                    format!("agent run accounting/audit failed: {audit_error}"),
+                ),
+                Err(error) => ProviderError::new(
+                    error.kind,
+                    format!(
+                        "{}; additionally accounting/audit failed: {audit_error}",
+                        error.message
+                    ),
+                ),
+            });
         }
-        self.audit(
-            "agent_run_finished",
-            &context.correlation_id,
-            &json!({
-                "agent_id": manifest.id,
-                "status": status,
-                "tokens": committed.tokens,
-                "cost_micros": committed.cost_micros,
-                "steps": committed.steps,
-                "chain": context.chain.principals.iter()
-                    .map(|p| format!("{:?}:{}", p.kind, p.id)).collect::<Vec<_>>(),
-            }),
-        );
         let report = result?;
         if report.status == veytron_runtime::AgentRunStatus::Done {
             Ok(report.to_output())

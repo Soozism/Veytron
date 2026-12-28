@@ -536,41 +536,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let head: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (seq, prev_hash) = match head {
-            Some((seq, hash)) => (u64::try_from(seq).unwrap_or(0) + 1, hash),
-            None => (1, GENESIS_HASH.to_owned()),
-        };
-        let entry = AuditEntry::new(
-            seq,
-            now_unix_ms(),
-            kind.to_owned(),
-            correlation_id.to_owned(),
-            detail_json.to_owned(),
-            prev_hash,
-        );
-        tx.execute(
-            "INSERT INTO audit_log(seq, at_unix_ms, kind, correlation_id,
-                detail_json, prev_hash, hash, owner_id, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                i64::try_from(entry.seq).unwrap_or(i64::MAX),
-                entry.at_unix_ms,
-                entry.kind,
-                entry.correlation_id,
-                entry.detail_json,
-                entry.prev_hash,
-                entry.hash,
-                LOCAL_OWNER,
-                LOCAL_DEVICE,
-            ],
-        )?;
+        let entry = append_audit_tx(&tx, kind, correlation_id, detail_json)?;
         tx.commit()?;
         Ok(entry)
     }
@@ -742,29 +708,103 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(capability_id, principal_kind) DO UPDATE SET decision = excluded.decision",
-            params![
-                rule.capability_id.as_str(),
-                principal_kind_name(rule.principal),
-                rule.decision.as_str(),
-                LOCAL_OWNER,
-                LOCAL_DEVICE,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
-            [],
-        )?;
-        let version: i64 = tx.query_row(
-            "SELECT policy_version FROM registry_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
+        let version = upsert_policy_rule_tx(&tx, rule)?;
         tx.commit()?;
-        Ok(u64::try_from(version).unwrap_or(0))
+        Ok(version)
+    }
+
+    /// Persists a policy override and its audit record in one
+    /// transaction: an audit failure rolls the rule back, so no
+    /// unaudited grant is left behind. Returns the new version.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing is persisted then.
+    pub fn set_policy_rule_with_audit(
+        &mut self,
+        rule: &PolicyRule,
+        audit_kind: &str,
+        correlation_id: &str,
+        detail_json: &str,
+    ) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = upsert_policy_rule_tx(&tx, rule)?;
+        append_audit_tx(&tx, audit_kind, correlation_id, detail_json)?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// One persisted policy rule, if present.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn policy_rule(
+        &self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<Option<PolicyRule>, StoreError> {
+        let decision: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT decision FROM policy_rules
+                 WHERE capability_id = ?1 AND principal_kind = ?2",
+                params![capability_id.as_str(), principal_kind_name(principal)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(decision.map(|decision| PolicyRule {
+            capability_id: capability_id.clone(),
+            principal,
+            decision: parse_decision(&decision),
+        }))
+    }
+
+    /// Restores `previous` (or removes the rule when `previous` is
+    /// `None`) only if the currently stored rule is still exactly
+    /// `expected` — the value this caller wrote. If the user changed
+    /// the rule meanwhile (e.g. set a fresh `deny`), their rule is
+    /// left untouched and `false` is returned. The restore and its
+    /// audit record commit together.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure; nothing changes then.
+    pub fn restore_policy_rule_if_unchanged(
+        &mut self,
+        expected: &PolicyRule,
+        previous: Option<&PolicyRule>,
+        audit_kind: &str,
+        correlation_id: &str,
+        detail_json: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT decision FROM policy_rules
+                 WHERE capability_id = ?1 AND principal_kind = ?2",
+                params![
+                    expected.capability_id.as_str(),
+                    principal_kind_name(expected.principal)
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(expected.decision.as_str()) {
+            return Ok(false);
+        }
+        match previous {
+            Some(rule) => {
+                upsert_policy_rule_tx(&tx, rule)?;
+            }
+            None => {
+                delete_policy_rule_tx(&tx, &expected.capability_id, expected.principal)?;
+            }
+        }
+        append_audit_tx(&tx, audit_kind, correlation_id, detail_json)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Loads the policy engine (default matrix plus persisted overrides).
@@ -830,6 +870,26 @@ impl Store {
         }
         tx.commit()?;
         Ok(removed > 0)
+    }
+
+    /// Deletes a persisted policy rule only when it is an `allow`
+    /// (the shape registration grants write). A user-made `ask` or
+    /// `deny` is never deleted or loosened by revocation. Returns
+    /// whether an allow rule was removed.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn delete_policy_rule_if_allow(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = delete_allow_policy_rule_tx(&tx, capability_id, principal)?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Counts journal records in a given state.
@@ -937,4 +997,121 @@ pub fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Upserts one policy rule and bumps the policy version inside `tx`.
+pub(crate) fn upsert_policy_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rule: &PolicyRule,
+) -> Result<u64, StoreError> {
+    tx.execute(
+        "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(capability_id, principal_kind) DO UPDATE SET decision = excluded.decision",
+        params![
+            rule.capability_id.as_str(),
+            principal_kind_name(rule.principal),
+            rule.decision.as_str(),
+            LOCAL_OWNER,
+            LOCAL_DEVICE,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+        [],
+    )?;
+    let version: i64 = tx.query_row(
+        "SELECT policy_version FROM registry_meta WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(version).unwrap_or(0))
+}
+
+/// Deletes one policy rule inside `tx`, bumping the policy version
+/// when a row was removed. Returns whether a rule existed.
+pub(crate) fn delete_policy_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capability_id: &CapabilityId,
+    principal: PrincipalKind,
+) -> Result<bool, StoreError> {
+    let removed = tx.execute(
+        "DELETE FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+        params![capability_id.as_str(), principal_kind_name(principal)],
+    )?;
+    if removed > 0 {
+        tx.execute(
+            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+            [],
+        )?;
+    }
+    Ok(removed > 0)
+}
+
+/// Deletes one policy rule inside `tx` only when it is an `allow`;
+/// a user `ask`/`deny` survives revocation untouched.
+pub(crate) fn delete_allow_policy_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    capability_id: &CapabilityId,
+    principal: PrincipalKind,
+) -> Result<bool, StoreError> {
+    let removed = tx.execute(
+        "DELETE FROM policy_rules
+         WHERE capability_id = ?1 AND principal_kind = ?2 AND decision = 'allow'",
+        params![capability_id.as_str(), principal_kind_name(principal)],
+    )?;
+    if removed > 0 {
+        tx.execute(
+            "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+            [],
+        )?;
+    }
+    Ok(removed > 0)
+}
+
+/// Appends one audit entry inside an existing transaction, extending
+/// the same hash chain as [`Store::append_audit`], so a state change
+/// and its audit record commit or roll back together.
+pub(crate) fn append_audit_tx(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    correlation_id: &str,
+    detail_json: &str,
+) -> Result<AuditEntry, StoreError> {
+    let head: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (seq, prev_hash) = match head {
+        Some((seq, hash)) => (u64::try_from(seq).unwrap_or(0) + 1, hash),
+        None => (1, GENESIS_HASH.to_owned()),
+    };
+    let entry = AuditEntry::new(
+        seq,
+        now_unix_ms(),
+        kind.to_owned(),
+        correlation_id.to_owned(),
+        detail_json.to_owned(),
+        prev_hash,
+    );
+    tx.execute(
+        "INSERT INTO audit_log(seq, at_unix_ms, kind, correlation_id,
+            detail_json, prev_hash, hash, owner_id, device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            i64::try_from(entry.seq).unwrap_or(i64::MAX),
+            entry.at_unix_ms,
+            entry.kind,
+            entry.correlation_id,
+            entry.detail_json,
+            entry.prev_hash,
+            entry.hash,
+            LOCAL_OWNER,
+            LOCAL_DEVICE,
+        ],
+    )?;
+    Ok(entry)
 }

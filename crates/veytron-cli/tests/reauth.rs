@@ -533,3 +533,168 @@ fn schedule_creation_requires_confirmation_and_reauth() {
         "create persistent schedule",
     );
 }
+
+fn model_config() -> veytron_runtime::ModelProviderConfig {
+    use veytron_runtime::{
+        LatencyClass, Locality, ModelProviderConfig, ModelProviderKind, ModelTrait,
+    };
+    ModelProviderConfig {
+        id: "cloud".into(),
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://example.invalid/v1".into(),
+        locality: Locality::Cloud,
+        secret_name: Some("api_key".into()),
+        models: vec![ModelTrait {
+            model: "cloud-model".into(),
+            context_window_tokens: 128_000,
+            modalities: vec!["text".into()],
+            input_cost_micros_per_1k: 100,
+            output_cost_micros_per_1k: 100,
+            latency_class: LatencyClass::Low,
+            tool_calling: true,
+            streaming: true,
+        }],
+        enabled: true,
+    }
+}
+
+#[test]
+fn model_registration_requires_reauth_and_removal_revokes_only_allow() {
+    use veytron_core::CapabilityId;
+    use veytron_runtime::{PolicyRule, SecretStore, SecretValue};
+
+    let dir = temp_dir("model-grant-paths");
+    let db = dir.join("veytron.db");
+    let automation = Automation::open(&db, None, Arc::new(DenyApprover)).unwrap();
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let (deny_reauth, _calls) = reauthenticator(Mode::Deny, true, Duration::from_secs(5));
+    let agents = AgentService::with_parts(
+        automation.store(),
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        deny_reauth,
+    );
+    let key = SecretValue::new(b"test-key".to_vec());
+
+    // Denied re-auth: model registration persists nothing — no
+    // provider, no grant rules, no keychain entry.
+    assert!(
+        agents
+            .add_model_provider(&model_config(), Some(&key), true, true)
+            .is_err()
+    );
+    assert_eq!(agents.providers().unwrap().len(), 0);
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(rules.is_empty(), "no grant rules on refusal: {rules:?}");
+    assert!(
+        secrets
+            .get(&model_config().keychain_entry("local-owner"))
+            .is_err(),
+        "no key stored on refusal"
+    );
+
+    // Verified: registration writes llm.chat allow for user+agent.
+    let (allow_reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    agents.set_reauth(allow_reauth);
+    agents
+        .add_model_provider(&model_config(), Some(&key), true, true)
+        .unwrap();
+    assert_eq!(agents.providers().unwrap().len(), 1);
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    for principal in [PrincipalKind::User, PrincipalKind::Agent] {
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.capability_id.as_str() == "llm.chat"
+                    && rule.principal == principal
+                    && rule.decision == Decision::Allow),
+            "llm.chat allow for {principal:?}: {rules:?}"
+        );
+    }
+
+    // User tightens llm.chat/user to deny, then removes the model:
+    // the allow grant is revoked, the user deny is NOT deleted.
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        guard
+            .set_policy_rule(&PolicyRule {
+                capability_id: CapabilityId::parse("llm.chat").unwrap(),
+                principal: PrincipalKind::User,
+                decision: Decision::Deny,
+            })
+            .unwrap();
+    }
+    agents.remove_model_provider("cloud", true, true).unwrap();
+    assert_eq!(agents.providers().unwrap().len(), 0);
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.capability_id.as_str() == "llm.chat"
+                && rule.principal == PrincipalKind::User
+                && rule.decision == Decision::Deny),
+        "user deny survives model removal: {rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|rule| rule.decision == Decision::Allow),
+        "orphan allow revoked: {rules:?}"
+    );
+    assert!(
+        secrets
+            .get(&model_config().keychain_entry("local-owner"))
+            .is_err(),
+        "keychain entry deleted"
+    );
+}
+
+#[test]
+fn agent_removal_keeps_user_deny_and_ask_rules() {
+    use veytron_core::CapabilityId;
+    use veytron_runtime::PolicyRule;
+
+    let (automation, agents, _calls, dir) = designation_setup(
+        "agent-removal-deny",
+        Mode::Allow,
+        true,
+        Duration::from_secs(5),
+    );
+    // User tightens two of the registration grants after the fact.
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        for (capability, principal, decision) in [
+            ("llm.chat", PrincipalKind::Agent, Decision::Deny),
+            ("agent.run", PrincipalKind::User, Decision::Ask),
+        ] {
+            guard
+                .set_policy_rule(&PolicyRule {
+                    capability_id: CapabilityId::parse(capability).unwrap(),
+                    principal,
+                    decision,
+                })
+                .unwrap();
+        }
+    }
+    agents.remove_agent("lead", true, true).unwrap();
+    let (_version, rules) = veytron_cli::app::policy_list(&dir.join("veytron.db")).unwrap();
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.capability_id.as_str() == "llm.chat"
+                && rule.principal == PrincipalKind::Agent
+                && rule.decision == Decision::Deny),
+        "user deny survives agent removal: {rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.capability_id.as_str() == "agent.run"
+                && rule.principal == PrincipalKind::User
+                && rule.decision == Decision::Ask),
+        "user ask survives agent removal: {rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|rule| rule.decision == Decision::Allow),
+        "orphan allows revoked: {rules:?}"
+    );
+}
