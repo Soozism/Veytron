@@ -289,7 +289,9 @@ def handle(message):
             reply(req_id, {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": True},
-                                 "resources": {"listChanged": True}},
+                                 "resources": {"listChanged": True,
+                                               "subscribe": True},
+                                 "prompts": {"listChanged": True}},
                 "serverInfo": {"name": "alpha-fixture", "version": "1.2.3"},
             })
         elif method == "ping":
@@ -297,7 +299,28 @@ def handle(message):
         elif method == "tools/list":
             reply(req_id, {"tools": tools()})
         elif method == "tools/call":
+            token = (params.get("_meta") or {}).get("progressToken")
+            if token is not None:
+                send({"jsonrpc": "2.0", "method": "notifications/progress",
+                      "params": {"progressToken": token, "progress": 1,
+                                 "total": 2, "message": "halfway"}})
             reply(req_id, call_tool(params.get("name"), params.get("arguments") or {}))
+        elif method == "prompts/list":
+            reply(req_id, {"prompts": [{
+                "name": "greet", "description": "Greeting prompt",
+                "arguments": [{"name": "who", "required": True}]}]})
+        elif method == "prompts/get":
+            who = (params.get("arguments") or {}).get("who", "world")
+            reply(req_id, {"description": "Greeting prompt", "messages": [{
+                "role": "user",
+                "content": {"type": "text", "text": "hello " + str(who)}}]})
+        elif method == "resources/subscribe":
+            reply(req_id, {})
+            send({"jsonrpc": "2.0",
+                  "method": "notifications/resources/updated",
+                  "params": {"uri": params.get("uri", "")}})
+        elif method == "resources/unsubscribe":
+            reply(req_id, {})
         elif method == "resources/list":
             reply(req_id, {"resources": resources()})
         elif method == "resources/templates/list":

@@ -1472,3 +1472,87 @@ fn sampling_modifiers_without_max_tokens_are_a_clear_error() {
         assert!(stderr.contains("sampling-max-tokens"), "{args:?}: {stderr}");
     }
 }
+
+#[tokio::test]
+async fn mcp_prompt_resource_subscription_and_progress() {
+    let (harness, _report) = connect_alpha("prompt-progress", &[], |_, _| {}).await;
+    let session = harness
+        .host
+        .session("mcp-alpha")
+        .expect("alpha session registered");
+
+    let prompts = session.list_prompts().await.expect("prompts list");
+    assert_eq!(prompts["prompts"][0]["name"], "greet");
+    assert_eq!(prompts["untrusted"], true);
+
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("who".to_owned(), json!("alireza"));
+    let prompt = session
+        .get_prompt(
+            "greet",
+            Some(arguments),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("prompt get");
+    assert!(
+        prompt.to_string().contains("hello alireza"),
+        "prompt content: {prompt}"
+    );
+
+    // Subscription only for registered resources; update surfaces
+    // as an event.
+    let uri = format!("file://{}/readme.txt", harness.data_dir.display());
+    session
+        .subscribe_resource(&uri)
+        .await
+        .expect("subscribe registered resource");
+    assert!(
+        session
+            .subscribe_resource("file:///etc/passwd")
+            .await
+            .is_err(),
+        "unregistered uri must be refused"
+    );
+
+    // Tool invocation asks for progress; the notification surfaces
+    // as an event, not as a result.
+    let output = session
+        .invoke(
+            &CapabilityId::parse("mcp.alpha.echo").unwrap(),
+            json!({ "text": "hi" }),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("echo invoke");
+    assert!(output.to_string().contains("hi"));
+
+    // Notifications are asynchronous; poll briefly.
+    let mut saw_progress = false;
+    let mut saw_update = false;
+    for _ in 0..50 {
+        for event in session.events().await {
+            match event {
+                McpEvent::Progress { message, .. } => {
+                    saw_progress = message.as_deref() == Some("halfway");
+                }
+                McpEvent::ResourceUpdated { uri: updated } => {
+                    saw_update = updated == uri;
+                }
+                _ => {}
+            }
+        }
+        if saw_progress && saw_update {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_progress, "progress event recorded");
+    assert!(saw_update, "resource updated event recorded");
+    session
+        .unsubscribe_resource(&uri)
+        .await
+        .expect("unsubscribe");
+}

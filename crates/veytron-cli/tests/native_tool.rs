@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used, clippy::format_push_string)]
+#![allow(clippy::expect_used, clippy::format_push_string, clippy::items_after_statements)]
 
 //! Native tool package lifecycle (#82): signed install, hash
 //! tamper refusal, sandboxed execution.
@@ -214,5 +214,134 @@ async fn native_tool_install_and_sandboxed_run() {
     .await
     .expect("sandboxed run");
     assert_eq!(output["echo"]["text"], "hi");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_tool_archive_and_minisign_install() {
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    let dir = temp_dir("archive");
+    let package = dir.join("pkg");
+    std::fs::create_dir_all(&package).expect("pkg");
+    let script = format!("#!/usr/bin/python3\n{PROVIDER_PY}");
+    std::fs::write(package.join("provider.py"), &script).expect("script");
+    let manifest = serde_json::json!({
+        "id": "echo-tool", "name": "Echo", "version": "1.0.0", "protocol": "1.0",
+        "entrypoint": ["provider.py"],
+        "capabilities": [{
+            "id": "echo.read",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "side_effect": "none", "idempotency": "idempotent"
+        }],
+        "license": "MIT"
+    });
+    std::fs::write(
+        package.join("veytron-tool.json"),
+        serde_json::to_string_pretty(&manifest).expect("json"),
+    )
+    .expect("manifest");
+    let mut sums = String::new();
+    for name in ["provider.py", "veytron-tool.json"] {
+        let bytes = std::fs::read(package.join(name)).expect("read");
+        sums.push_str(&format!("{}  {}\n", hex(&Sha256::digest(&bytes)), name));
+    }
+    std::fs::write(package.join("SHA256SUMS"), &sums).expect("sums");
+
+    // Minisign ED (prehashed) signature over SHA256SUMS.
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keypair");
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse");
+    let key_id = [7_u8; 8];
+    let digest = {
+        use blake2::Digest as _;
+        blake2::Blake2b512::digest(sums.as_bytes())
+    };
+    let signature = keypair.sign(&digest);
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"ED");
+    blob.extend_from_slice(&key_id);
+    blob.extend_from_slice(signature.as_ref());
+    let trusted = "timestamp:1\tfile:SHA256SUMS";
+    let mut global_message = signature.as_ref().to_vec();
+    global_message.extend_from_slice(trusted.as_bytes());
+    let global = keypair.sign(&global_message);
+    let minisig = format!(
+        "untrusted comment: signature from test\n{}\ntrusted comment: {}\n{}\n",
+        base64::engine::general_purpose::STANDARD.encode(&blob),
+        trusted,
+        base64::engine::general_purpose::STANDARD.encode(global.as_ref())
+    );
+    std::fs::write(package.join("signature.minisig"), minisig).expect("minisig");
+    let mut pub_blob = Vec::new();
+    pub_blob.extend_from_slice(b"ED");
+    pub_blob.extend_from_slice(&key_id);
+    pub_blob.extend_from_slice(keypair.public_key().as_ref());
+    let public_key = base64::engine::general_purpose::STANDARD.encode(&pub_blob);
+
+    let verified = verify_package(&package, &public_key).expect("minisign verifies");
+    assert_eq!(verified.id, "echo-tool");
+
+    // Pack as tar.gz (ustar) and install from the archive.
+    fn tar_entry(name: &str, data: &[u8], mode: u32) -> Vec<u8> {
+        let mut header = [0_u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        for byte in &mut header[148..156] {
+            *byte = b' ';
+        }
+        let checksum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        let mut out = header.to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+        out
+    }
+    let mut tar = Vec::new();
+    for name in [
+        "provider.py",
+        "veytron-tool.json",
+        "SHA256SUMS",
+        "signature.minisig",
+    ] {
+        let data = std::fs::read(package.join(name)).expect("read");
+        tar.extend(tar_entry(name, &data, 0o755));
+    }
+    tar.extend([0_u8; 1024]);
+    let archive = dir.join("echo-tool.tar.gz");
+    let mut encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&archive).expect("archive"),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(&tar).expect("gzip");
+    encoder.finish().expect("gzip finish");
+
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).expect("data");
+    let mut store = Store::open(&data_dir.join("veytron.db")).expect("store");
+    let installed =
+        install_package(&mut store, &data_dir, &archive, &public_key).expect("archive install");
+    assert_eq!(installed["installed"], "echo-tool");
+
+    // Hostile archive: path escape is refused at extraction.
+    let mut evil_tar = tar_entry("../escape.txt", b"x", 0o644);
+    evil_tar.extend([0_u8; 1024]);
+    let evil = dir.join("evil.tar.gz");
+    let mut encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&evil).expect("evil"),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(&evil_tar).expect("gzip");
+    encoder.finish().expect("gzip finish");
+    assert!(
+        veytron_cli::native_tool::extract_archive(&evil, &dir.join("evil-out")).is_err(),
+        "path escape must be refused"
+    );
+    assert!(!dir.join("escape.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
