@@ -223,7 +223,7 @@ Deadline پیش‌فرض فراخوانی در همه تست‌ها ۶۰ ثان�
 
 ## ۸. خارج از دامنه MVP
 
-این‌ها در MVP نیستند و نبودشان نقص محسوب نمی‌شود: Slint UI، Mobile، Server و
+این‌ها در MVP نیستند و نبودشان نقص محسوب نمی‌شود: UI دسکتاپ GPUI، Mobile، Server و
 Sync، DuckDB، Knowledge Graph، NATS، تشخیص چهره، OAuth برای MCP راه دور و
 موتور Workflow بادوام کامل. از دامنه Agent و مدل هم این‌ها در MVP نیستند:
 `llm.embed` و `llm.vision` و `llm.transcribe`، تعیین Fallback برای Agent

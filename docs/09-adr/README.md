@@ -48,6 +48,7 @@
 | [0009](0009-scheduler-time-semantics.md) | Scheduler Time Semantics | Accepted | 2026-12-24 | — |
 | [0010](0010-remote-deferred-threat-model.md) | Remote Deferred, Threat Model Now | Accepted | 2026-12-24 | — |
 | [0011](0011-main-agent-and-model-capabilities.md) | User-Designated Main Agent and Models as Capabilities | Accepted | 2026-12-25 | — (بازتعریف جزئی چارچوب Agent در Baseline) |
+| [0012](0012-gpui-desktop-ui.md) | Desktop UI in GPUI, the Same UI Library as Veyhost | Accepted | 2026-12-28 | ارجاع‌های Slint در Baseline v3.2 |
 
 ## تصمیم‌های آینده محتمل
 
@@ -63,6 +64,10 @@
 تصمیم‌های Sampling از مسیر `llm.*` و Delegation Grant و Principal Chain
 به‌روز شدند؛ برای ADRهای 0005 و 0006 و 0007 و 0009 و 0010 یادداشت کوتاه
 v3.2 در همان سند ثبت شد. ADRهای 0001 و 0004 و 0008 در v3.2 دست نخورده‌اند.
+
+در 2026-12-28 ADR 0012 اضافه شد: کتابخانه UI دسکتاپ GPUI است، همان کتابخانه
+Veyhost، و ارجاع‌های Slint در Baseline v3.2 را جایگزین می‌کند؛ ADR 0001 فقط
+یادداشت جایگزینی گرفت و تصمیم Rust Core آن سر جایش ماند.
 
 ## اسناد مرتبط
 

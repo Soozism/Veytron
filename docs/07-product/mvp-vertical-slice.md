@@ -41,7 +41,7 @@ Veytron یک Runtime محلی است که در آن **Agent اصلی (Main Agent
 
 ### خارج از دامنه
 
-Slint UI، موبایل، Server و Sync و Remote، DuckDB، Knowledge Graph، NATS،
+UI دسکتاپ GPUI، موبایل، Server و Sync و Remote، DuckDB، Knowledge Graph، NATS،
 تشخیص چهره، موتور Workflow پایدار عمومی، Marketplace، Process Agent خارجی،
 قابلیت‌های `llm.embed` و `llm.vision` و `llm.transcribe`، Agent جایگزین
 (Fallback) و Delegation عمیق‌تر از سناریوی پذیرش. هر کدام فقط با نیاز

@@ -97,7 +97,7 @@ translations of the design set are welcome contributions.
 2. **Weeks 1–14** — vertical-slice MVP (part-time pace), exit criteria per week
    in [`docs/07-product/mvp-vertical-slice.md`](docs/07-product/mvp-vertical-slice.md)
 3. **After MVP** — stages gated on measured need, not architecture dependency:
-   desktop UI (Slint), HTTP MCP + OAuth, remote devices, knowledge layer
+   desktop UI (GPUI, the same UI library as Veyhost — ADR 0012), HTTP MCP + OAuth, remote devices, knowledge layer
 
 ## Contributing
 
