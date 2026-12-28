@@ -352,6 +352,7 @@ fn platform_focus() -> FocusObservation {
     FallbackFocusSource.current_focus()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program)
         .args(args)
