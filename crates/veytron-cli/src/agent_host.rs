@@ -646,6 +646,21 @@ impl AgentService {
             })
     }
 
+    /// Provider id of the strictly designated main agent, when one is
+    /// designated and enabled. Unlike [`Self::resolve_main`] this
+    /// never substitutes the fallback: a workflow `agent = "main"`
+    /// step pins this provider at run start (workflow.md §2), and no
+    /// designation means the step fails closed.
+    #[must_use]
+    pub fn designated_main_provider(&self) -> Option<String> {
+        let registry = self.registry().ok()?;
+        let main_id = registry.designation().main_agent_id.as_deref()?;
+        registry
+            .get(main_id)
+            .filter(|manifest| manifest.enabled)
+            .map(|manifest| format!("{AGENT_PROVIDER_PREFIX}{}", manifest.id))
+    }
+
     /// Runs the designated main agent (or fallback) on a task through
     /// the executor. Zero main agents is `agent_unavailable`;
     /// deterministic schedules/workflows are unaffected.

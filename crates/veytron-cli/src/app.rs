@@ -204,20 +204,37 @@ impl ProviderHandler for RuntimeHandler {
     }
 }
 
-/// Interactive TTY approver: shows the exact invocation and binding hash.
-/// Constructed only when stdin is a terminal; otherwise `DenyApprover`.
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Interactive TTY approver: shows the exact invocation, redacted
+/// input summary, destructive target and binding hash. Constructed
+/// only when stdin is a terminal; otherwise `DenyApprover`.
 pub struct TtyApprover;
 
 impl Approver for TtyApprover {
     fn approve(&self, request: &ApprovalRequest) -> bool {
         let mut stderr = std::io::stderr();
+        let target = request
+            .target_summary
+            .as_ref()
+            .map(|target| format!("\n  target:\n{}", indent(target)))
+            .unwrap_or_default();
         let _ = writeln!(
             stderr,
-            "approval required: {} via {} (side effect: {})\n  chain: {}\n  binding: {}\n  approve? [y/N] ",
+            "approval required: {} via {} (side effect: {}, trust: {}, trigger: {})\n  chain: {}\n  input:\n{}{}\n  binding: {}\n  approve exactly this invocation? [y/N] ",
             request.capability_id,
             request.provider_id,
             request.side_effect,
+            request.trust_tier,
+            request.trigger,
             request.chain_display,
+            indent(&request.input_summary),
+            target,
             request.binding_hash
         );
         let _ = stderr.flush();
