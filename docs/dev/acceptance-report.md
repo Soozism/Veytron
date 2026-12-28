@@ -113,3 +113,17 @@ independent security assessment (#35), CI activation (maintainer
 moves `docs/dev/ci-workflow.yml` to `.github/workflows/ci.yml`),
 production update-signing key, and the section 9 public-release
 manual items.
+
+## Windows real-hardware verification (2026-12-28)
+
+Verified by the maintainer on his Windows PC against `dev`:
+clean build (after PR #99/#100), `doctor` reports sandbox level
+`enforced` (AppContainer + Job Object, degraded notes stated),
+activity source reads the real foreground app (`Code`), agent
+registration and main-agent designation succeed through Windows
+Hello, cancelling Hello refuses with `permission_denied` and
+leaves the prior designation untouched, absent Hello fails closed
+with setup guidance, daemon start/status/stop work, and JSON
+inputs tolerate a PowerShell UTF-8 BOM (PR #101). Still unverified:
+macOS, polkit success path on a Linux desktop, MSI signing (#25),
+independent security assessment (#35).
