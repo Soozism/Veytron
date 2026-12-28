@@ -38,6 +38,33 @@ use crate::store::now_unix_ms;
 /// is on-time, not missed.
 pub const MISSED_GRACE_MS: i64 = 60_000;
 
+/// Audit kind recording a scheduler failure. `veytron status` and
+/// `veytron doctor` surface the latest entry of this kind, so a tick
+/// failure stays visible after the daemon stops.
+pub const SCHEDULER_FAILURE_AUDIT_KIND: &str = "scheduler_tick_failed";
+
+/// The most recent scheduler failure, with a sanitized, bounded
+/// message. Surfaced by `veytron status` and `veytron doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerFailure {
+    /// When the failure happened, unix milliseconds.
+    pub at_unix_ms: i64,
+    /// Sanitized, bounded failure message (phase-prefixed).
+    pub message: String,
+}
+
+impl SchedulerFailure {
+    /// Builds a failure from a phase and a raw message, sanitizing
+    /// and bounding the message for terminal/status display.
+    #[must_use]
+    pub fn new(at_unix_ms: i64, phase: &str, message: &str) -> Self {
+        Self {
+            at_unix_ms,
+            message: crate::terminal::sanitize_bounded(&format!("{phase}: {message}"), 1024),
+        }
+    }
+}
+
 /// Report of one scheduler tick.
 #[derive(Debug, Default, Serialize)]
 pub struct TickReport {
@@ -55,6 +82,29 @@ pub struct TickReport {
     pub failed: Vec<String>,
     /// Expired main-agent queue entries (never executed).
     pub expired: Vec<String>,
+    /// Tick-level failure, when the tick could not run cleanly
+    /// (refresh failure, store failure, or failed occurrences).
+    /// Never silently dropped: the daemon publishes it in its
+    /// status and it is audited.
+    pub error: Option<SchedulerFailure>,
+}
+
+/// Report of resuming incomplete runs at daemon startup.
+#[derive(Debug, Default)]
+pub struct ResumeReport {
+    /// Runs actually resumed.
+    pub resumed: usize,
+    /// Failure that kept some (or all) runs from resuming.
+    pub error: Option<SchedulerFailure>,
+}
+
+/// Report of reconciling claimed occurrences at daemon startup.
+#[derive(Debug, Default)]
+pub struct ReconcileReport {
+    /// Occurrences reconciled.
+    pub reconciled: usize,
+    /// Failure that kept some (or all) occurrences unreconciled.
+    pub error: Option<SchedulerFailure>,
 }
 
 /// Outcome of one fired occurrence. `terminal: false` is the queued
@@ -242,6 +292,12 @@ pub struct Automation {
     approver: Arc<dyn Approver>,
     agents: Arc<crate::agent_host::AgentService>,
     reauth: Arc<dyn Reauthenticator>,
+    /// Message and time of the last audited scheduler failure. A
+    /// tick that keeps failing the same way (e.g. every 30 s while
+    /// the store is broken) audits at most once an hour, not once
+    /// per tick; the failure is still reported, with a fresh
+    /// timestamp, on every tick.
+    last_audited_failure: Option<(String, i64)>,
 }
 
 impl Automation {
@@ -285,6 +341,7 @@ impl Automation {
             approver,
             agents,
             reauth: Arc::new(crate::reauth::OsReauthenticator::new()),
+            last_audited_failure: None,
         }
     }
 
@@ -323,11 +380,23 @@ impl Automation {
             })
     }
 
-    /// Reloads registry offers and policy from the store, e.g. after
-    /// registering agents/model providers in the same process.
+    /// Reloads registry offers and policy from the store. The daemon
+    /// calls this before every scheduler tick and every execution
+    /// (via [`Automation::tick`], [`Automation::run_workflow`] and
+    /// the resume paths), so a policy change or an agent/model
+    /// removal made by another process takes effect without a
+    /// daemon restart.
+    ///
+    /// Agent/model offers are store-owned: stale ones are pruned and
+    /// only new or changed ones are written, so refreshing on every
+    /// tick does not churn the registry version. Offers that exist
+    /// only in memory (connected MCP sessions) are preserved;
+    /// everything else comes fresh from the store.
     ///
     /// # Errors
-    /// [`AppError`] on store failure.
+    /// [`AppError`] on store failure. Callers must fail closed: a
+    /// failed refresh means the current snapshot/policy may be
+    /// stale, so nothing may execute under it.
     pub fn refresh(&mut self) -> Result<(), AppError> {
         let (registry, policy) = {
             let guard = self
@@ -353,15 +422,95 @@ impl Automation {
                 .map(|offer| offer.provider_id.as_str().to_owned())
                 .collect();
             guard.prune_agent_model_offers(&keep)?;
+            let persisted = guard.load_registry()?.snapshot();
             let mut guard = guard;
             for offer in &offers {
-                guard.upsert_offer(offer)?;
+                let unchanged = persisted
+                    .offers_for(&offer.descriptor.id)
+                    .iter()
+                    .any(|existing| existing == offer);
+                if !unchanged {
+                    guard.upsert_offer(offer)?;
+                }
             }
             (guard.load_registry()?, guard.load_policy()?)
         };
-        self.snapshot = registry.snapshot();
+        let persisted = registry.snapshot();
+        // Preserve in-memory-only offers (MCP sessions): providers
+        // that are neither store-owned agent/model offers nor in
+        // the persisted registry. Agent/model offers are never
+        // preserved, so a removal takes effect here.
+        let preserved: Vec<veytron_runtime::ProviderOffer> = self
+            .snapshot
+            .all_offers()
+            .filter(|offer| {
+                let provider = offer.provider_id.as_str();
+                !provider.starts_with(crate::agent_host::AGENT_PROVIDER_PREFIX)
+                    && !provider.starts_with(crate::agent_host::MODEL_PROVIDER_PREFIX)
+                    && !persisted
+                        .offers_for(&offer.descriptor.id)
+                        .iter()
+                        .any(|existing| existing.provider_id == offer.provider_id)
+            })
+            .cloned()
+            .collect();
+        self.snapshot = if preserved.is_empty() {
+            persisted
+        } else {
+            let version = persisted.version.max(self.snapshot.version);
+            let mut offers: Vec<veytron_runtime::ProviderOffer> =
+                persisted.all_offers().cloned().collect();
+            offers.extend(preserved);
+            veytron_runtime::Registry::restore(version, offers)
+                .map_err(|error| AppError::InvalidInput(error.to_string()))?
+                .snapshot()
+        };
         self.policy = policy;
         Ok(())
+    }
+
+    /// Records a scheduler failure: audits it (a distinct message,
+    /// or the same message again after an hour) and returns it for
+    /// the caller to publish in status/doctor. The message is
+    /// sanitized before it reaches the audit log or any status
+    /// surface.
+    fn record_scheduler_failure(
+        &mut self,
+        at_unix_ms: i64,
+        phase: &str,
+        message: &str,
+    ) -> SchedulerFailure {
+        /// Re-audit window for an identical consecutive failure.
+        const REAUDIT_AFTER_MS: i64 = 3_600_000;
+        let failure = SchedulerFailure::new(at_unix_ms, phase, message);
+        tracing::error!(error = %failure.message, "scheduler failure");
+        let already_audited =
+            self.last_audited_failure
+                .as_ref()
+                .is_some_and(|(last_message, last_at)| {
+                    last_message == &failure.message
+                        && at_unix_ms.saturating_sub(*last_at) < REAUDIT_AFTER_MS
+                });
+        if !already_audited {
+            self.audit(
+                SCHEDULER_FAILURE_AUDIT_KIND,
+                "scheduler",
+                &json!({
+                    "at_unix_ms": failure.at_unix_ms,
+                    "phase": phase,
+                    "message": failure.message,
+                }),
+            );
+            self.last_audited_failure = Some((failure.message.clone(), at_unix_ms));
+        }
+        failure
+    }
+
+    /// Refreshes before an execution, recording and returning the
+    /// failure instead of executing under a stale snapshot/policy.
+    fn refresh_or_record(&mut self, at_unix_ms: i64, phase: &str) -> Result<(), SchedulerFailure> {
+        self.refresh()
+            .map_err(|error| self.record_scheduler_failure(at_unix_ms, phase, &error.to_string()))
     }
 
     /// Shared store handle.
@@ -415,8 +564,21 @@ impl Automation {
     }
 
     fn audit(&self, kind: &str, correlation_id: &str, detail: &Value) {
-        if let Ok(mut guard) = self.store.lock() {
-            let _ = guard.append_audit(kind, correlation_id, &detail.to_string());
+        // An audit append that fails must not vanish silently: the
+        // action it describes would otherwise look clean.
+        match self.store.lock() {
+            Ok(mut guard) => {
+                if let Err(error) = guard.append_audit(kind, correlation_id, &detail.to_string()) {
+                    tracing::error!(
+                        kind,
+                        error = %crate::terminal::sanitize_bounded(&error.to_string(), 1024),
+                        "audit append failed"
+                    );
+                }
+            }
+            Err(_) => {
+                tracing::error!(kind, "audit append failed: store lock poisoned");
+            }
         }
     }
 
@@ -583,15 +745,19 @@ impl Automation {
     }
 
     /// Runs a registered workflow manually (interactive approver).
+    /// Registry/policy are refreshed first; a failed refresh fails
+    /// closed instead of executing under a stale snapshot.
     ///
     /// # Errors
-    /// [`AppError`] on unknown workflow or run failure.
+    /// [`AppError`] on refresh failure, unknown workflow or run failure.
     pub async fn run_workflow(
-        &self,
+        &mut self,
         workflow_id: &str,
         version: Option<&str>,
         input: Value,
     ) -> Result<RunRecord, AppError> {
+        self.refresh_or_record(now_unix_ms(), "refresh")
+            .map_err(|failure| AppError::InvalidInput(failure.message))?;
         let workflow = self.load_workflow(workflow_id, version)?;
         self.engine(false)
             .start_run(
@@ -607,37 +773,70 @@ impl Automation {
             .map_err(workflow_error)
     }
 
-    /// Resumes an incomplete run (crash recovery).
+    /// Resumes an incomplete run (crash recovery). Registry/policy
+    /// are refreshed first; a failed refresh fails closed.
     ///
     /// # Errors
-    /// [`AppError`] on unknown run or failure.
-    pub async fn resume_run(&self, run_id: &str) -> Result<RunRecord, AppError> {
+    /// [`AppError`] on refresh failure, unknown run or failure.
+    pub async fn resume_run(&mut self, run_id: &str) -> Result<RunRecord, AppError> {
+        self.refresh_or_record(now_unix_ms(), "refresh")
+            .map_err(|failure| AppError::InvalidInput(failure.message))?;
+        self.resume_run_refreshed(run_id).await
+    }
+
+    async fn resume_run_refreshed(&self, run_id: &str) -> Result<RunRecord, AppError> {
         self.engine(true)
             .resume_run(run_id)
             .await
             .map_err(workflow_error)
     }
 
-    /// Resumes every incomplete run; returns how many were resumed.
-    /// Waiting runs whose unknown step needs a user decision stay
-    /// waiting and are not counted as failures.
-    pub async fn resume_incomplete(&self) -> usize {
+    /// Resumes every incomplete run. Registry/policy are refreshed
+    /// first; a failed refresh resumes nothing (fail-closed) and is
+    /// reported and audited. Waiting runs whose unknown step needs
+    /// a user decision stay waiting and are not counted as
+    /// failures; a run that fails to resume is reported, never
+    /// silently skipped.
+    pub async fn resume_incomplete(&mut self) -> ResumeReport {
+        let mut report = ResumeReport::default();
+        if let Err(failure) = self.refresh_or_record(now_unix_ms(), "refresh") {
+            report.error = Some(failure);
+            return report;
+        }
         let runs = {
-            let Ok(guard) = self.store.lock() else {
-                return 0;
-            };
-            guard.incomplete_runs().unwrap_or_default()
+            let runs = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|guard| guard.incomplete_runs().map_err(|error| error.to_string()));
+            match runs {
+                Ok(runs) => runs,
+                Err(message) => {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_unix_ms(), "resume", &message));
+                    return report;
+                }
+            }
         };
-        let mut resumed = 0;
         for run in runs {
             if run.state == RunState::Waiting {
                 continue;
             }
-            if self.resume_run(&run.run_id).await.is_ok() {
-                resumed += 1;
+            match self.resume_run_refreshed(&run.run_id).await {
+                Ok(_) => report.resumed += 1,
+                Err(error) => {
+                    report.error = Some(self.record_scheduler_failure(
+                        now_unix_ms(),
+                        "resume",
+                        &format!("run {}: {error}", run.run_id),
+                    ));
+                }
             }
         }
-        resumed
+        if report.error.is_none() {
+            self.last_audited_failure = None;
+        }
+        report
     }
 
     /// Creates a schedule after validating the definition and its
@@ -765,18 +964,42 @@ impl Automation {
         Ok(schedule)
     }
 
-    /// One scheduler tick at `now_ms`: expire past-TTL agent-queue
-    /// entries, drain queued main-agent requests whose agent is back,
-    /// fire queued overlap occurrences whose slot freed, then claim
-    /// and fire every due occurrence of every enabled schedule.
-    /// Execution is unattended: anything outside the approved scope is
-    /// denied, not prompted. The daemon ticks at least every 30 s, so
-    /// a returning main agent drains its queue without a new
-    /// occurrence having to fire first.
-    pub async fn tick(&self, now_ms: i64) -> TickReport {
+    /// One scheduler tick at `now_ms`: refresh registry/policy from
+    /// the store, expire agent queue, fire queued overlap
+    /// occurrences whose slot freed, then claim and fire every due
+    /// occurrence of every enabled schedule. Execution is
+    /// unattended: anything outside the approved scope is denied,
+    /// not prompted.
+    ///
+    /// The refresh is what makes a policy change or an agent/model
+    /// removal apply to a long-running daemon without a restart.
+    /// If it fails, the tick fails closed — nothing expires, claims
+    /// or executes under a possibly stale snapshot — and the
+    /// failure is audited and returned in [`TickReport::error`].
+    /// Store failures mid-tick and failed occurrences are likewise
+    /// reported in `error`, never swallowed.
+    pub async fn tick(&mut self, now_ms: i64) -> TickReport {
         let mut report = TickReport::default();
-        if let Ok(mut guard) = self.store.lock() {
-            report.expired = guard.expire_agent_queue(now_ms).unwrap_or_default();
+        if let Err(failure) = self.refresh_or_record(now_ms, "refresh") {
+            report.error = Some(failure);
+            return report;
+        }
+        let expired = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|mut guard| {
+                guard
+                    .expire_agent_queue(now_ms)
+                    .map_err(|error| error.to_string())
+            });
+        match expired {
+            Ok(expired) => report.expired = expired,
+            Err(message) => {
+                report.error =
+                    Some(self.record_scheduler_failure(now_ms, "expire_agent_queue", &message));
+                return report;
+            }
         }
         for occurrence_id in &report.expired {
             self.audit(
@@ -794,10 +1017,19 @@ impl Automation {
         self.drain_agent_queue(now_ms, &mut report).await;
         self.fire_queued(now_ms, &mut report).await;
         let schedules = {
-            let Ok(guard) = self.store.lock() else {
-                return report;
-            };
-            guard.list_schedules().unwrap_or_default()
+            let schedules = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|guard| guard.list_schedules().map_err(|error| error.to_string()));
+            match schedules {
+                Ok(schedules) => schedules,
+                Err(message) => {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_ms, "list_schedules", &message));
+                    return report;
+                }
+            }
         };
         for schedule in schedules {
             if schedule.state != ScheduleState::Enabled {
@@ -817,35 +1049,98 @@ impl Automation {
             }
             self.tick_schedule(&schedule, now_ms, &mut report).await;
         }
+        if report.error.is_none() && !report.failed.is_empty() {
+            let message = format!("failed occurrences: {}", report.failed.join(", "));
+            report.error = Some(self.record_scheduler_failure(now_ms, "execution", &message));
+        }
+        if report.error.is_none() {
+            self.last_audited_failure = None;
+        }
         report
     }
 
-    async fn fire_queued(&self, now_ms: i64, report: &mut TickReport) {
-        let queued = {
-            let Ok(guard) = self.store.lock() else {
+    async fn fire_queued(&mut self, now_ms: i64, report: &mut TickReport) {
+        let queued = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|guard| {
+                guard
+                    .queued_occurrences()
+                    .map_err(|error| error.to_string())
+            });
+        let queued = match queued {
+            Ok(queued) => queued,
+            Err(message) => {
+                report.error = Some(self.record_scheduler_failure(now_ms, "fire_queued", &message));
                 return;
-            };
-            guard.queued_occurrences().unwrap_or_default()
+            }
         };
         for record in queued {
-            let (schedule, running) = {
-                let Ok(guard) = self.store.lock() else {
-                    return;
-                };
-                let schedule = guard.load_schedule(&record.schedule_id).ok().flatten();
-                let running = guard
-                    .count_occurrences(&record.schedule_id, &["fired"])
-                    .unwrap_or(0);
-                (schedule, running)
+            let loaded = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|guard| {
+                    let schedule = guard
+                        .load_schedule(&record.schedule_id)
+                        .map_err(|error| error.to_string())?;
+                    let running = guard
+                        .count_occurrences(&record.schedule_id, &["fired"])
+                        .map_err(|error| error.to_string())?;
+                    Ok((schedule, running))
+                });
+            let (schedule, running) = match loaded {
+                Ok(loaded) => loaded,
+                Err(message) => {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_ms, "fire_queued", &message));
+                    continue;
+                }
             };
             let Some(schedule) = schedule else {
+                // Queued occurrence whose schedule was deleted: it
+                // can never fire, so close it explicitly instead of
+                // leaving it queued (and invisible) forever.
+                let detail = "schedule deleted before queued occurrence fired";
+                let closed = self
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_owned())
+                    .and_then(|guard| {
+                        guard
+                            .update_occurrence(
+                                &record.occurrence_id,
+                                "failed",
+                                Some(detail),
+                                Some(now_ms),
+                            )
+                            .map_err(|error| error.to_string())
+                    });
+                if let Err(message) = closed {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_ms, "fire_queued", &message));
+                }
+                report.failed.push(record.occurrence_id.clone());
                 continue;
             };
             if running > 0 {
                 continue;
             }
-            if let Ok(guard) = self.store.lock() {
-                let _ = guard.update_occurrence(&record.occurrence_id, "fired", None, None);
+            let claimed = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|guard| {
+                    guard
+                        .update_occurrence(&record.occurrence_id, "fired", None, None)
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(message) = claimed {
+                // The claim state is unknown; executing anyway
+                // could double-fire, so fail closed for this one.
+                report.error = Some(self.record_scheduler_failure(now_ms, "fire_queued", &message));
+                continue;
             }
             self.execute_occurrence(&schedule, &record, now_ms, report)
                 .await;
@@ -853,7 +1148,7 @@ impl Automation {
     }
 
     #[allow(clippy::too_many_lines)] // claim + audit + fire in one place
-    async fn tick_schedule(&self, schedule: &Schedule, now_ms: i64, report: &mut TickReport) {
+    async fn tick_schedule(&mut self, schedule: &Schedule, now_ms: i64, report: &mut TickReport) {
         let Some(next_fire) = schedule.next_fire_at_ms else {
             return;
         };
@@ -861,24 +1156,34 @@ impl Automation {
         let plan = match plan_missed(schedule, next_fire - 1, now_ms) {
             Ok(plan) => plan,
             Err(error) => {
-                self.mark_broken(schedule, &error.to_string());
+                if let Some(message) = self.mark_broken(schedule, &error.to_string()) {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_ms, "mark_broken", &message));
+                }
                 report.failed.push(schedule.id.clone());
                 return;
             }
         };
-        let (running, already_queued) = {
-            let Ok(guard) = self.store.lock() else {
-                return;
-            };
-            (
-                guard
+        let counts = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|guard| {
+                let running = guard
                     .count_occurrences(&schedule.id, &["fired"])
-                    .unwrap_or(0),
-                guard
+                    .map_err(|error| error.to_string())?;
+                let queued = guard
                     .count_occurrences(&schedule.id, &["queued"])
-                    .unwrap_or(0)
-                    > 0,
-            )
+                    .map_err(|error| error.to_string())?;
+                Ok((running, queued > 0))
+            });
+        let (running, already_queued) = match counts {
+            Ok(counts) => counts,
+            Err(message) => {
+                report.error =
+                    Some(self.record_scheduler_failure(now_ms, "tick_schedule", &message));
+                return;
+            }
         };
         let mut records: Vec<OccurrenceRecord> = Vec::new();
         let mut to_fire: Vec<OccurrenceRecord> = Vec::new();
@@ -935,21 +1240,32 @@ impl Automation {
         let mut updated = schedule.clone();
         updated.next_fire_at_ms = new_next;
         updated.state = new_state;
-        let inserted = {
-            let Ok(mut guard) = self.store.lock() else {
+        let claimed = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|mut guard| {
+                guard
+                    .claim_occurrences(
+                        &schedule.id,
+                        Some(next_fire),
+                        &records,
+                        new_next,
+                        new_state,
+                        &updated,
+                    )
+                    .map_err(|error| error.to_string())
+            });
+        let inserted = match claimed {
+            Ok(inserted) => inserted,
+            Err(message) => {
+                // A claim failure is not "another tick won": the
+                // occurrences were not claimed and must not fire,
+                // and the failure must be visible.
+                report.error =
+                    Some(self.record_scheduler_failure(now_ms, "claim_occurrences", &message));
                 return;
-            };
-            guard
-                .claim_occurrences(
-                    &schedule.id,
-                    Some(next_fire),
-                    &records,
-                    new_next,
-                    new_state,
-                    &updated,
-                )
-                .ok()
-                .flatten()
+            }
         };
         let Some(inserted) = inserted else {
             // Another tick claimed this window; firing again would
@@ -1007,21 +1323,34 @@ impl Automation {
         }
     }
 
-    fn mark_broken(&self, schedule: &Schedule, reason: &str) {
+    /// Marks a schedule broken and audits it. Returns the store
+    /// failure when the broken state could not be persisted, so
+    /// the caller can surface it instead of assuming it stuck.
+    fn mark_broken(&self, schedule: &Schedule, reason: &str) -> Option<String> {
         let mut broken = schedule.clone();
         broken.state = ScheduleState::Broken;
-        if let Ok(guard) = self.store.lock() {
-            let _ = guard.upsert_schedule(&broken);
-        }
+        let persisted = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|guard| {
+                guard
+                    .upsert_schedule(&broken)
+                    .map_err(|error| error.to_string())
+            });
         self.audit(
             "schedule_broken",
             &schedule.id,
-            &json!({"schedule_id": schedule.id, "reason": reason}),
+            &json!({
+                "schedule_id": schedule.id,
+                "reason": crate::terminal::sanitize_bounded(reason, 1024),
+            }),
         );
+        persisted.err()
     }
 
     async fn execute_occurrence(
-        &self,
+        &mut self,
         schedule: &Schedule,
         record: &OccurrenceRecord,
         now_ms: i64,
@@ -1097,15 +1426,26 @@ impl Automation {
                 )
             }
         };
-        if let Ok(guard) = self.store.lock() {
-            // A queued main-agent request is not finished: no finish
-            // instant, so nothing downstream can read it as done.
-            let _ = guard.update_occurrence(
-                &record.occurrence_id,
-                &status,
-                detail.as_deref(),
-                terminal.then(now_unix_ms),
-            );
+        let recorded = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|guard| {
+                guard
+                    .update_occurrence(
+                        &record.occurrence_id,
+                        &status,
+                        detail.as_deref(),
+                        // A queued main-agent request is not finished:
+                        // no finish instant, so nothing downstream can
+                        // read it as done.
+                        terminal.then(now_unix_ms),
+                    )
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(message) = recorded {
+            report.error =
+                Some(self.record_scheduler_failure(now_ms, "record_occurrence", &message));
         }
         if terminal {
             self.audit(
@@ -1447,8 +1787,11 @@ impl Automation {
     ) -> Result<OccurrenceOutcome, (ErrorKind, String)> {
         let workflow = self.load_workflow(workflow_id, version).map_err(|error| {
             // Deleted target: schedule goes broken, never silently runs.
-            self.mark_broken(schedule, &error.to_string());
-            (ErrorKind::NotFound, error.to_string())
+            let mut message = error.to_string();
+            if let Some(persist_error) = self.mark_broken(schedule, &message) {
+                message = format!("{message}; marking schedule broken failed: {persist_error}");
+            }
+            (ErrorKind::NotFound, message)
         })?;
         let mut run_input = input.clone();
         // Inject run.date from the scheduled local date when the
@@ -1572,24 +1915,44 @@ impl Automation {
     /// close their occurrence, occurrences with no run are marked
     /// failed explicitly and never re-fired (exactly-once). Call at
     /// daemon startup under the daemon lock, after resuming runs.
+    /// Store failures are reported and audited, never swallowed.
     #[must_use]
-    pub fn reconcile_occurrences(&self) -> usize {
-        let unfinished = {
-            let Ok(guard) = self.store.lock() else {
-                return 0;
-            };
-            guard.unfinished_occurrences().unwrap_or_default()
-        };
-        let mut reconciled = 0;
-        for record in unfinished {
-            let run = {
-                let Ok(guard) = self.store.lock() else {
-                    return reconciled;
-                };
+    pub fn reconcile_occurrences(&mut self) -> ReconcileReport {
+        let mut report = ReconcileReport::default();
+        let unfinished = self
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_owned())
+            .and_then(|guard| {
                 guard
-                    .run_for_occurrence(&record.occurrence_id)
-                    .ok()
-                    .flatten()
+                    .unfinished_occurrences()
+                    .map_err(|error| error.to_string())
+            });
+        let unfinished = match unfinished {
+            Ok(unfinished) => unfinished,
+            Err(message) => {
+                report.error =
+                    Some(self.record_scheduler_failure(now_unix_ms(), "reconcile", &message));
+                return report;
+            }
+        };
+        for record in unfinished {
+            let run = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|guard| {
+                    guard
+                        .run_for_occurrence(&record.occurrence_id)
+                        .map_err(|error| error.to_string())
+                });
+            let run = match run {
+                Ok(run) => run,
+                Err(message) => {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_unix_ms(), "reconcile", &message));
+                    continue;
+                }
             };
             let (status, detail) = match &run {
                 Some(run) if run.state == RunState::Succeeded => {
@@ -1606,30 +1969,43 @@ impl Automation {
                 ),
             };
             let mut queue_closed = false;
-            if let Ok(mut guard) = self.store.lock() {
-                let _ = guard.update_occurrence(
-                    &record.occurrence_id,
-                    status,
-                    Some(&detail),
-                    Some(now_unix_ms()),
-                );
-                // A main-agent request claimed before the crash closes
-                // with the same outcome instead of staying `claimed`
-                // forever; it is never re-executed (exactly-once).
-                queue_closed = guard
-                    .finish_agent_request(
-                        &record.occurrence_id,
-                        if status == "completed" {
-                            "completed"
-                        } else {
-                            "failed"
-                        },
-                        status,
-                        Some(&detail),
-                        now_unix_ms(),
-                    )
-                    .unwrap_or(false);
-                reconciled += 1;
+            let closed = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|mut guard| {
+                    guard
+                        .update_occurrence(
+                            &record.occurrence_id,
+                            status,
+                            Some(&detail),
+                            Some(now_unix_ms()),
+                        )
+                        .map_err(|error| error.to_string())?;
+                    // A main-agent request claimed before the crash
+                    // closes with the same outcome instead of staying
+                    // `claimed` forever; never re-executed.
+                    queue_closed = guard
+                        .finish_agent_request(
+                            &record.occurrence_id,
+                            if status == "completed" {
+                                "completed"
+                            } else {
+                                "failed"
+                            },
+                            status,
+                            Some(&detail),
+                            now_unix_ms(),
+                        )
+                        .unwrap_or(false);
+                    Ok(())
+                });
+            match closed {
+                Ok(()) => report.reconciled += 1,
+                Err(message) => {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_unix_ms(), "reconcile", &message));
+                }
             }
             if queue_closed {
                 self.audit(
@@ -1648,7 +2024,10 @@ impl Automation {
                 );
             }
         }
-        reconciled
+        if report.error.is_none() {
+            self.last_audited_failure = None;
+        }
+        report
     }
 
     /// Earliest next fire across enabled schedules (daemon sleep bound).

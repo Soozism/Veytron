@@ -600,6 +600,33 @@ impl Store {
         Ok(entries)
     }
 
+    /// Latest audit entry of one kind, if any.
+    ///
+    /// # Errors
+    /// [`StoreError`] on query failure.
+    pub fn latest_audit_entry(&self, kind: &str) -> Result<Option<AuditEntry>, StoreError> {
+        let entry = self
+            .conn
+            .query_row(
+                "SELECT seq, at_unix_ms, kind, correlation_id, detail_json, prev_hash, hash
+                 FROM audit_log WHERE kind = ?1 ORDER BY seq DESC LIMIT 1",
+                params![kind],
+                |row| {
+                    Ok(AuditEntry {
+                        seq: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        at_unix_ms: row.get(1)?,
+                        kind: row.get(2)?,
+                        correlation_id: row.get(3)?,
+                        detail_json: row.get(4)?,
+                        prev_hash: row.get(5)?,
+                        hash: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(entry)
+    }
+
     /// Records intent with resolution and policy inputs for replay.
     ///
     /// # Errors

@@ -155,7 +155,7 @@ fn setup(name: &str) -> Setup {
 impl Setup {
     /// Creates the hourly main-agent schedule and fires it once with
     /// no main agent designated, so the request lands in the queue.
-    async fn queue_one(&self, queue_ttl_seconds: u64) -> String {
+    async fn queue_one(&mut self, queue_ttl_seconds: u64) -> String {
         self.automation
             .create_schedule(
                 Schedule {

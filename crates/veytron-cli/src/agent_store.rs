@@ -290,10 +290,19 @@ impl Store {
             }
         }
         drop(statement);
+        let pruned = !stale.is_empty();
         for (provider_id, capability_id) in stale {
             self.conn.execute(
                 "DELETE FROM registry_offers WHERE provider_id = ?1 AND capability_id = ?2",
                 params![provider_id, capability_id],
+            )?;
+        }
+        if pruned {
+            // A removal is a registry change: bump the version so
+            // snapshots before/after are distinguishable.
+            self.conn.execute(
+                "UPDATE registry_meta SET registry_version = registry_version + 1 WHERE id = 1",
+                [],
             )?;
         }
         Ok(())
