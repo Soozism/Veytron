@@ -5,7 +5,11 @@
 //! for crash resume, compensation of succeeded steps only, and
 //! registration-time approved sensitive scope. A step whose resolved
 //! input deviates from the approved scope asks again through the normal
-//! executor approval path; it never silently runs.
+//! executor approval path; it never silently runs. Compensation and
+//! agent steps are scope-checked the same way: compensation binds a
+//! pinned provider plus input constraints (untrusted output-fed fields
+//! have no approved bound and always ask), and an agent step binds its
+//! identity and budget.
 //!
 //! Only a [`RegisteredWorkflow`] can execute. A draft (see `authoring`)
 //! is a different type with no execution path, cannot be scheduled and
@@ -286,6 +290,19 @@ pub enum ScopeConstraint {
         /// Reference it is fed from.
         reference: String,
     },
+    /// Compensation field fed by untrusted data (a prior step's output
+    /// or run input) with no approved bound inherited from a
+    /// scope-constrained step input. Registration records it so the
+    /// preview shows it, but it is never inside the approved scope:
+    /// `check_scope` always fails, so the invocation needs fresh
+    /// interactive approval (denied unattended) instead of silently
+    /// running on tool/MCP-supplied values.
+    UnboundedReference {
+        /// Field path.
+        field: String,
+        /// Reference it is fed from.
+        reference: String,
+    },
 }
 
 /// Approved sensitive scope of one step, captured at registration.
@@ -314,6 +331,13 @@ pub struct StepScope {
 pub struct ApprovedScope {
     /// Per-step scope for every step that invokes a capability/agent.
     pub steps: Vec<StepScope>,
+    /// Per-step compensation scope (provider pinned at registration,
+    /// input constraints derived from the compensation template).
+    /// `default` so scopes registered before compensation scope
+    /// existed still deserialize; an absent entry is fail-closed at
+    /// run time (fresh approval, never silent scope approval).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compensations: Vec<StepScope>,
 }
 
 impl ApprovedScope {
@@ -321,6 +345,12 @@ impl ApprovedScope {
     #[must_use]
     pub fn for_step(&self, step_id: &str) -> Option<&StepScope> {
         self.steps.iter().find(|s| s.step_id == step_id)
+    }
+
+    /// Compensation scope entry for one step.
+    #[must_use]
+    pub fn for_compensation(&self, step_id: &str) -> Option<&StepScope> {
+        self.compensations.iter().find(|s| s.step_id == step_id)
     }
 }
 
@@ -662,18 +692,41 @@ pub fn validate_definition(
                     ));
                 }
                 // Agent steps are sensitive scope: the agent identity and
-                // budget are part of what registration approves.
+                // budget are part of what registration approves, and the
+                // runtime checks the actual invocation against both
+                // (`check_scope`). A named agent pins its provider by the
+                // `agent-<id>` convention (agent_loop.rs); `main` is
+                // resolved and pinned at run start (workflow.md §2), so
+                // its scope binds the role, not a concrete provider.
                 scope.steps.push(StepScope {
                     step_id: step.id.clone(),
                     capability_id: "agent.run".to_owned(),
                     major_version: 1,
                     side_effect: SideEffect::External,
                     decision: Decision::Ask,
-                    constraints: vec![ScopeConstraint::Exact {
-                        field: "$.agent".to_owned(),
-                        value: Value::String(agent.clone()),
-                    }],
-                    provider_id: None,
+                    constraints: vec![
+                        ScopeConstraint::Exact {
+                            field: "$.agent".to_owned(),
+                            value: Value::String(agent.clone()),
+                        },
+                        ScopeConstraint::Exact {
+                            field: "$.budget.max_tokens".to_owned(),
+                            value: Value::from(budget.max_tokens),
+                        },
+                        ScopeConstraint::Exact {
+                            field: "$.budget.max_cost_micros".to_owned(),
+                            value: Value::from(budget.max_cost_micros),
+                        },
+                        ScopeConstraint::Exact {
+                            field: "$.budget.max_steps".to_owned(),
+                            value: Value::from(budget.max_steps),
+                        },
+                        ScopeConstraint::Exact {
+                            field: "$.budget.max_wall_time_ms".to_owned(),
+                            value: Value::from(budget.max_wall_time_ms),
+                        },
+                    ],
+                    provider_id: (agent != "main").then(|| format!("agent-{agent}")),
                 });
             }
         }
@@ -722,6 +775,23 @@ pub fn validate_definition(
                             ),
                         ));
                     }
+                    // Compensation is sensitive scope exactly like a step:
+                    // pin the provider chosen at registration and derive
+                    // input constraints, so a run-time compensation fed
+                    // by untrusted prior-step output cannot silently run
+                    // outside what the user approved.
+                    scope.compensations.push(StepScope {
+                        step_id: step.id.clone(),
+                        capability_id: compensation.capability_id.as_str().to_owned(),
+                        major_version: compensation.major_version,
+                        side_effect: offer.descriptor.side_effect,
+                        decision,
+                        constraints: derive_compensation_constraints(
+                            &compensation.input,
+                            &definition.steps,
+                        ),
+                        provider_id: Some(offer.provider_id.as_str().to_owned()),
+                    });
                 }
             }
         }
@@ -779,6 +849,98 @@ fn derive_into(value: &Value, field: &str, out: &mut Vec<ScopeConstraint>) {
     }
 }
 
+/// Derives compensation input constraints. Literals and templates
+/// bound the value directly. A reference to a step's *input* inherits
+/// the bound that step's own input template carries (e.g. deleting
+/// exactly the templated path the write step was approved for). Any
+/// other reference — a prior step's output (untrusted tool/MCP data)
+/// or run input — has no approved bound and becomes
+/// [`ScopeConstraint::UnboundedReference`], which always needs fresh
+/// approval at run time.
+fn derive_compensation_constraints(input: &Value, steps: &[Step]) -> Vec<ScopeConstraint> {
+    let mut out = Vec::new();
+    derive_compensation_into(input, "$", steps, 0, &mut out);
+    out
+}
+
+fn derive_compensation_into(
+    value: &Value,
+    field: &str,
+    steps: &[Step],
+    depth: usize,
+    out: &mut Vec<ScopeConstraint>,
+) {
+    // Input-template references only ever point at earlier steps, so
+    // inheritance terminates; the cap is a fail-closed backstop.
+    if depth > 32 {
+        out.push(ScopeConstraint::UnboundedReference {
+            field: field.to_owned(),
+            reference: "<reference chain too deep>".to_owned(),
+        });
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some(reference) = map.get("ref").and_then(Value::as_str)
+            {
+                if let Some(template) = step_input_template(steps, reference) {
+                    derive_compensation_into(template, field, steps, depth + 1, out);
+                } else {
+                    out.push(ScopeConstraint::UnboundedReference {
+                        field: field.to_owned(),
+                        reference: reference.to_owned(),
+                    });
+                }
+                return;
+            }
+            if let Some(template) = map.get("template").and_then(Value::as_str) {
+                let (prefix, suffix) = template_shape(template);
+                out.push(ScopeConstraint::Template {
+                    field: field.to_owned(),
+                    prefix,
+                    suffix,
+                });
+                return;
+            }
+            for (key, child) in map {
+                derive_compensation_into(child, &format!("{field}.{key}"), steps, depth, out);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                derive_compensation_into(item, &format!("{field}[{index}]"), steps, depth, out);
+            }
+        }
+        scalar => out.push(ScopeConstraint::Exact {
+            field: field.to_owned(),
+            value: scalar.clone(),
+        }),
+    }
+}
+
+/// For `steps.<id>.input[.<path>]`, the referenced sub-template of that
+/// step's capability input; `None` for output/run references and for
+/// steps without a capability input template.
+fn step_input_template<'a>(steps: &'a [Step], reference: &str) -> Option<&'a Value> {
+    let parts: Vec<&str> = reference.split('.').collect();
+    if parts.len() < 3 || parts[0] != "steps" || parts[2] != "input" {
+        return None;
+    }
+    let step = steps.iter().find(|candidate| candidate.id == parts[1])?;
+    let StepBody::Capability { input, .. } = &step.body else {
+        return None;
+    };
+    let mut current = input;
+    for part in &parts[3..] {
+        current = match current.get(part) {
+            Some(value) => value,
+            None => current.get(part.parse::<usize>().ok()?)?,
+        };
+    }
+    Some(current)
+}
+
 fn template_shape(template: &str) -> (String, String) {
     let first = template.find('{').unwrap_or(template.len());
     let last_close = template.rfind('}').map_or(0, |i| i + 1);
@@ -828,9 +990,130 @@ pub fn check_scope(scope: &StepScope, resolved_input: &Value) -> Result<(), Stri
                 }
             }
             ScopeConstraint::Reference { .. } => {}
+            ScopeConstraint::UnboundedReference { field, reference } => {
+                return Err(format!(
+                    "field {field} is fed by {reference} with no approved bound"
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Verdict for one invocation against its approved scope: `Ok` carries
+/// the pinned provider id to bind scope approval to; `Err` names why
+/// the invocation is outside the approved scope and must ask for fresh
+/// approval instead of silently running. A missing scope entry
+/// (registered before this scope existed) and, when
+/// `require_provider`, an unpinned provider are both outside scope:
+/// the executor treats `scope_provider_id = None` as "any provider",
+/// so an unpinned scope must never approve.
+fn scope_verdict(
+    scope: Option<&StepScope>,
+    capability_id: &str,
+    major_version: u64,
+    resolved_input: &Value,
+    require_provider: bool,
+) -> Result<Option<String>, String> {
+    let Some(scope) = scope else {
+        return Err("no approved scope registered for this invocation".to_owned());
+    };
+    if scope.capability_id != capability_id || scope.major_version != major_version {
+        return Err(format!(
+            "approved scope is for {}@{}, not {capability_id}@{major_version}",
+            scope.capability_id, scope.major_version
+        ));
+    }
+    if require_provider && scope.provider_id.is_none() {
+        return Err("approved scope pins no provider".to_owned());
+    }
+    check_scope(scope, resolved_input)?;
+    Ok(scope.provider_id.clone())
+}
+
+/// True when an agent step scope pins identity and every budget field.
+/// Scopes registered before budget constraints existed fail this and
+/// their agent steps ask for fresh approval until re-registered.
+fn agent_scope_complete(scope: &StepScope) -> bool {
+    [
+        "$.agent",
+        "$.budget.max_tokens",
+        "$.budget.max_cost_micros",
+        "$.budget.max_steps",
+        "$.budget.max_wall_time_ms",
+    ]
+    .iter()
+    .all(|field| {
+        scope.constraints.iter().any(|constraint| {
+            matches!(constraint, ScopeConstraint::Exact { field: f, .. } if f == field)
+        })
+    })
+}
+
+/// Scope verdict for one agent-step invocation, recording an explicit
+/// report line when it falls outside the approved scope. Identity and
+/// budget are checked against the registration scope; a legacy scope
+/// without budget constraints asks until re-registered. `main` binds
+/// the role and is resolved/pinned by the runner at run start, so only
+/// a named agent requires a pinned provider.
+fn agent_scope_verdict(
+    run: &mut RunRecord,
+    step: &Step,
+    agent: &str,
+    input: &Value,
+) -> (bool, Option<String>) {
+    let step_scope = run.workflow.approved_scope.for_step(&step.id);
+    let verdict = match step_scope {
+        Some(scope) if !agent_scope_complete(scope) => Err(
+            "approved scope has no agent budget constraints (registered before agent scope was enforced); re-register the workflow"
+                .to_owned(),
+        ),
+        _ => scope_verdict(step_scope, "agent.run", 1, input, agent != "main"),
+    };
+    if let Err(reason) = &verdict {
+        run.report.push(format!(
+            "agent step {} is outside its approved scope ({reason}); fresh approval required",
+            step.id
+        ));
+    }
+    (verdict.is_ok(), verdict.ok().flatten())
+}
+
+/// Scope verdict for one compensation invocation, recording an
+/// explicit report line when it falls outside the approved scope.
+/// Compensation runs scope-approved only inside the scope registered
+/// for it: pinned provider (enforced by the executor against the
+/// resolved provider) and input constraints checked against the
+/// actual resolved input. Outside scope — including workflows
+/// registered before compensation scope existed, which have no entry —
+/// it asks for fresh approval (denied unattended); it never silently
+/// approves.
+fn compensation_scope_verdict(
+    run: &mut RunRecord,
+    prior: &Step,
+    compensation: &Compensation,
+    input: &Value,
+) -> (bool, Option<String>) {
+    let comp_scope = run.workflow.approved_scope.for_compensation(&prior.id);
+    let verdict = scope_verdict(
+        comp_scope,
+        compensation.capability_id.as_str(),
+        compensation.major_version,
+        input,
+        true,
+    );
+    if let Err(reason) = &verdict {
+        let hint = if comp_scope.is_none() {
+            "; re-register the workflow to approve compensation scope"
+        } else {
+            ""
+        };
+        run.report.push(format!(
+            "compensation for step {} is outside its approved scope ({reason}); fresh approval required{hint}",
+            prior.id
+        ));
+    }
+    (verdict.is_ok(), verdict.ok().flatten())
 }
 
 fn lookup_field<'a>(value: &'a Value, field: &str) -> Option<&'a Value> {
@@ -1713,17 +1996,15 @@ where
                             .await;
                     }
                 };
-                let step_scope = run.workflow.approved_scope.for_step(&step.id);
-                let scope_approved = step_scope.is_some_and(|scope| {
-                    scope.capability_id == capability_id.as_str()
-                        && scope.major_version == *major_version
-                        && check_scope(scope, &resolved).is_ok()
-                });
-                let scope_provider_id = if scope_approved {
-                    step_scope.and_then(|scope| scope.provider_id.clone())
-                } else {
-                    None
-                };
+                let verdict = scope_verdict(
+                    run.workflow.approved_scope.for_step(&step.id),
+                    capability_id.as_str(),
+                    *major_version,
+                    &resolved,
+                    true,
+                );
+                let scope_approved = verdict.is_ok();
+                let scope_provider_id = verdict.ok().flatten();
                 let mut intent = base.clone();
                 intent.input = Some(resolved.clone());
                 self.record_step(run, intent)?;
@@ -1783,6 +2064,8 @@ where
                     "budget": budget,
                     "non_deterministic": true,
                 });
+                let (scope_approved, scope_provider_id) =
+                    agent_scope_verdict(run, step, agent, &input);
                 let mut intent = base.clone();
                 intent.input = Some(input.clone());
                 self.record_step(run, intent)?;
@@ -1791,10 +2074,8 @@ where
                     major_version: 1,
                     input,
                     idempotency_key: key,
-                    // Registration approved the agent identity + budget;
-                    // the runner still enforces policy intersection.
-                    scope_approved: true,
-                    scope_provider_id: None,
+                    scope_approved,
+                    scope_provider_id,
                     correlation_id: run.correlation_id.clone(),
                     trigger: run.trigger,
                     run_id: run.run_id.clone(),
@@ -1984,13 +2265,15 @@ where
             {
                 object.insert("expected_sha256".to_owned(), hash);
             }
+            let (scope_approved, scope_provider_id) =
+                compensation_scope_verdict(run, prior, compensation, &input);
             let invocation = StepInvocation {
                 capability_id: compensation.capability_id.clone(),
                 major_version: compensation.major_version,
                 input,
                 idempotency_key: format!("{}:{}:compensate", run.run_id, prior.id),
-                scope_approved: true,
-                scope_provider_id: None,
+                scope_approved,
+                scope_provider_id,
                 correlation_id: run.correlation_id.clone(),
                 trigger: run.trigger,
                 run_id: run.run_id.clone(),

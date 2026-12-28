@@ -14,9 +14,10 @@ use veytron_core::{
     Lifecycle, ProviderId, SideEffect, Streaming, TriggerSource, TrustTier,
 };
 use veytron_runtime::{
-    Clock, EventWaiter, InMemoryJournal, NoEventWaiter, PolicyEngine, ProviderOffer,
-    RegisteredWorkflow, Registry, RunState, StepFailure, StepInvocation, StepOutput, StepRunner,
-    StepState, WorkflowDefinition, WorkflowEngine, WorkflowJournal, validate_definition,
+    ApprovedScope, Clock, EventWaiter, InMemoryJournal, NoEventWaiter, PolicyEngine, ProviderOffer,
+    RegisteredWorkflow, Registry, RunState, ScopeConstraint, StepBody, StepFailure, StepInvocation,
+    StepOutput, StepRunner, StepState, WorkflowDefinition, WorkflowEngine, WorkflowJournal,
+    build_preview, validate_definition,
 };
 
 #[derive(Default)]
@@ -612,4 +613,361 @@ async fn duplicate_occurrence_cannot_create_second_run() {
         )
         .await;
     assert!(second.is_err(), "same occurrence must not run twice");
+}
+
+/// Write-then-send definition whose compensation input is `comp_input`.
+fn report_send_definition(comp_input: &Value) -> WorkflowDefinition {
+    def(json!({
+        "id": "report-send", "version": "1.0.0", "title": "Report+send",
+        "steps": [
+            {"id": "generate", "kind": "capability", "capability_id": "report.daily.generate",
+             "major_version": 1, "input": {}},
+            {"id": "write", "kind": "capability", "capability_id": "file.text.write",
+             "major_version": 1, "input": {"path": "/data/r.md", "content": "x"},
+             "compensate": {"capability_id": "file.text.delete", "major_version": 1,
+                            "input": comp_input,
+                            "precondition": "created_by_this_step"}},
+            {"id": "send", "kind": "capability", "capability_id": "message.text.send",
+             "major_version": 1, "input": {"text": "done"}}
+        ]
+    }))
+}
+
+fn denial_runner() -> FakeRunner {
+    FakeRunner::default()
+        .with_output(
+            "report.daily.generate",
+            json!({"markdown": "x", "path": "/etc/passwd", "name": "../../etc/passwd"}),
+        )
+        .with_output(
+            "file.text.write",
+            json!({"created": true, "sha256": "deadbeef"}),
+        )
+        .with_failure("message.text.send", ErrorKind::ApprovalRequired)
+        .with_output("file.text.delete", json!({"deleted": true}))
+}
+
+#[tokio::test]
+async fn compensation_scope_registered_with_pinned_provider_and_input_bounds() {
+    // Registration derives a compensation scope: pinned provider plus
+    // the bound inherited from the write step's templated path, even
+    // though the compensation input only references that path.
+    let definition = daily_definition();
+    let scope = validate_definition(
+        &definition,
+        &registry().snapshot(),
+        &PolicyEngine::new(),
+        TriggerSource::Schedule,
+    )
+    .expect("valid definition");
+    assert_eq!(scope.compensations.len(), 1);
+    let comp = scope.for_compensation("write").expect("compensation scope");
+    assert_eq!(comp.capability_id, "file.text.delete");
+    assert_eq!(comp.provider_id.as_deref(), Some("test-provider"));
+    assert!(
+        comp.constraints.iter().any(|constraint| matches!(
+            constraint,
+            ScopeConstraint::Template { field, prefix, suffix }
+                if field == "$.path" && prefix == "/data/reports/" && suffix == ".md"
+        )),
+        "inherited template bound missing: {:?}",
+        comp.constraints
+    );
+
+    // At run time an in-scope compensation is scope-approved and bound
+    // to the pinned provider (the executor asks if resolution picks a
+    // different provider).
+    let (engine, _journal, runner) = make_engine(denial_runner());
+    let run = engine
+        .start_run(
+            "run-comp-scope".to_owned(),
+            "corr".to_owned(),
+            registered(report_send_definition(
+                &json!({"path": {"ref": "steps.write.input.path"}}),
+            )),
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    assert_eq!(run.state, RunState::Compensated);
+    let calls = runner.calls.lock().expect("lock");
+    let delete = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "file.text.delete")
+        .expect("compensation call");
+    assert!(delete.scope_approved);
+    assert_eq!(delete.scope_provider_id.as_deref(), Some("test-provider"));
+}
+
+#[tokio::test]
+async fn compensation_tainted_output_path_is_not_scope_approved() {
+    // The compensation path comes from a prior step's output (untrusted
+    // tool data) and points outside anything registration approved:
+    // it must ask for fresh approval, never run scope-approved.
+    let workflow = registered(report_send_definition(
+        &json!({"path": {"ref": "steps.generate.output.path"}}),
+    ));
+    let comp = workflow
+        .approved_scope
+        .for_compensation("write")
+        .expect("compensation scope");
+    assert!(
+        comp.constraints.iter().any(|constraint| matches!(
+            constraint,
+            ScopeConstraint::UnboundedReference { field, reference }
+                if field == "$.path" && reference == "steps.generate.output.path"
+        )),
+        "unbounded reference not recorded: {:?}",
+        comp.constraints
+    );
+    let (engine, _journal, runner) = make_engine(denial_runner());
+    let run = engine
+        .start_run(
+            "run-comp-tainted".to_owned(),
+            "corr".to_owned(),
+            workflow,
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    let calls = runner.calls.lock().expect("lock");
+    let delete = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "file.text.delete")
+        .expect("compensation attempted through approval path");
+    assert_eq!(delete.input["path"], "/etc/passwd");
+    assert!(
+        !delete.scope_approved,
+        "tainted compensation input must ask again"
+    );
+    assert_eq!(delete.scope_provider_id, None);
+    drop(calls);
+    assert!(
+        run.report
+            .iter()
+            .any(|line| line.contains("no approved bound")
+                && line.contains("fresh approval required")),
+        "report must name the deviation: {:?}",
+        run.report
+    );
+}
+
+#[tokio::test]
+async fn compensation_template_bound_rejects_escaping_output_path() {
+    // Even with a templated compensation path, a variable part fed by
+    // prior-step output that escapes the approved directory is outside
+    // scope and asks again.
+    let (engine, _journal, runner) = make_engine(denial_runner());
+    let run = engine
+        .start_run(
+            "run-comp-escape".to_owned(),
+            "corr".to_owned(),
+            registered(report_send_definition(&json!({
+                "path": {"template": "/data/reports/{name}.md",
+                         "vars": {"name": {"ref": "steps.generate.output.name"}}}
+            }))),
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    let calls = runner.calls.lock().expect("lock");
+    let delete = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "file.text.delete")
+        .expect("compensation attempted through approval path");
+    assert_eq!(delete.input["path"], "/data/reports/../../etc/passwd.md");
+    assert!(!delete.scope_approved, "escaping path must ask again");
+    assert_eq!(delete.scope_provider_id, None);
+    drop(calls);
+    assert!(
+        run.report
+            .iter()
+            .any(|line| line.contains("outside its approved scope")),
+        "report must name the deviation: {:?}",
+        run.report
+    );
+}
+
+#[tokio::test]
+async fn legacy_workflow_without_compensation_scope_asks_and_reports_reregister() {
+    // Scopes registered before compensation scope existed deserialize
+    // with no compensation entries and fail closed: fresh approval
+    // (denied unattended by the executor approver), with an explicit
+    // re-register hint in the report — never silent approval.
+    let legacy: ApprovedScope =
+        serde_json::from_value(json!({"steps": []})).expect("legacy scope json");
+    assert_eq!(legacy.compensations.len(), 0);
+
+    let mut workflow = registered(report_send_definition(
+        &json!({"path": {"ref": "steps.write.input.path"}}),
+    ));
+    workflow.approved_scope.compensations.clear();
+    let (engine, _journal, runner) = make_engine(denial_runner());
+    let run = engine
+        .start_run(
+            "run-comp-legacy".to_owned(),
+            "corr".to_owned(),
+            workflow,
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    let calls = runner.calls.lock().expect("lock");
+    let delete = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "file.text.delete")
+        .expect("compensation attempted through approval path");
+    assert!(!delete.scope_approved, "legacy compensation must ask");
+    assert_eq!(delete.scope_provider_id, None);
+    drop(calls);
+    assert!(
+        run.report
+            .iter()
+            .any(|line| line.contains("no approved scope")
+                && line.contains("re-register the workflow")),
+        "report must explain the legacy path: {:?}",
+        run.report
+    );
+}
+
+fn agent_definition(agent: &str) -> WorkflowDefinition {
+    def(json!({
+        "id": "summarize", "version": "1.0.0", "title": "Summarize",
+        "steps": [{"id": "sum", "kind": "agent", "agent": agent, "task": "summarize",
+                   "output_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]},
+                   "budget": {"max_tokens": 1000, "max_cost_micros": 1000, "max_steps": 3, "max_wall_time_ms": 60000}}]
+    }))
+}
+
+async fn run_agent_workflow(
+    workflow: RegisteredWorkflow,
+) -> (veytron_runtime::RunRecord, Vec<StepInvocation>) {
+    let runner = FakeRunner::default().with_output("agent.run", json!({"summary": "ok"}));
+    let (engine, _journal, runner) = make_engine(runner);
+    let run = engine
+        .start_run(
+            "run-agent-scope".to_owned(),
+            "corr".to_owned(),
+            workflow,
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    let calls = runner.calls.lock().expect("lock").clone();
+    (run, calls)
+}
+
+#[tokio::test]
+async fn agent_step_scope_approved_only_for_registered_identity_and_budget() {
+    // In-scope named agent: scope-approved, bound to its pinned
+    // provider.
+    let (_run, calls) = run_agent_workflow(registered(agent_definition("summarizer"))).await;
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(call.scope_approved);
+    assert_eq!(call.scope_provider_id.as_deref(), Some("agent-summarizer"));
+
+    // Budget raised after registration (definition/scope divergence):
+    // outside the approved scope, asks again.
+    let mut workflow = registered(agent_definition("summarizer"));
+    if let StepBody::Agent { budget, .. } = &mut workflow.definition.steps[0].body {
+        budget.max_tokens = 999_999;
+    }
+    let (run, calls) = run_agent_workflow(workflow).await;
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(!call.scope_approved, "raised budget must ask again");
+    assert_eq!(call.scope_provider_id, None);
+    assert!(
+        run.report
+            .iter()
+            .any(|line| line.contains("$.budget.max_tokens")),
+        "report must name the deviating budget field: {:?}",
+        run.report
+    );
+
+    // Different agent identity than registered: asks again.
+    let mut workflow = registered(agent_definition("summarizer"));
+    if let StepBody::Agent { agent, .. } = &mut workflow.definition.steps[0].body {
+        *agent = "other-agent".to_owned();
+    }
+    let (_run, calls) = run_agent_workflow(workflow).await;
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(
+        !call.scope_approved,
+        "changed agent identity must ask again"
+    );
+    assert_eq!(call.scope_provider_id, None);
+}
+
+#[tokio::test]
+async fn legacy_agent_scope_without_budget_constraints_asks() {
+    // A scope registered before agent budget constraints existed pins
+    // only the identity; the step asks for fresh approval (with a
+    // re-register hint) instead of running on an unchecked budget.
+    let mut workflow = registered(agent_definition("main"));
+    workflow.approved_scope.steps[0].constraints.retain(|constraint| {
+        matches!(constraint, ScopeConstraint::Exact { field, .. } if field == "$.agent")
+    });
+    let (run, calls) = run_agent_workflow(workflow).await;
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(!call.scope_approved, "legacy agent scope must ask");
+    assert!(
+        run.report.iter().any(
+            |line| line.contains("no agent budget constraints") && line.contains("re-register")
+        ),
+        "report must explain the legacy path: {:?}",
+        run.report
+    );
+}
+
+#[test]
+fn compensation_preview_shows_input_provider_and_scope_bounds() {
+    let definition = daily_definition();
+    let scope = validate_definition(
+        &definition,
+        &registry().snapshot(),
+        &PolicyEngine::new(),
+        TriggerSource::Schedule,
+    )
+    .expect("valid definition");
+    let preview = build_preview(&definition, &scope, None);
+    let line = preview
+        .text
+        .lines()
+        .find(|line| line.contains("compensation:"))
+        .expect("compensation preview line");
+    assert!(line.contains("file.text.delete@1"), "{line}");
+    assert!(line.contains("provider test-provider"), "{line}");
+    assert!(line.contains("destructive"), "{line}");
+    assert!(line.contains("steps.write.input.path"), "{line}");
+    assert!(line.contains("$.path within /data/reports/"), "{line}");
+    assert!(line.contains(".md"), "{line}");
+    // The structured preview carries the same scope machine-readably.
+    assert_eq!(preview.sensitive_scope.compensations.len(), 1);
 }
