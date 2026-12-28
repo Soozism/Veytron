@@ -59,7 +59,7 @@ use veytron_core::{
 use crate::executor::{AuditSink, CancellationToken, ProviderError};
 use crate::policy::canonical_json;
 use crate::registry::{ProviderOffer, Registry};
-use crate::validate::validate;
+use crate::validate::{check_schema, validate};
 use uri::UriPolicy;
 
 /// Primary pinned MCP protocol version.
@@ -545,6 +545,32 @@ pub fn json_depth(value: &Value) -> usize {
 pub fn descriptor_hash(parts: &Value) -> String {
     let canonical = canonical_json(parts);
     hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Fail closed at discovery: a schema using keywords the runtime
+/// validator does not enforce (pattern, format, external $ref, ...)
+/// is refused here instead of being registered and silently
+/// under-validated at invocation.
+fn check_tool_schemas(
+    name: &str,
+    input_schema: &Value,
+    output_schema: Option<&Value>,
+) -> Result<(), McpError> {
+    check_schema(input_schema).map_err(|reason| {
+        McpError::new(
+            ErrorKind::InvalidOutput,
+            format!("tool {name} input schema unsupported: {reason}"),
+        )
+    })?;
+    if let Some(schema) = output_schema {
+        check_schema(schema).map_err(|reason| {
+            McpError::new(
+                ErrorKind::InvalidOutput,
+                format!("tool {name} output schema unsupported: {reason}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -1630,6 +1656,7 @@ impl McpSession {
                     format!("tool {name} schema exceeds depth {MAX_SCHEMA_DEPTH}"),
                 ));
             }
+            check_tool_schemas(&name, &input_schema, output_schema.as_ref())?;
             let annotations = serde_json::to_value(&tool.annotations).unwrap_or(Value::Null);
             let metadata = serde_json::to_value(&tool.meta).unwrap_or(Value::Null);
             let hash = descriptor_hash(&json!({
