@@ -61,6 +61,16 @@ pub enum StoreError {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        6,
+        "CREATE TABLE local_path_grants (
+            path TEXT PRIMARY KEY,
+            write INTEGER NOT NULL DEFAULT 0,
+            created_at_unix_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );",
+    ),
+    (
         5,
         "ALTER TABLE agent_designation ADD COLUMN auth_method TEXT;
         ALTER TABLE agent_designation ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
@@ -803,6 +813,95 @@ impl Store {
             u64::try_from(grant_version).unwrap_or(0),
             &rules,
         ))
+    }
+
+    /// Persists one local-provider path grant and bumps the grant
+    /// version atomically (policy doc §4: a grant change applies from
+    /// the next execution and the previous version stays in audit).
+    /// Re-granting the same path updates its write flag. Returns the
+    /// new grant version. Callers gate widening behind interactive
+    /// confirmation and OS re-authentication; the store only records.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn add_local_path_grant(
+        &mut self,
+        grant: &crate::host::PathGrant,
+    ) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO local_path_grants(path, write, created_at_unix_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET write = excluded.write",
+            params![
+                grant.path.to_string_lossy(),
+                i64::from(grant.write),
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE registry_meta SET grant_version = grant_version + 1 WHERE id = 1",
+            [],
+        )?;
+        let version: i64 = tx.query_row(
+            "SELECT grant_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(version).unwrap_or(0))
+    }
+
+    /// Removes one local-provider path grant, bumping the grant
+    /// version when a row actually went away. Returns whether a
+    /// grant was removed. Tightening needs no re-authentication, so
+    /// the user can always lock a path back down.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn remove_local_path_grant(&mut self, path: &Path) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM local_path_grants WHERE path = ?1",
+            params![path.to_string_lossy()],
+        )?;
+        if removed > 0 {
+            tx.execute(
+                "UPDATE registry_meta SET grant_version = grant_version + 1 WHERE id = 1",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// All persisted local-provider path grants, ordered by path.
+    /// Empty means every `file.*` call is denied (fail-closed).
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn list_local_path_grants(&self) -> Result<Vec<crate::host::PathGrant>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, write FROM local_path_grants ORDER BY path")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut grants = Vec::new();
+        for row in rows {
+            let (path, write) = row?;
+            grants.push(crate::host::PathGrant {
+                path: std::path::PathBuf::from(path),
+                write: write != 0,
+            });
+        }
+        Ok(grants)
     }
 
     /// Counts journal records in a given state.

@@ -375,6 +375,30 @@ enum PolicyAction {
         #[arg(long)]
         confirm: bool,
     },
+    /// List local file path grants (empty denies every file.* call).
+    PathGrantList,
+    /// Grant a path to local file capabilities: interactive
+    /// terminal, confirmation and OS re-authentication required;
+    /// absolute path, never the home directory as a whole.
+    PathGrantAdd {
+        /// Absolute directory or file path to grant.
+        path: PathBuf,
+        /// Allow writes/deletes under the path (file.* requires it).
+        #[arg(long)]
+        write: bool,
+        /// Confirm the grant explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Revoke a local file path grant (interactive terminal +
+    /// confirm; tightening needs no re-authentication).
+    PathGrantRemove {
+        /// Granted path to revoke.
+        path: PathBuf,
+        /// Confirm the removal explicitly.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -523,39 +547,75 @@ async fn run() -> anyhow::Result<()> {
         Command::Update { action } => run_update(&paths, &action)?,
         Command::Schedule { action } => run_schedule(&paths, action).await?,
         Command::Workflow { action } => run_workflow(&paths, action).await?,
-        Command::Policy { action } => match action {
-            PolicyAction::List => {
-                let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "policy_version": version,
-                        "rules": rules.iter().map(|r| serde_json::json!({
-                            "capability_id": r.capability_id.as_str(),
-                            "principal": format!("{:?}", r.principal),
-                            "decision": r.decision.as_str(),
-                        })).collect::<Vec<_>>(),
-                    }))?
-                );
-            }
-            PolicyAction::Set {
-                capability_id,
+        Command::Policy { action } => run_policy(&paths, action)?,
+    }
+    Ok(())
+}
+
+fn run_policy(paths: &DaemonPaths, action: PolicyAction) -> anyhow::Result<()> {
+    match action {
+        PolicyAction::List => {
+            let (version, rules) = veytron_cli::app::policy_list(&paths.db())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "policy_version": version,
+                    "rules": rules.iter().map(|r| serde_json::json!({
+                        "capability_id": r.capability_id.as_str(),
+                        "principal": format!("{:?}", r.principal),
+                        "decision": r.decision.as_str(),
+                    })).collect::<Vec<_>>(),
+                }))?
+            );
+        }
+        PolicyAction::Set {
+            capability_id,
+            principal,
+            decision,
+            confirm,
+        } => {
+            let principal = parse_principal(&principal)?;
+            let decision = parse_decision(&decision)?;
+            let version = veytron_cli::app::policy_set(
+                &paths.db(),
+                &capability_id,
                 principal,
                 decision,
                 confirm,
-            } => {
-                let principal = parse_principal(&principal)?;
-                let decision = parse_decision(&decision)?;
-                let version = veytron_cli::app::policy_set(
-                    &paths.db(),
-                    &capability_id,
-                    principal,
-                    decision,
-                    confirm,
-                )?;
-                println!("policy updated (version {version})");
-            }
-        },
+            )?;
+            println!("policy updated (version {version})");
+        }
+        PolicyAction::PathGrantList => {
+            let grants = veytron_cli::app::path_grant_list(&paths.db())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path_grants": grants.iter().map(|g| serde_json::json!({
+                        "path": g.path.to_string_lossy(),
+                        "write": g.write,
+                    })).collect::<Vec<_>>(),
+                }))?
+            );
+        }
+        PolicyAction::PathGrantAdd {
+            path,
+            write,
+            confirm,
+        } => {
+            let version = veytron_cli::app::path_grant_add(&paths.db(), &path, write, confirm)?;
+            println!("path grant added (grant version {version})");
+        }
+        PolicyAction::PathGrantRemove { path, confirm } => {
+            let removed = veytron_cli::app::path_grant_remove(&paths.db(), &path, confirm)?;
+            println!(
+                "{}",
+                if removed {
+                    "path grant removed"
+                } else {
+                    "no such path grant"
+                }
+            );
+        }
     }
     Ok(())
 }
