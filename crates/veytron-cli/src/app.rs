@@ -22,7 +22,7 @@ use veytron_runtime::{
 };
 
 use crate::store::{IntentRecord, Store, StoreError};
-use crate::terminal::{format_argv, sanitize_text};
+use crate::terminal::{format_argv, sanitize_bounded};
 
 /// Application failures.
 #[derive(Debug, Error)]
@@ -214,13 +214,16 @@ pub struct TtyApprover;
 /// ids and the principal chain can carry untrusted names, and none
 /// of them may inject escapes or forge the `approve?` line.
 fn format_approval_prompt(request: &ApprovalRequest) -> String {
+    // Every field is length-capped as well as sanitized: an
+    // untrusted field must not flood the terminal and push the
+    // real `approve?` line off screen. Truncation is marked.
     format!(
         "approval required: {} via {} (side effect: {})\n  chain: {}\n  binding: {}\n  approve? [y/N] ",
-        sanitize_text(&request.capability_id),
-        sanitize_text(&request.provider_id),
-        sanitize_text(&request.side_effect),
-        sanitize_text(&request.chain_display),
-        sanitize_text(&request.binding_hash)
+        sanitize_bounded(&request.capability_id, 200),
+        sanitize_bounded(&request.provider_id, 200),
+        sanitize_bounded(&request.side_effect, 64),
+        sanitize_bounded(&request.chain_display, 512),
+        sanitize_bounded(&request.binding_hash, 200)
     )
 }
 
@@ -504,7 +507,7 @@ fn state_name(state: veytron_runtime::ExecutionState) -> &'static str {
 fn format_command_confirmation(server_id: &str, argv: &[String]) -> String {
     format!(
         "mcp server {} will run sandboxed with this exact command:\n  {}\n  confirm? [y/N] ",
-        sanitize_text(server_id),
+        sanitize_bounded(server_id, 200),
         format_argv(argv)
     )
 }
@@ -538,21 +541,22 @@ impl crate::mcp_host::CommandConfirmer for TtyCommandConfirmer {
 fn format_elicitation_form(server_id: &str, message: &str, requested_schema: &Value) -> String {
     format!(
         "mcp server {} asks for input (sent directly to the server, not an approval):\n  {}\n  schema: {}\n  answer as one JSON object line, empty to decline:",
-        sanitize_text(server_id),
-        sanitize_text(message),
-        sanitize_text(&requested_schema.to_string())
+        sanitize_bounded(server_id, 200),
+        sanitize_bounded(message, 1000),
+        sanitize_bounded(&requested_schema.to_string(), 4000)
     )
 }
 
 /// Renders an elicitation URL prompt; same sanitization contract as
-/// [`format_elicitation_form`]. The URL is shown in full, escaped
-/// only where it contains terminal-unsafe characters.
+/// [`format_elicitation_form`]. The URL is length-capped with a
+/// visible truncation marker, so a partial URL is never presented
+/// as the complete destination.
 fn format_elicitation_url(server_id: &str, message: &str, url: &str) -> String {
     format!(
         "mcp server {} asks you to open:\n  {}\n  {}\n  consent to open it yourself? [y/N] ",
-        sanitize_text(server_id),
-        sanitize_text(url),
-        sanitize_text(message)
+        sanitize_bounded(server_id, 200),
+        sanitize_bounded(url, 2000),
+        sanitize_bounded(message, 1000)
     )
 }
 
@@ -819,6 +823,47 @@ mod tests {
         let prompt = format_command_confirmation("evil\n  confirm? [y/N] y", &argv);
         assert_prompt_integrity(&prompt, "confirm? [y/N]");
         assert!(prompt.contains("\"--flag=x\\n"), "{prompt:?}");
+    }
+
+    #[test]
+    fn prompt_fields_are_length_capped_against_flood() {
+        let flood = "x".repeat(100_000);
+        let request = veytron_runtime::ApprovalRequest {
+            capability_id: flood.clone(),
+            provider_id: flood.clone(),
+            side_effect: flood.clone(),
+            chain_display: flood.clone(),
+            binding_hash: flood.clone(),
+        };
+        let prompt = format_approval_prompt(&request);
+        assert!(
+            prompt.len() < 2000,
+            "approval prompt flooded: {}",
+            prompt.len()
+        );
+        assert!(prompt.contains("[truncated"), "{prompt}");
+        assert_prompt_integrity(&prompt, "approve? [y/N]");
+
+        let prompt = format_command_confirmation(&flood, std::slice::from_ref(&flood));
+        assert!(
+            prompt.len() < 1200,
+            "command prompt flooded: {}",
+            prompt.len()
+        );
+        assert_prompt_integrity(&prompt, "confirm? [y/N]");
+
+        let form =
+            format_elicitation_form(&flood, &flood, &serde_json::json!({"title": flood.clone()}));
+        assert!(
+            form.len() < 6000,
+            "elicitation form flooded: {}",
+            form.len()
+        );
+
+        let url = format_elicitation_url(&flood, &flood, &format!("https://example.com/{flood}"));
+        assert!(url.len() < 4000, "elicitation url flooded: {}", url.len());
+        assert!(url.contains("[truncated"), "{url}");
+        assert_prompt_integrity(&url, "consent to open it yourself? [y/N]");
     }
 
     #[test]

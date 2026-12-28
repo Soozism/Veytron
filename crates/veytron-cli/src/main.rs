@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use veytron_cli::daemon::{self, DaemonPaths};
-use veytron_cli::terminal::{sanitize_json, sanitize_multiline, sanitize_text};
+use veytron_cli::terminal::{
+    sanitize_bounded, sanitize_json, sanitize_multiline, sanitize_parser_error, sanitize_text,
+};
 
 /// Veytron: local-first runtime where a user-designated main agent
 /// orchestrates registered agents, models and tools under policy and audit.
@@ -461,7 +463,7 @@ fn main() {
         // Error text can carry untrusted server/model/file content;
         // print it sanitized to one line instead of anyhow's raw
         // Debug termination output.
-        eprintln!("error: {}", sanitize_text(&format!("{error:#}")));
+        eprintln!("error: {}", sanitize_bounded(&format!("{error:#}"), 4096));
         std::process::exit(1);
     }
 }
@@ -491,19 +493,18 @@ async fn run() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    // Clap errors echo the offending argument; render them plain and
-    // sanitized so a crafted argument cannot inject terminal escapes
-    // through the parser's own error output.
+    // Clap errors echo the offending argument; a crafted argument
+    // with a newline/tab must not forge a fake prompt line inside
+    // the parser's own error output, so errors are collapsed to one
+    // sanitized, bounded line. Help/version are static text (no
+    // echoed argument) and keep their multi-line layout.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            // Help/version are successful output, not errors: clap
-            // renders them to stdout with exit code 0.
-            let rendered = sanitize_multiline(&error.render().to_string());
             if error.use_stderr() {
-                eprint!("{rendered}");
+                eprintln!("{}", sanitize_parser_error(&error.render().to_string()));
             } else {
-                print!("{rendered}");
+                print!("{}", sanitize_multiline(&error.render().to_string()));
             }
             std::process::exit(error.exit_code());
         }

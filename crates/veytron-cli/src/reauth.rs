@@ -18,7 +18,7 @@ use veytron_runtime::{AgentError, ReauthProof, Reauthenticator};
 
 use crate::app::SharedStore;
 use crate::store::now_unix_ms;
-use crate::terminal::{sanitize_bounded, sanitize_text};
+use crate::terminal::sanitize_bounded;
 
 /// Default bound on one OS prompt. Expiry is a denial, never a pass.
 pub const DEFAULT_REAUTH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -157,8 +157,8 @@ impl Reauthenticator for OsReauthenticator {
             }),
             Ok(Err(denial)) => Err(AgentError::ReauthRequired(format!(
                 "{}: {} ({reason})",
-                sanitize_text(&denial.method),
-                sanitize_text(&denial.detail)
+                sanitize_bounded(&denial.method, 200),
+                sanitize_bounded(&denial.detail, 500)
             ))),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(AgentError::ReauthRequired(format!(
                 "{}: OS re-authentication timed out after {}s and is denied ({reason})",
