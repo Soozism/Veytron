@@ -145,9 +145,14 @@ enum AgentAction {
         fallback: Option<String>,
     },
     /// Run the designated main agent (or a named agent) on a task.
+    /// Task text comes from a file or stdin, never argv.
     Run {
-        /// Task instruction.
-        task: String,
+        /// Task instruction file.
+        #[arg(long)]
+        task_file: Option<PathBuf>,
+        /// Read the task instruction from stdin.
+        #[arg(long)]
+        task_stdin: bool,
         /// Agent id (default: designated main agent).
         #[arg(long)]
         agent: Option<String>,
@@ -279,9 +284,12 @@ enum WorkflowAction {
         /// Pinned version (default latest).
         #[arg(long)]
         version: Option<String>,
-        /// JSON run input.
-        #[arg(long, default_value = "{}")]
-        input: String,
+        /// JSON run input file (never argv).
+        #[arg(long)]
+        input_file: Option<PathBuf>,
+        /// Read JSON run input from stdin.
+        #[arg(long)]
+        input_stdin: bool,
     },
     /// Resume an incomplete run after a crash/restart.
     Resume {
@@ -310,8 +318,12 @@ enum WorkflowAction {
     /// Draft a workflow from natural language (needs a configured
     /// model; drafts never execute without approval).
     Draft {
-        /// Natural-language instruction.
-        instruction: String,
+        /// Natural-language instruction file (never argv).
+        #[arg(long)]
+        instruction_file: Option<PathBuf>,
+        /// Read the instruction from stdin.
+        #[arg(long)]
+        instruction_stdin: bool,
         /// Base workflow id to edit.
         #[arg(long)]
         edit: Option<String>,
@@ -350,9 +362,12 @@ enum CapabilityAction {
     Run {
         /// Capability id, e.g. text.trim.generate.
         capability_id: String,
-        /// JSON input object.
-        #[arg(long, default_value = "{}")]
-        input: String,
+        /// JSON input file (never argv).
+        #[arg(long)]
+        input_file: Option<PathBuf>,
+        /// Read JSON input from stdin.
+        #[arg(long)]
+        input_stdin: bool,
     },
 }
 
@@ -402,9 +417,12 @@ enum McpAction {
     Run {
         /// Capability id, e.g. mcp.alpha.echo.
         capability_id: String,
-        /// JSON input object.
-        #[arg(long, default_value = "{}")]
-        input: String,
+        /// JSON input file (never argv).
+        #[arg(long)]
+        input_file: Option<PathBuf>,
+        /// Read JSON input from stdin.
+        #[arg(long)]
+        input_stdin: bool,
         /// Stable server install id.
         #[arg(long)]
         server_id: String,
@@ -508,9 +526,14 @@ async fn run() -> anyhow::Result<()> {
             }
             CapabilityAction::Run {
                 capability_id,
-                input,
+                input_file,
+                input_stdin,
             } => {
-                let input: serde_json::Value = serde_json::from_str(&input)?;
+                let input = veytron_cli::secret_input::read_sensitive_json(
+                    input_file.as_deref(),
+                    input_stdin,
+                )
+                .map_err(anyhow::Error::msg)?;
                 let output =
                     veytron_cli::app::capability_run(&paths.db(), &capability_id, input).await?;
                 println!("{}", serde_json::to_string_pretty(&output)?);
@@ -604,14 +627,17 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
         }
         McpAction::Run {
             capability_id,
-            input,
+            input_file,
+            input_stdin,
             server_id,
             schemes,
             path_grants,
             sampling_max_tokens,
             argv,
         } => {
-            let input: serde_json::Value = serde_json::from_str(&input)?;
+            let input =
+                veytron_cli::secret_input::read_sensitive_json(input_file.as_deref(), input_stdin)
+                    .map_err(anyhow::Error::msg)?;
             let output = veytron_cli::app::mcp_run(
                 &paths.db(),
                 &paths.data_dir,
@@ -756,9 +782,12 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
         WorkflowAction::Run {
             workflow_id,
             version,
-            input,
+            input_file,
+            input_stdin,
         } => {
-            let input: serde_json::Value = serde_json::from_str(&input)?;
+            let input =
+                veytron_cli::secret_input::read_sensitive_json(input_file.as_deref(), input_stdin)
+                    .map_err(anyhow::Error::msg)?;
             let run = automation
                 .run_workflow(&workflow_id, version.as_deref(), input)
                 .await?;
@@ -830,7 +859,16 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 schedule.next_fire_at_ms
             );
         }
-        WorkflowAction::Draft { instruction, edit } => {
+        WorkflowAction::Draft {
+            instruction_file,
+            instruction_stdin,
+            edit,
+        } => {
+            let instruction = veytron_cli::secret_input::read_sensitive_text(
+                instruction_file.as_deref(),
+                instruction_stdin,
+                "instruction",
+            )?;
             // Real authoring path: designated main agent, else direct
             // llm.chat, else model_unavailable (deterministic
             // workflows keep running either way).
@@ -993,7 +1031,16 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
                 designation.main_agent_id, designation.fallback_agent_id, designation.auth_method
             );
         }
-        AgentAction::Run { task, agent } => {
+        AgentAction::Run {
+            task_file,
+            task_stdin,
+            agent,
+        } => {
+            let task = veytron_cli::secret_input::read_sensitive_text(
+                task_file.as_deref(),
+                task_stdin,
+                "task",
+            )?;
             let approver: std::sync::Arc<dyn veytron_runtime::Approver> = if interactive() {
                 std::sync::Arc::new(veytron_cli::app::TtyApprover)
             } else {
@@ -1062,13 +1109,11 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
                 if !interactive() {
                     anyhow::bail!("API key entry requires an interactive terminal");
                 }
-                eprint!(
-                    "API key for provider {} (stored only in {}): ",
+                let line = veytron_cli::secret_input::read_secret_line(&format!(
+                    "API key for provider {} (stored only in {}, input hidden): ",
                     config.id,
                     agents.secret_backend()
-                );
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
+                ))?;
                 let trimmed = line.trim().to_owned();
                 if trimmed.is_empty() {
                     anyhow::bail!("empty API key");
