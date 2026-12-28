@@ -14,6 +14,15 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# Exposes the key-injecting update layer (`*_with_key_for_test`) to
+# this crate's integration tests only. Production builds must never
+# enable it: the public API accepts only the pinned update key.
+test-support = []
+
+[dev-dependencies]
+veytron-cli = { path = ".", features = ["test-support"] }
+
 [dependencies]
 veytron-core.workspace = true
 veytron-runtime.workspace = true

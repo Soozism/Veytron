@@ -10,9 +10,10 @@
 //! (self-test only), so script fixtures are unix-only.
 //!
 //! Signing uses a test-only keypair built inside the test and
-//! injected through the internal `*_with_key` layer; the production
-//! path accepts only the key pinned in the binary, which no test
-//! key can satisfy (asserted below).
+//! injected through the crate-private `*_with_key` layer, exposed
+//! to these tests only via the `test-support` feature; the
+//! production path accepts only the key pinned in the binary,
+//! which no test key can satisfy (asserted below).
 
 #![cfg(unix)]
 
@@ -22,8 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use veytron_cli::update::{
     UpdateError, UpdateGate, UpdateMetadata, check_rollback_compat, install_update,
-    install_update_with_key, read_state, rollback, sha256_file, verify_metadata,
-    verify_metadata_with_key, version_binary,
+    install_update_with_key_for_test as install_update_with_key, read_state, rollback, sha256_file,
+    verify_metadata, verify_metadata_with_key_for_test as verify_metadata_with_key, version_binary,
 };
 use veytron_runtime::{AgentError, ReauthProof, Reauthenticator};
 
@@ -604,4 +605,162 @@ fn update_cli_has_no_signer_flag_and_requires_confirm_flag() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+}
+
+/// Re-authenticator that swaps the artifact bytes while the user is
+/// "confirming" — the TOCTOU window between metadata verification
+/// and the staged copy.
+struct TamperingReauth {
+    artifact: PathBuf,
+}
+
+impl Reauthenticator for TamperingReauth {
+    fn method_name(&self) -> &'static str {
+        "fake-tampering"
+    }
+
+    fn reauthenticate(&self, _reason: &str) -> Result<ReauthProof, AgentError> {
+        std::fs::write(&self.artifact, "#!/bin/sh\necho tampered\n").unwrap();
+        Ok(ReauthProof {
+            method: "fake-tampering".to_owned(),
+            verified_at_ms: 0,
+        })
+    }
+}
+
+#[test]
+fn artifact_tampered_after_verification_is_refused_before_rename() {
+    // Metadata verifies against the good artifact, then the bytes
+    // are swapped during the confirmation/re-auth gate. The staged
+    // copy is re-hashed after the gate, so the install is refused:
+    // nothing lands as the version binary and the pointer (here:
+    // the healthy 0.1.0) does not move.
+    let dir = temp_dir("toctou");
+    let root = dir.join("install");
+    let reauth = FakeReauth::allowing();
+    let v1 = fixture_binary(&dir, "0.1.0", true);
+    install(&root, &v1, &metadata(&v1, "0.1.0", 1), &reauth).unwrap();
+
+    let v2 = fixture_binary(&dir, "0.2.0", true);
+    let signed = metadata(&v2, "0.2.0", 2);
+    let tampering = TamperingReauth {
+        artifact: v2.clone(),
+    };
+    let error = install_update_with_key(
+        &root,
+        &v2,
+        &signed,
+        &public_key(&release_keypair()),
+        NOW,
+        &UpdateGate::new(true, true, &tampering),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, UpdateError::HashMismatch { .. }),
+        "tampered-after-verify install must refuse on hash, got {error:?}"
+    );
+    assert!(
+        !version_binary(&root, "0.2.0").exists(),
+        "tampered bytes must never land as the version binary"
+    );
+    let state = read_state(&root).unwrap().unwrap();
+    assert_eq!(state.current, "0.1.0");
+    assert_eq!(state.applied_sequence, 1);
+}
+
+#[test]
+fn rollback_refuses_tampered_previous_binary() {
+    // Install records both binaries' hashes; tampering with the
+    // previous version on disk makes rollback refuse before the
+    // gate prompts and before the tampered bytes are executed.
+    let dir = temp_dir("rollback-tamper");
+    let root = dir.join("install");
+    let reauth = FakeReauth::allowing();
+    let v1 = fixture_binary(&dir, "0.1.0", true);
+    let v1_hash = sha256_file(&v1).unwrap();
+    install(&root, &v1, &metadata(&v1, "0.1.0", 1), &reauth).unwrap();
+    let v2 = fixture_binary(&dir, "0.2.0", true);
+    let v2_hash = sha256_file(&v2).unwrap();
+    install(&root, &v2, &metadata(&v2, "0.2.0", 2), &reauth).unwrap();
+
+    let state = read_state(&root).unwrap().unwrap();
+    assert_eq!(state.current_sha256.as_deref(), Some(v2_hash.as_str()));
+    assert_eq!(state.previous_sha256.as_deref(), Some(v1_hash.as_str()));
+
+    std::fs::write(version_binary(&root, "0.1.0"), "#!/bin/sh\necho tampered\n").unwrap();
+    let gate_reauth = FakeReauth::allowing();
+    let error = rollback(&root, 7, false, &confirmed_gate(&gate_reauth)).unwrap_err();
+    assert!(
+        matches!(error, UpdateError::RollbackHashMismatch(_)),
+        "tampered rollback target must refuse, got {error:?}"
+    );
+    assert_eq!(gate_reauth.prompts(), 0, "refused before any OS prompt");
+    assert_eq!(read_state(&root).unwrap().unwrap().current, "0.2.0");
+}
+
+#[test]
+fn rollback_without_recorded_hash_fails_closed() {
+    // A pointer file written before install-time hashes were
+    // recorded (fields absent) still parses, but rollback to its
+    // previous version refuses: unverified bytes are never run.
+    let dir = temp_dir("rollback-legacy");
+    let root = dir.join("install");
+    let reauth = FakeReauth::allowing();
+    let v1 = fixture_binary(&dir, "0.1.0", true);
+    install(&root, &v1, &metadata(&v1, "0.1.0", 1), &reauth).unwrap();
+    let v2 = fixture_binary(&dir, "0.2.0", true);
+    install(&root, &v2, &metadata(&v2, "0.2.0", 2), &reauth).unwrap();
+
+    // Strip the hash fields, as a pre-hash pointer file would look.
+    let pointer = root.join("current.json");
+    let mut state_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pointer).unwrap()).unwrap();
+    state_json.as_object_mut().unwrap().remove("current_sha256");
+    state_json
+        .as_object_mut()
+        .unwrap()
+        .remove("previous_sha256");
+    std::fs::write(&pointer, state_json.to_string()).unwrap();
+    let legacy = read_state(&root).unwrap().unwrap();
+    assert_eq!(legacy.previous_sha256, None);
+
+    let error = rollback(&root, 7, false, &confirmed_gate(&reauth)).unwrap_err();
+    assert!(
+        matches!(error, UpdateError::RollbackHashMismatch(_)),
+        "legacy pointer without hashes must fail closed, got {error:?}"
+    );
+    assert_eq!(read_state(&root).unwrap().unwrap().current, "0.2.0");
+}
+
+#[test]
+fn rollback_swaps_recorded_hashes_so_it_stays_reversible() {
+    let dir = temp_dir("rollback-hash-swap");
+    let root = dir.join("install");
+    let reauth = FakeReauth::allowing();
+    let v1 = fixture_binary(&dir, "0.1.0", true);
+    let v1_hash = sha256_file(&v1).unwrap();
+    install(&root, &v1, &metadata(&v1, "0.1.0", 1), &reauth).unwrap();
+    let v2 = fixture_binary(&dir, "0.2.0", true);
+    let v2_hash = sha256_file(&v2).unwrap();
+    install(&root, &v2, &metadata(&v2, "0.2.0", 2), &reauth).unwrap();
+
+    let report = rollback(&root, 7, false, &confirmed_gate(&reauth)).unwrap();
+    assert_eq!(report.state.current, "0.1.0");
+    assert_eq!(
+        report.state.current_sha256.as_deref(),
+        Some(v1_hash.as_str())
+    );
+    assert_eq!(
+        report.state.previous_sha256.as_deref(),
+        Some(v2_hash.as_str())
+    );
+    assert!(
+        report
+            .log
+            .iter()
+            .any(|line| line.contains("sha256 verified against the install-time record"))
+    );
+    // Rolling "forward" again verifies against the swapped record.
+    let report = rollback(&root, 7, false, &confirmed_gate(&reauth)).unwrap();
+    assert_eq!(report.state.current, "0.2.0");
 }
