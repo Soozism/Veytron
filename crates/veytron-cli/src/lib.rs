@@ -28,6 +28,7 @@ pub mod providers;
 pub mod reauth;
 pub mod secret_input;
 pub mod store;
+pub mod terminal;
 pub mod update;
 
 /// Native protocol versions this build speaks (from `veytron-sdk`).
