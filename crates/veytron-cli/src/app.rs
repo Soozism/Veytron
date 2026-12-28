@@ -163,7 +163,8 @@ impl ProviderHandler for RuntimeHandler {
         context: InvokeContext,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
-        if offer.descriptor.id.as_str() == "llm.chat" || offer.descriptor.id.as_str() == "agent.run"
+        if offer.descriptor.id.as_str().starts_with("llm.")
+            || offer.descriptor.id.as_str() == "agent.run"
         {
             let Some(agents) = &self.agents else {
                 return Box::pin(async {
@@ -175,6 +176,8 @@ impl ProviderHandler for RuntimeHandler {
             return Box::pin(async move {
                 if offer.descriptor.id.as_str() == "llm.chat" {
                     Box::pin(agents.handle_llm_chat(&offer, input, context, cancel)).await
+                } else if offer.descriptor.id.as_str().starts_with("llm.") {
+                    Box::pin(agents.handle_llm_modality(&offer, input, context, cancel)).await
                 } else {
                     agents
                         .handle_agent_run(&offer, input, context, cancel)
@@ -354,7 +357,7 @@ pub(crate) fn open_app(
             store
                 .list_model_providers()?
                 .iter()
-                .map(crate::agent_host::model_offer),
+                .flat_map(crate::agent_host::model_offers),
         )
         .collect();
     let keep: Vec<String> = agent_model_offers

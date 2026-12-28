@@ -197,6 +197,58 @@ pub fn model_offer(config: &ModelProviderConfig) -> ProviderOffer {
     }
 }
 
+/// All registry offers for one model provider: `llm.chat` always,
+/// plus `llm.vision` / `llm.embed` / `llm.transcribe` when a model
+/// declares the matching modality (#105).
+#[must_use]
+pub fn model_offers(config: &ModelProviderConfig) -> Vec<ProviderOffer> {
+    let mut offers = vec![model_offer(config)];
+    let has = |modality: &str| {
+        config
+            .models
+            .iter()
+            .any(|model| model.modalities.iter().any(|m| m == modality))
+    };
+    for (capability, modality, title, description) in [
+        (
+            "llm.vision",
+            "image",
+            "Vision",
+            "Image understanding: one image plus a prompt, routed and accounted like llm.chat.",
+        ),
+        (
+            "llm.embed",
+            "embedding",
+            "Embeddings",
+            "Text embeddings for one or more inputs, routed and accounted like llm.chat.",
+        ),
+        (
+            "llm.transcribe",
+            "audio",
+            "Transcription",
+            "Speech-to-text from base64 audio, routed and accounted like llm.chat.",
+        ),
+    ] {
+        if has(modality) {
+            let mut offer = model_offer(config);
+            offer.descriptor = descriptor(
+                capability,
+                &format!(
+                    "{title} provider {} ({})",
+                    config.id,
+                    config.locality.as_str()
+                ),
+                description,
+                json!({"type": "object"}),
+                json!({"type": "object"}),
+                180_000,
+            );
+            offers.push(offer);
+        }
+    }
+    offers
+}
+
 fn capability_id(id: &str) -> Result<CapabilityId, AppError> {
     CapabilityId::parse(id).map_err(|error| AppError::InvalidInput(error.to_string()))
 }
@@ -387,7 +439,7 @@ impl AgentService {
     pub fn offers(&self) -> Result<Vec<ProviderOffer>, AppError> {
         let guard = self.lock_store()?;
         let mut offers: Vec<ProviderOffer> = guard.list_agents()?.iter().map(agent_offer).collect();
-        offers.extend(guard.list_model_providers()?.iter().map(model_offer));
+        offers.extend(guard.list_model_providers()?.iter().flat_map(model_offers));
         Ok(offers)
     }
 
@@ -928,6 +980,141 @@ impl AgentService {
                 "error_kind": error.kind().as_str(),
             }),
         )
+    }
+
+    /// Handles `llm.vision` / `llm.embed` / `llm.transcribe` (#105):
+    /// picks the offer provider's model declaring the modality,
+    /// keychain secret for cloud, provider call, audit record.
+    ///
+    /// # Errors
+    /// [`ProviderError`] normalized on input/routing/provider failure.
+    #[allow(clippy::too_many_lines)]
+    pub async fn handle_llm_modality(
+        &self,
+        offer: &ProviderOffer,
+        input: Value,
+        _context: InvokeContext,
+        cancel: CancellationToken,
+    ) -> Result<Value, ProviderError> {
+        let capability = offer.descriptor.id.as_str().to_owned();
+        let modality = match capability.as_str() {
+            "llm.vision" => "image",
+            "llm.embed" => "embedding",
+            "llm.transcribe" => "audio",
+            _ => {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidInput,
+                    "unknown llm modality capability",
+                ));
+            }
+        };
+        let offer_provider = offer
+            .provider_id
+            .as_str()
+            .strip_prefix(MODEL_PROVIDER_PREFIX)
+            .unwrap_or_default()
+            .to_owned();
+        let providers = self
+            .providers()
+            .map_err(|error| ProviderError::new(ErrorKind::Internal, error.to_string()))?;
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id == offer_provider && provider.enabled)
+            .ok_or_else(|| ProviderError::kind_only(ErrorKind::ModelUnavailable))?
+            .clone();
+        let model = provider
+            .models
+            .iter()
+            .find(|model| model.modalities.iter().any(|m| m == modality))
+            .ok_or_else(|| ProviderError::kind_only(ErrorKind::ModelUnavailable))?
+            .clone();
+        let secret = if provider.locality == Locality::Cloud {
+            Some(
+                self.secrets
+                    .get(&provider.keychain_entry(LOCAL_OWNER))
+                    .map_err(|error| ProviderError::new(error.kind(), error.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let deadline = Duration::from_secs(170);
+        let result = match capability.as_str() {
+            "llm.vision" => {
+                let prompt = input["prompt"].as_str().unwrap_or_default();
+                let image = input["image"].as_str().unwrap_or_default();
+                if prompt.is_empty() || image.is_empty() {
+                    return Err(ProviderError::new(
+                        ErrorKind::InvalidInput,
+                        "llm.vision needs prompt and image",
+                    ));
+                }
+                crate::model_http::vision(
+                    &provider,
+                    &model,
+                    prompt,
+                    image,
+                    secret.as_ref(),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            "llm.embed" => {
+                let texts: Vec<String> = input["texts"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| row.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if texts.is_empty() {
+                    return Err(ProviderError::new(
+                        ErrorKind::InvalidInput,
+                        "llm.embed needs texts",
+                    ));
+                }
+                crate::model_http::embed(
+                    &provider,
+                    &model,
+                    &texts,
+                    secret.as_ref(),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            _ => {
+                let audio = input["audio_base64"].as_str().unwrap_or_default();
+                if audio.is_empty() {
+                    return Err(ProviderError::new(
+                        ErrorKind::InvalidInput,
+                        "llm.transcribe needs audio_base64",
+                    ));
+                }
+                crate::model_http::transcribe(
+                    &provider,
+                    &model,
+                    audio,
+                    input["filename"].as_str().unwrap_or("audio.wav"),
+                    secret.as_ref(),
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+        };
+        let output = result.map_err(|error| ProviderError::new(error.kind(), error.to_string()))?;
+        let _ = self.audit(
+            "llm_modality_executed",
+            &capability,
+            &json!({
+                "capability": capability,
+                "provider_id": provider.id,
+                "model": model.model,
+            }),
+        );
+        Ok(output)
     }
 
     /// Handles one `llm.chat` invocation for the routed provider
