@@ -38,7 +38,9 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use veytron_sdk::{Envelope, FrameDecoder, MessageType, encode_frame, negotiate_version};
 
-use crate::terminal::{sanitize_json, sanitize_text};
+#[cfg(target_os = "linux")]
+use crate::terminal::sanitize_json;
+use crate::terminal::sanitize_text;
 
 /// Marker line the sandbox helper writes to stderr before `exec`, so
 /// the host learns the enforced level from the process that applied it.

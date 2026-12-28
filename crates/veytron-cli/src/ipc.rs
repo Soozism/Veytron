@@ -1026,7 +1026,7 @@ async fn connect_stream(paths: &DaemonPaths) -> Result<Box<dyn AsyncReadWrite>, 
 #[allow(unsafe_code)]
 mod windows_pipe {
     use std::ffi::OsStr;
-    use std::io::{self, Write as _};
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
@@ -1075,7 +1075,7 @@ mod windows_pipe {
             // ConvertStringSecurityDescriptorToSecurityDescriptorW,
             // whose contract is exactly one LocalFree by the owner.
             unsafe {
-                let _ = LocalFree(HLOCAL(self.0.0));
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
             }
         }
     }
