@@ -1015,9 +1015,27 @@ pub async fn mcp_run(
     capability_id: Option<&str>,
     input: Value,
     sampling_max_tokens: Option<u32>,
+    sampling_local_only: bool,
+    sampling_max_requests: Option<u32>,
+    sampling_max_cost_micros: Option<u64>,
     sampling_confirmed: bool,
     reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
 ) -> Result<Value, AppError> {
+    // Sampling modifiers without the allowance itself must not be
+    // silently ignored: the user believes a cap/locality applies
+    // while sampling is in fact denied (or, worse, would later be
+    // allowed without them).
+    if sampling_max_tokens.is_none()
+        && (sampling_local_only
+            || sampling_max_requests.is_some()
+            || sampling_max_cost_micros.is_some())
+    {
+        return Err(AppError::InvalidInput(
+            "--sampling-local-only/--sampling-max-requests/--sampling-max-cost-micros \
+             require --sampling-max-tokens"
+                .to_owned(),
+        ));
+    }
     let (store, registry, mut policy) = open_app(db_path)?;
     let agents = agent_service(&store);
     let registry = Arc::new(Mutex::new(registry));
@@ -1051,7 +1069,42 @@ pub async fn mcp_run(
             kind: error.kind(),
             message: error.to_string(),
         })?;
-        config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
+        // Explicit user allowance for this server: sampling routes
+        // through llm.chat under tool-principal policy and accounting.
+        // The grant is recorded as a policy rule the user can revoke.
+        config.sampling = if sampling_local_only {
+            veytron_runtime::mcp::SamplingPolicy::allow_local_only(max_tokens)
+        } else {
+            veytron_runtime::mcp::SamplingPolicy::allow(max_tokens)
+        };
+        if let veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat {
+            max_requests,
+            max_cost_micros,
+            ..
+        } = &mut config.sampling
+        {
+            if let Some(requests) = sampling_max_requests {
+                *max_requests = requests;
+            }
+            if let Some(cost) = sampling_max_cost_micros {
+                *max_cost_micros = cost;
+            }
+        }
+        let (max_requests, max_cost_micros, locality_pin, classification) = match config.sampling {
+            veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat {
+                max_requests,
+                max_cost_micros,
+                locality_pin,
+                classification,
+                ..
+            } => (
+                max_requests,
+                max_cost_micros,
+                locality_pin.as_str(),
+                format!("{classification:?}").to_lowercase(),
+            ),
+            veytron_runtime::mcp::SamplingPolicy::Deny => (0, 0, "any", String::new()),
+        };
         // Manual-trigger-only expiring allow, validated on write,
         // audited in the same transaction. A user ask/deny is
         // never overwritten (the run aborts instead), and a live
@@ -1079,6 +1132,10 @@ pub async fn mcp_run(
                 &serde_json::json!({
                     "server_id": server_id,
                     "max_tokens": max_tokens,
+                    "max_requests": max_requests,
+                    "max_cost_micros": max_cost_micros,
+                    "locality_pin": locality_pin,
+                    "classification": classification,
                     "scope": "this_run",
                     "auth_method": proof.method,
                 })

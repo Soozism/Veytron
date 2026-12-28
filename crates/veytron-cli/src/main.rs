@@ -462,10 +462,23 @@ enum McpAction {
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
         /// Allow MCP sampling via llm.chat with this output-token cap
-        /// (default: sampling denied; requires --sampling-confirm and
-        /// OS re-authentication, scoped to this run).
+        /// (default: sampling denied; bounded cost/rate caps apply;
+        /// requires --sampling-confirm and OS re-authentication,
+        /// scoped to this run).
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
+        /// Sampling content is sensitive: local models only.
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_local_only: bool,
+        /// Sampling request cap for this session (default 20).
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_max_requests: Option<u32>,
+        /// Sampling cost cap in micro-units (default 1000000).
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_max_cost_micros: Option<u64>,
         /// Confirm the sampling allowance explicitly.
         #[arg(long)]
         sampling_confirm: bool,
@@ -493,10 +506,23 @@ enum McpAction {
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
         /// Allow MCP sampling via llm.chat with this output-token cap
-        /// (default: sampling denied; requires --sampling-confirm and
-        /// OS re-authentication, scoped to this run).
+        /// (default: sampling denied; bounded cost/rate caps apply;
+        /// requires --sampling-confirm and OS re-authentication,
+        /// scoped to this run).
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
+        /// Sampling content is sensitive: local models only.
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_local_only: bool,
+        /// Sampling request cap for this session (default 20).
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_max_requests: Option<u32>,
+        /// Sampling cost cap in micro-units (default 1000000).
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_max_cost_micros: Option<u64>,
         /// Confirm the sampling allowance explicitly.
         #[arg(long)]
         sampling_confirm: bool,
@@ -788,6 +814,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             schemes,
             path_grants,
             sampling_max_tokens,
+            sampling_local_only,
+            sampling_max_requests,
+            sampling_max_cost_micros,
             sampling_confirm,
             argv,
         } => {
@@ -801,6 +830,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 None,
                 serde_json::json!({}),
                 sampling_max_tokens,
+                sampling_local_only,
+                sampling_max_requests,
+                sampling_max_cost_micros,
                 sampling_confirm,
                 &(std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
                     as std::sync::Arc<dyn veytron_runtime::Reauthenticator>),
@@ -816,6 +848,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             schemes,
             path_grants,
             sampling_max_tokens,
+            sampling_local_only,
+            sampling_max_requests,
+            sampling_max_cost_micros,
             sampling_confirm,
             argv,
         } => {
@@ -832,6 +867,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 Some(&capability_id),
                 input,
                 sampling_max_tokens,
+                sampling_local_only,
+                sampling_max_requests,
+                sampling_max_cost_micros,
                 sampling_confirm,
                 &(std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
                     as std::sync::Arc<dyn veytron_runtime::Reauthenticator>),
