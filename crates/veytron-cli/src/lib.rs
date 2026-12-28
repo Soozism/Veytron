@@ -16,6 +16,7 @@ pub mod activity;
 pub mod agent_host;
 pub mod agent_store;
 pub mod app;
+pub mod audit_checkpoint;
 pub mod automation;
 pub mod automation_store;
 pub mod daemon;
@@ -30,6 +31,7 @@ pub mod providers;
 pub mod reauth;
 pub mod secret_input;
 pub mod store;
+pub mod surface;
 pub mod terminal;
 pub mod update;
 
