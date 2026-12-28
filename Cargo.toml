@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/veytron-core", "crates/veytron-runtime", "crates/veytron-sdk", "crates/veytron-cli"]
+members = ["crates/veytron-core", "crates/veytron-runtime", "crates/veytron-sdk", "crates/veytron-cli", "crates/veytron-ui"]
 
 [workspace.package]
 edition = "2024"
