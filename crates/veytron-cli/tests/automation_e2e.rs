@@ -300,6 +300,7 @@ async fn daily_report_with_mcp_step_through_policy() {
                     write: false,
                 },
             ],
+            env: Vec::new(),
             callbacks: McpCallbacks::default(),
         },
         &YesConfirmer,

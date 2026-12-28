@@ -316,6 +316,13 @@ pub struct SandboxSpec {
     pub degraded_policy: DegradedPolicy,
     /// Resource ceilings.
     pub limits: ResourceLimits,
+    /// Extra environment delivered to the provider only (secret
+    /// delivery for registered servers). Never serialized: the
+    /// Linux helper receives the spec as an argument, and secrets
+    /// must not appear in a command line; the helper inherits them
+    /// through its own environment across `exec`.
+    #[serde(skip)]
+    pub env: Vec<(String, String)>,
     /// Probe mode: apply the sandbox to the helper itself, print the
     /// report as JSON on stdout and exit without executing anything.
     pub probe: bool,
@@ -336,6 +343,7 @@ impl SandboxSpec {
             third_party: true,
             degraded_policy: DegradedPolicy::Deny,
             limits: ResourceLimits::default(),
+            env: Vec::new(),
             probe: false,
         }
     }
@@ -901,6 +909,7 @@ fn spawn_tokio(
         .current_dir(&spec.data_dir)
         .env_clear()
         .envs(provider_env(&spec.grants, proxy_url, &spec.data_dir))
+        .envs(spec.env.iter().cloned())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

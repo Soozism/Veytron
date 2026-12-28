@@ -1047,12 +1047,122 @@ impl Drop for SamplingGrantGuard {
     }
 }
 
-/// One ad-hoc MCP server invocation from the CLI: confirm command,
-/// sandboxed discovery, register offers beside the built-ins, then run
-/// one capability (or only discover when `capability_id` is `None`)
-/// through the full executor pipeline with store journal and audit.
-/// Server registrations are not persisted yet; each run re-confirms
-/// the command.
+/// Registers one MCP server persistently (#83): a persistent grant,
+/// so interactive confirmation plus OS re-authentication, audited
+/// in the same transaction as the record. Secret values are not
+/// accepted here; only environment names, resolved from the OS
+/// keychain at spawn.
+///
+/// # Errors
+/// [`AppError`] on invalid input, refused confirmation/reauth, or
+/// store failure.
+#[allow(clippy::too_many_arguments)]
+pub fn mcp_register(
+    db_path: &Path,
+    record: &crate::store::McpServerRecord,
+    confirmed: bool,
+    reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
+) -> Result<Value, AppError> {
+    if record.argv.is_empty() || record.argv[0].is_empty() {
+        return Err(AppError::InvalidInput(
+            "registering an MCP server requires a command after --".into(),
+        ));
+    }
+    for name in &record.secret_env {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(AppError::InvalidInput(format!(
+                "secret env name {name} must be UPPER_SNAKE_CASE"
+            )));
+        }
+    }
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !interactive || !confirmed {
+        return Err(AppError::InvalidInput(
+            "registering an MCP server requires an interactive terminal and --confirm".into(),
+        ));
+    }
+    let (store, _registry, _policy) = open_app(db_path)?;
+    let audited = crate::reauth::AuditedReauthenticator::new(
+        Arc::clone(reauth),
+        Arc::clone(&store),
+        &record.server_id,
+    );
+    let proof = veytron_runtime::Reauthenticator::reauthenticate(
+        &audited,
+        &format!(
+            "register MCP server {} persistently: {}",
+            record.server_id,
+            record.argv.join(" ")
+        ),
+    )
+    .map_err(|error| AppError::Execution {
+        kind: error.kind(),
+        message: error.to_string(),
+    })?;
+    let detail = serde_json::json!({
+        "server_id": record.server_id,
+        "argv": record.argv,
+        "schemes": record.schemes,
+        "path_grants": record.path_grants,
+        "secret_env": record.secret_env,
+        "sampling_max_tokens": record.sampling_max_tokens,
+        "auth_method": proof.method,
+    })
+    .to_string();
+    let mut guard = store
+        .lock()
+        .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+    guard.register_mcp_server_with_audit(record, &detail)?;
+    guard.checkpoint_audit()?;
+    Ok(serde_json::json!({
+        "registered": record.server_id,
+        "argv": record.argv,
+        "secret_env": record.secret_env,
+    }))
+}
+
+/// Lists persistently registered MCP servers (names and grants,
+/// never secret values).
+///
+/// # Errors
+/// [`AppError`] on store failure.
+pub fn mcp_list(db_path: &Path) -> Result<Value, AppError> {
+    let (store, _registry, _policy) = open_app(db_path)?;
+    let guard = store
+        .lock()
+        .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+    let records = guard.mcp_servers()?;
+    Ok(serde_json::json!({ "servers": records }))
+}
+
+/// Removes one MCP registration. Tightening: no re-authentication.
+///
+/// # Errors
+/// [`AppError`] on store failure or unknown server.
+pub fn mcp_remove(db_path: &Path, server_id: &str) -> Result<Value, AppError> {
+    let (store, _registry, _policy) = open_app(db_path)?;
+    let mut guard = store
+        .lock()
+        .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+    if !guard.remove_mcp_server_with_audit(server_id)? {
+        return Err(AppError::InvalidInput(format!(
+            "no MCP server registered as {server_id}"
+        )));
+    }
+    guard.checkpoint_audit()?;
+    Ok(serde_json::json!({ "removed": server_id }))
+}
+
+/// One MCP server invocation from the CLI: confirm command,
+/// sandboxed discovery, register offers beside the built-ins, then
+/// run one capability (or only discover when `capability_id` is
+/// `None`) through the full executor pipeline with store journal
+/// and audit. An empty `argv` resolves the persistently registered
+/// server with this id (#83), including keychain secret delivery.
 ///
 /// # Errors
 /// [`AppError`] with the normalized kind on failure.
@@ -1089,6 +1199,54 @@ pub async fn mcp_run(
         ));
     }
     let (store, registry, mut policy) = open_app(db_path)?;
+    // Persistent registration (#83): an empty argv means "the
+    // registered server with this id"; its stored grants and
+    // sampling caps apply, and secret values are read from the OS
+    // keychain now (never persisted, never in argv).
+    let mut argv = argv;
+    let mut allowed_schemes = allowed_schemes;
+    let mut path_grants = path_grants;
+    let mut sampling_max_tokens = sampling_max_tokens;
+    let mut sampling_local_only = sampling_local_only;
+    let mut sampling_max_requests = sampling_max_requests;
+    let mut sampling_max_cost_micros = sampling_max_cost_micros;
+    let mut secret_env: Vec<(String, String)> = Vec::new();
+    if argv.is_empty() {
+        let record = {
+            let guard = store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+            guard.mcp_server(server_id)?
+        }
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "no MCP server registered as {server_id}; pass a command after -- or register it first"
+            ))
+        })?;
+        argv = record.argv;
+        if allowed_schemes.is_empty() {
+            allowed_schemes = record.schemes;
+        }
+        if path_grants.is_empty() {
+            path_grants = record.path_grants;
+        }
+        if sampling_max_tokens.is_none() {
+            sampling_max_tokens = record.sampling_max_tokens;
+            sampling_local_only = record.sampling_local_only;
+            sampling_max_requests = record.sampling_max_requests;
+            sampling_max_cost_micros = record.sampling_max_cost_micros;
+        }
+        let keychain = crate::keychain::KeychainSecretStore;
+        for name in &record.secret_env {
+            let entry = format!("mcp:{server_id}:{name}");
+            let value = veytron_runtime::SecretStore::get(&keychain, &entry).map_err(|_| {
+                AppError::InvalidInput(format!(
+                    "secret {name} for MCP server {server_id} is not in the OS keychain (entry {entry})"
+                ))
+            })?;
+            secret_env.push((name.clone(), value.expose().to_owned()));
+        }
+    }
     let agents = agent_service(&store);
     let registry = Arc::new(Mutex::new(registry));
     let host = Arc::new(crate::mcp_host::McpHost::new());
@@ -1236,6 +1394,7 @@ pub async fn mcp_run(
         capability_id,
         input,
         policy,
+        secret_env,
     )
     .await;
     let restore = match sampling_guard {
@@ -1267,6 +1426,7 @@ async fn mcp_run_session(
     capability_id: Option<&str>,
     input: Value,
     policy: PolicyEngine,
+    secret_env: Vec<(String, String)>,
 ) -> Result<Value, AppError> {
     // Sampling needs an executor bound before the session can ask;
     // bind with the pre-discovery snapshot, then rebind after.
@@ -1307,6 +1467,7 @@ async fn mcp_run_session(
                         write: false,
                     })
                     .collect(),
+                env: secret_env,
                 callbacks,
             },
             &TtyCommandConfirmer,

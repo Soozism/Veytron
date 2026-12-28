@@ -673,8 +673,9 @@ enum McpAction {
         /// Confirm the sampling allowance explicitly.
         #[arg(long)]
         sampling_confirm: bool,
-        /// Server command after `--`.
-        #[arg(last = true, required = true)]
+        /// Server command after `--` (omit to use the registered
+        /// server with this id).
+        #[arg(last = true)]
         argv: Vec<String>,
     },
     /// Discover, then run one capability through policy and approval.
@@ -717,9 +718,54 @@ enum McpAction {
         /// Confirm the sampling allowance explicitly.
         #[arg(long)]
         sampling_confirm: bool,
+        /// Server command after `--` (omit to use the registered
+        /// server with this id).
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
+    /// Register a server persistently (interactive confirm + OS
+    /// re-authentication). Later discover/run need only --server-id.
+    Register {
+        /// Stable server install id.
+        #[arg(long)]
+        server_id: String,
+        /// Approved resource URI scheme (repeatable).
+        #[arg(long = "scheme")]
+        schemes: Vec<String>,
+        /// Read-only filesystem grant (repeatable).
+        #[arg(long = "path-grant")]
+        path_grants: Vec<PathBuf>,
+        /// Environment name delivered from the OS keychain entry
+        /// `mcp:<server-id>:<NAME>` at spawn (repeatable; values
+        /// are never stored or passed on the command line).
+        #[arg(long = "secret-env")]
+        secret_env: Vec<String>,
+        /// Persistent sampling output-token cap (default: denied).
+        #[arg(long)]
+        sampling_max_tokens: Option<u32>,
+        /// Sampling restricted to local models.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_local_only: bool,
+        /// Sampling request cap per session.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_max_requests: Option<u32>,
+        /// Sampling cost cap in micro-units.
+        #[arg(long, requires = "sampling_max_tokens")]
+        sampling_max_cost_micros: Option<u64>,
+        /// Confirm the persistent registration explicitly.
+        #[arg(long)]
+        confirm: bool,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
+    },
+    /// List persistently registered servers.
+    List,
+    /// Remove one persistent registration.
+    Remove {
+        /// Stable server install id.
+        #[arg(long)]
+        server_id: String,
     },
 }
 
@@ -1236,6 +1282,47 @@ fn parse_decision(raw: &str) -> anyhow::Result<veytron_runtime::Decision> {
 
 async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
     match action {
+        McpAction::Register {
+            server_id,
+            schemes,
+            path_grants,
+            secret_env,
+            sampling_max_tokens,
+            sampling_local_only,
+            sampling_max_requests,
+            sampling_max_cost_micros,
+            confirm,
+            argv,
+        } => {
+            let record = veytron_cli::store::McpServerRecord {
+                server_id,
+                argv,
+                schemes,
+                path_grants,
+                secret_env,
+                sampling_max_tokens,
+                sampling_local_only,
+                sampling_max_requests,
+                sampling_max_cost_micros,
+            };
+            let output = veytron_cli::app::mcp_register(
+                &paths.db(),
+                &record,
+                confirm,
+                &(std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
+                    as std::sync::Arc<dyn veytron_runtime::Reauthenticator>),
+            )?;
+            println!("{}", json_pretty(&output)?);
+        }
+        McpAction::List => {
+            let output = veytron_cli::app::mcp_list(&paths.db())?;
+            println!("{}", json_pretty(&output)?);
+        }
+        McpAction::Remove { server_id } => {
+            let output = veytron_cli::app::mcp_remove(&paths.db(), &server_id)?;
+            println!("{}", json_pretty(&output)?);
+        }
+
         McpAction::Discover {
             server_id,
             schemes,

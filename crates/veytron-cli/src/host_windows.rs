@@ -752,7 +752,10 @@ fn resolve_executable(spec: &SandboxSpec, argv0: &str) -> Result<PathBuf, HostEr
         search_dirs.push(package_dir.clone());
     }
     search_dirs.push(spec.data_dir.clone());
-    for (key, value) in provider_env(&spec.grants, None, &spec.data_dir) {
+    for (key, value) in provider_env(&spec.grants, None, &spec.data_dir)
+        .into_iter()
+        .chain(spec.env.iter().cloned())
+    {
         if key == "PATH" {
             search_dirs.extend(
                 value
@@ -1006,6 +1009,7 @@ fn create_confined_process(
     // CreateProcessW contract expects, double-NUL terminated.
     let display_data_dir = display_path(data_dir);
     let mut env_pairs = provider_env(&spec.grants, proxy_url, &display_data_dir);
+    env_pairs.extend(spec.env.iter().cloned());
     env_pairs.sort_by_key(|pair| pair.0.to_lowercase());
     let mut environment: Vec<u16> = Vec::new();
     for (key, value) in env_pairs {
