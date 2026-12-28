@@ -296,7 +296,10 @@ pub trait Approver: Send + Sync {
     fn approve(&self, request: &ApprovalRequest) -> bool;
 }
 
-/// What the user is shown before approving.
+/// What the user is shown before approving. The summary fields are
+/// mandatory: approval without seeing the input and, for destructive
+/// actions, the exact target is forbidden
+/// (docs/03-runtime/policy-approval-audit.md §3).
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
     /// Capability id.
@@ -305,10 +308,155 @@ pub struct ApprovalRequest {
     pub provider_id: String,
     /// Side-effect class wire name.
     pub side_effect: String,
+    /// Provider trust tier wire name (T0..T3).
+    pub trust_tier: String,
+    /// Trigger source wire name.
+    pub trigger: String,
     /// Principal chain display, root to caller.
     pub chain_display: String,
+    /// Human-readable input summary with secrets redacted and
+    /// control characters stripped.
+    pub input_summary: String,
+    /// Exact target summary for destructive actions (path/URI/id
+    /// fields verbatim, sanitized); `None` for other side effects.
+    pub target_summary: Option<String>,
     /// Hash binding this approval to the exact invocation.
     pub binding_hash: String,
+}
+
+/// Key fragments whose values are never shown in an approval summary.
+const SECRET_KEY_FRAGMENTS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "authorization",
+    "credential",
+    "private_key",
+    "access_key",
+];
+
+/// Input keys that name the exact target of an action.
+const TARGET_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "filename",
+    "uri",
+    "url",
+    "id",
+    "name",
+    "target",
+    "destination",
+    "recipient",
+    "record",
+    "key",
+];
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SECRET_KEY_FRAGMENTS
+        .iter()
+        .any(|fragment| lower.contains(fragment))
+}
+
+/// Strips terminal control characters so untrusted input cannot
+/// spoof prompt lines or inject escape sequences.
+#[must_use]
+pub fn sanitize_for_terminal(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\t' {
+                '\u{fffd}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn summarize_value(key: &str, value: &Value, depth: usize) -> Value {
+    if is_secret_key(key) {
+        return Value::String("[redacted]".to_owned());
+    }
+    match value {
+        Value::String(text) => {
+            let clean = sanitize_for_terminal(text);
+            if clean.chars().count() > 200 {
+                let truncated: String = clean.chars().take(200).collect();
+                Value::String(format!(
+                    "{truncated}… [{} chars total]",
+                    clean.chars().count()
+                ))
+            } else {
+                Value::String(clean)
+            }
+        }
+        Value::Array(items) => {
+            if depth >= 3 {
+                return Value::String(format!("[{} items]", items.len()));
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .take(10)
+                    .map(|item| summarize_value(key, item, depth + 1))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= 3 {
+                return Value::String(format!("[{} fields]", map.len()));
+            }
+            Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), summarize_value(k, v, depth + 1)))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+/// Input summary for approval display: secrets redacted, long strings
+/// truncated with their length, control characters stripped.
+#[must_use]
+pub fn approval_input_summary(input: &Value) -> String {
+    let summarized = summarize_value("", input, 0);
+    let text = serde_json::to_string_pretty(&summarized)
+        .unwrap_or_else(|_| "[unprintable input]".to_owned());
+    if text.chars().count() > 2000 {
+        let truncated: String = text.chars().take(2000).collect();
+        format!("{truncated}\n… [summary truncated]")
+    } else {
+        text
+    }
+}
+
+/// Exact target summary for destructive actions: target-naming fields
+/// verbatim (sanitized, never truncated), or the full redacted input
+/// when no target field is present so nothing is hidden.
+#[must_use]
+pub fn approval_target_summary(input: &Value) -> String {
+    if let Value::Object(map) = input {
+        let targets: Vec<String> = map
+            .iter()
+            .filter(|(key, _)| TARGET_KEYS.contains(&key.to_ascii_lowercase().as_str()))
+            .filter(|(key, _)| !is_secret_key(key))
+            .map(|(key, value)| {
+                let rendered = match value {
+                    Value::String(text) => sanitize_for_terminal(text),
+                    other => sanitize_for_terminal(&other.to_string()),
+                };
+                format!("{key} = {rendered}")
+            })
+            .collect();
+        if !targets.is_empty() {
+            return targets.join("\n");
+        }
+    }
+    approval_input_summary(input)
 }
 
 /// Approver that always denies: the non-interactive default.
@@ -513,6 +661,11 @@ where
             capability_id: request.capability_id.as_str().to_owned(),
             provider_id: offer.provider_id.as_str().to_owned(),
             side_effect: format!("{:?}", offer.descriptor.side_effect).to_lowercase(),
+            trust_tier: format!("{:?}", offer.trust_tier),
+            trigger: format!("{:?}", request.trigger).to_lowercase(),
+            input_summary: approval_input_summary(&request.input),
+            target_summary: (offer.descriptor.side_effect == veytron_core::SideEffect::Destructive)
+                .then(|| approval_target_summary(&request.input)),
             chain_display: request
                 .chain
                 .principals

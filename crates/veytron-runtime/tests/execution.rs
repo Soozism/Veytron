@@ -454,3 +454,58 @@ fn queue_priority_aging_capacity_and_expiry() {
     assert_eq!(item, None);
     assert_eq!(dropped, 1);
 }
+
+#[derive(Default)]
+struct CapturingApprover {
+    seen: Mutex<Option<veytron_runtime::ApprovalRequest>>,
+}
+impl Approver for CapturingApprover {
+    fn approve(&self, request: &veytron_runtime::ApprovalRequest) -> bool {
+        *self.seen.lock().expect("lock") = Some(request.clone());
+        false
+    }
+}
+
+#[tokio::test]
+async fn destructive_approval_request_shows_exact_target_and_redacted_input() {
+    let mut registry = registry_with_builtins();
+    let mut offer = write_offer();
+    offer.descriptor.id = CapabilityId::parse("file.text.delete").expect("id");
+    offer.descriptor.side_effect = SideEffect::Destructive;
+    offer.descriptor.input_schema = json!({"type": "object"});
+    registry.register(offer).expect("register");
+    let approver = Arc::new(CapturingApprover::default());
+    let executor = Executor::new(
+        Arc::new(BuiltinHandler),
+        Arc::new(MemoryJournal::default()),
+        Arc::new(MemoryAudit::default()),
+        approver.clone() as Arc<dyn Approver>,
+    );
+    let _ = executor
+        .execute(
+            &registry.snapshot(),
+            &PolicyEngine::new(),
+            request(
+                "file.text.delete",
+                json!({"path": "/home/user/secret-notes.md", "api_key": "sk-never-show"}),
+                PrincipalKind::User,
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+    let seen = approver
+        .seen
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("approval was requested");
+    assert_eq!(seen.side_effect, "destructive");
+    assert_eq!(seen.trust_tier, "T2");
+    let target = seen.target_summary.expect("destructive target summary");
+    assert!(target.contains("/home/user/secret-notes.md"), "{target}");
+    assert!(
+        !seen.input_summary.contains("sk-never-show"),
+        "secret redacted: {}",
+        seen.input_summary
+    );
+}
