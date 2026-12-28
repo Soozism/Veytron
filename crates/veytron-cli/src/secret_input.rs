@@ -4,7 +4,12 @@
 //!
 //! Echo is disabled for exactly one line read and restored on every
 //! exit path via RAII. Where echo cannot be disabled the read is
-//! refused (fail closed) rather than echoing the secret.
+//! refused (fail closed) rather than echoing the secret. Sensitive
+//! stdin input is likewise refused on a terminal, where it would
+//! echo: pipe it or use a file instead. Secret buffers are
+//! overwritten before drop (best effort without a zeroize
+//! dependency: the allocation is filled and fenced so the writes
+//! are not elided; copies made by callers remain their duty).
 
 use std::io::{IsTerminal, Read, Write};
 
@@ -74,30 +79,92 @@ fn disable_echo() -> std::io::Result<EchoGuard> {
     ))
 }
 
+/// Overwrites a buffer before it is dropped. `black_box` plus a
+/// compiler fence keep the fill from being optimized away as a dead
+/// store; this is the std-only equivalent of a zeroize crate for
+/// the buffers this module owns.
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes.as_mut_ptr());
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`zeroize_bytes`] for a string buffer, reusing its allocation.
+pub fn zeroize_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+/// A secret read from the terminal. The buffer is overwritten on
+/// drop and `Debug` never shows the value; callers should pass
+/// [`SecretString::as_str`] onward without cloning it into a plain
+/// `String` that would outlive the overwrite.
+pub struct SecretString(String);
+
+impl SecretString {
+    /// The secret text, for the one consumer that stores it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString([redacted])")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
 /// Reads one secret line from the terminal with echo disabled.
-/// The prompt is written to stderr; a newline is echoed after entry
-/// so the shell prompt starts on a fresh line. The returned value is
-/// trimmed of the trailing newline only.
+/// Echo is disabled *before* the prompt is printed, so keystrokes
+/// typed ahead while the prompt appears are never echoed. The
+/// prompt is written to stderr; a newline is echoed after entry so
+/// the shell prompt starts on a fresh line. The returned value is
+/// trimmed of the trailing newline only and zeroized on drop.
 ///
 /// # Errors
 /// When stdin is not a terminal, echo cannot be disabled, or the
 /// read fails. Never falls back to echoed input.
-pub fn read_secret_line(prompt: &str) -> std::io::Result<String> {
+pub fn read_secret_line(prompt: &str) -> std::io::Result<SecretString> {
     if !std::io::stdin().is_terminal() {
         return Err(std::io::Error::other(
             "secret entry requires an interactive terminal",
         ));
     }
-    let mut stderr = std::io::stderr();
-    write!(stderr, "{prompt}")?;
-    stderr.flush()?;
     let guard = disable_echo()?;
+    let mut stderr = std::io::stderr();
+    let prompted = write!(stderr, "{prompt}").and_then(|()| stderr.flush());
     let mut line = String::new();
-    let result = std::io::stdin().read_line(&mut line);
+    let result = prompted.and_then(|()| std::io::stdin().read_line(&mut line));
     drop(guard);
     let _ = writeln!(stderr);
-    result?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    if let Err(error) = result {
+        zeroize_string(&mut line);
+        return Err(error);
+    }
+    let keep = line.trim_end_matches(['\r', '\n']).len();
+    line.truncate(keep);
+    Ok(SecretString(line))
+}
+
+/// Sensitive stdin is only for pipes and redirects: on a terminal
+/// the input would be echoed to the screen (and scrollback), so it
+/// is refused with the safe alternatives named.
+fn ensure_stdin_not_terminal(is_terminal: bool, label: &str) -> std::io::Result<()> {
+    if is_terminal {
+        return Err(std::io::Error::other(format!(
+            "--{label}-stdin on a terminal would echo the input; \
+             pipe it instead (printf %s '...' | veytron ... --{label}-stdin) \
+             or use --{label}-file"
+        )));
+    }
+    Ok(())
 }
 
 /// Reads sensitive text input from a file or stdin, never argv
@@ -113,6 +180,7 @@ pub fn read_sensitive_text(
     match (file, from_stdin) {
         (Some(path), false) => std::fs::read_to_string(path),
         (None, true) => {
+            ensure_stdin_not_terminal(std::io::stdin().is_terminal(), label)?;
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text)?;
             Ok(text)
@@ -138,6 +206,41 @@ pub fn read_sensitive_json(
     if file.is_none() && !from_stdin {
         return Ok(serde_json::json!({}));
     }
-    let text = read_sensitive_text(file, from_stdin, "input").map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("invalid JSON input: {e}"))
+    let mut text = read_sensitive_text(file, from_stdin, "input").map_err(|e| e.to_string())?;
+    let parsed = serde_json::from_str(&text).map_err(|e| format!("invalid JSON input: {e}"));
+    // The raw text may carry secrets the parsed value also holds;
+    // do not leave a second copy in freed memory.
+    zeroize_string(&mut text);
+    parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SecretString, ensure_stdin_not_terminal, zeroize_bytes, zeroize_string};
+
+    #[test]
+    fn secret_stdin_on_terminal_refused_with_safe_alternative() {
+        let error = ensure_stdin_not_terminal(true, "task").expect_err("tty stdin refused");
+        let message = error.to_string();
+        assert!(message.contains("echo"), "{message}");
+        assert!(message.contains("--task-file"), "{message}");
+        assert!(message.contains("pipe"), "{message}");
+        assert!(
+            ensure_stdin_not_terminal(false, "task").is_ok(),
+            "piped stdin allowed"
+        );
+    }
+
+    #[test]
+    fn secret_buffers_are_overwritten_before_drop() {
+        let mut bytes = b"hunter2".to_vec();
+        zeroize_bytes(&mut bytes);
+        assert!(bytes.iter().all(|byte| *byte == 0), "{bytes:?}");
+        let mut text = "hunter2".to_owned();
+        zeroize_string(&mut text);
+        assert_eq!(text, "");
+        let secret = SecretString("hunter2".to_owned());
+        assert_eq!(secret.as_str(), "hunter2");
+        assert_eq!(format!("{secret:?}"), "SecretString([redacted])");
+    }
 }

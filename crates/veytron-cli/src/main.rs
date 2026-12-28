@@ -1114,11 +1114,15 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
                     config.id,
                     agents.secret_backend()
                 ))?;
-                let trimmed = line.trim().to_owned();
+                let trimmed = line.as_str().trim();
                 if trimmed.is_empty() {
                     anyhow::bail!("empty API key");
                 }
-                Some(veytron_runtime::SecretValue::new(trimmed.into_bytes()))
+                // Copy once, directly into the zeroizing
+                // SecretValue; `line` itself is overwritten on drop.
+                Some(veytron_runtime::SecretValue::new(
+                    trimmed.as_bytes().to_vec(),
+                ))
             } else {
                 None
             };
