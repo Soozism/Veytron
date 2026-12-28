@@ -34,14 +34,17 @@ use std::time::Duration;
 #[allow(deprecated)] // sampling types: deprecated upstream, defined by
 // the pinned protocol versions and governed by policy in this module
 use rmcp::model::CreateMessageRequestParams;
+#[allow(deprecated)] // subscribe types: pinned protocol versions
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest,
     ClientResult, ContextInclusion, ElicitRequestParams, ElicitResult, ElicitationAction,
     ElicitationCapability, ErrorCode, ErrorData as McpWireError, FormElicitationCapability,
-    Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams,
-    SamplingCapability, ServerNotification, ServerRequest, ServerResult, Tool,
-    UrlElicitationCapability,
+    GetPromptRequest, GetPromptRequestParams, Implementation, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, NumberOrString,
+    PaginatedRequestParams, ProgressToken, ProtocolVersion, ReadResourceRequest,
+    ReadResourceRequestParams, RequestMetaObject, SamplingCapability, ServerNotification,
+    ServerRequest, ServerResult, SubscribeRequest, SubscribeRequestParams, Tool,
+    UnsubscribeRequest, UnsubscribeRequestParams, UrlElicitationCapability,
 };
 use rmcp::service::{
     NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient, RunningService,
@@ -93,6 +96,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default invocation deadline declared in tool descriptors.
 pub const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 60_000;
+/// Monotonic progress-token sequence for tool invocations.
+static PROGRESS_SEQ: AtomicUsize = AtomicUsize::new(1);
+
 /// Retry hint returned with `overloaded` / `provider_unavailable`.
 pub const RETRY_AFTER_MS: u64 = 1_000;
 
@@ -523,6 +529,23 @@ pub enum McpEvent {
         tool_name: String,
         /// Why its schema was refused.
         detail: String,
+    },
+    /// Server reported invocation progress (`notifications/progress`);
+    /// message is untrusted display data, masked and truncated.
+    Progress {
+        /// Progress value reported by the server.
+        progress: String,
+        /// Total when reported.
+        total: Option<String>,
+        /// Masked progress message.
+        message: Option<String>,
+    },
+    /// A subscribed resource changed
+    /// (`notifications/resources/updated`); the URI is validated
+    /// against the registered set before this event is recorded.
+    ResourceUpdated {
+        /// Updated resource URI.
+        uri: String,
     },
     /// Refresh after `list_changed` failed; provider offers removed.
     RefreshFailed {
@@ -1215,6 +1238,23 @@ impl Service<RoleClient> for Handler {
             | ServerNotification::ResourceListChangedNotification(_)
             | ServerNotification::PromptListChangedNotification(_) => {
                 let _ = self.list_changed.send(());
+            }
+            ServerNotification::ProgressNotification(notification) => {
+                let params = notification.params;
+                self.push_event(McpEvent::Progress {
+                    progress: params.progress.to_string(),
+                    total: params.total.map(|total| total.to_string()),
+                    message: params.message.map(|message| mask_and_truncate(&message)),
+                });
+            }
+            ServerNotification::ResourceUpdatedNotification(notification) => {
+                // Only URIs passing the same allowlist as reads are
+                // surfaced; anything else is dropped silently.
+                let uri = notification.params.uri;
+                let policy = self.config.uri_policy();
+                if uri::validate_uri(&policy, &uri).is_ok() {
+                    self.push_event(McpEvent::ResourceUpdated { uri });
+                }
             }
             _ => {}
         }
@@ -2515,6 +2555,17 @@ impl McpSession {
         };
         let mut params = CallToolRequestParams::new(tool.tool_name.clone());
         params.arguments = arguments;
+        // Ask for progress notifications; they surface as
+        // McpEvent::Progress, never as execution results.
+        params.meta = Some(RequestMetaObject::with_progress_token(ProgressToken(
+            NumberOrString::String(
+                format!(
+                    "veytron-progress-{}",
+                    PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed)
+                )
+                .into(),
+            ),
+        )));
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
         let ServerResult::CallToolResult(result) =
             self.send_cancellable(request, cancel, deadline).await?
@@ -2605,6 +2656,134 @@ impl McpSession {
         };
         self.read_resource_uri_validated(resource, &uri, cancel, deadline)
             .await
+    }
+
+    /// Lists server prompts (`prompts/list`), paginated with the
+    /// same caps as tools/resources. Prompts are untrusted display
+    /// data; fetching one never executes anything.
+    ///
+    /// # Errors
+    /// [`McpError`] when the server does not offer prompts or the
+    /// list exceeds caps.
+    pub async fn list_prompts(&self) -> Result<Value, McpError> {
+        let mut prompts = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = cursor
+                .take()
+                .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            let result: ListPromptsResult = self
+                .inner
+                .peer
+                .list_prompts(params)
+                .await
+                .map_err(|error| map_service_error(&error, true))?;
+            prompts.extend(result.prompts);
+            if prompts.len() > MAX_TOOLS {
+                return Err(McpError::new(
+                    ErrorKind::InvalidOutput,
+                    format!("server lists more than {MAX_TOOLS} prompts"),
+                ));
+            }
+            match result.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let value = serde_json::to_value(&prompts).unwrap_or(Value::Null);
+        check_content_limits(&value)?;
+        Ok(json!({ "prompts": value, "untrusted": true }))
+    }
+
+    /// Fetches one prompt (`prompts/get`) with arguments. The
+    /// returned messages are untrusted data for the caller to
+    /// review; nothing is executed or sent to a model here.
+    ///
+    /// # Errors
+    /// [`McpError`] on unknown prompt or oversized result.
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<Map<String, Value>>,
+        cancel: CancellationToken,
+        deadline: Duration,
+    ) -> Result<Value, McpError> {
+        let mut params = GetPromptRequestParams::new(name.to_owned());
+        params.arguments = arguments;
+        let request = ClientRequest::GetPromptRequest(GetPromptRequest::new(params));
+        let ServerResult::GetPromptResult(result) =
+            self.send_cancellable(request, cancel, deadline).await?
+        else {
+            return Err(McpError::new(
+                ErrorKind::InvalidOutput,
+                "invalid_output: server returned a non-final prompt result",
+            ));
+        };
+        let value = serde_json::to_value(&result).unwrap_or(Value::Null);
+        check_content_limits(&value)?;
+        Ok(json!({ "prompt": value, "untrusted": true }))
+    }
+
+    /// Subscribes to updates for one registered resource
+    /// (`resources/subscribe`). The URI passes the same allowlist
+    /// and registration check as a read; updates surface as
+    /// [`McpEvent::ResourceUpdated`].
+    ///
+    /// # Errors
+    /// [`McpError`] when the URI is not a registered resource or
+    /// the server refuses the subscription.
+    #[allow(deprecated)] // resources/subscribe: defined by the pinned versions
+    pub async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        self.require_registered_resource(uri).await?;
+        let params = SubscribeRequestParams::new(uri.to_owned());
+        let request = ClientRequest::SubscribeRequest(SubscribeRequest::new(params));
+        self.inner
+            .peer
+            .send_request(request)
+            .await
+            .map_err(|error| map_service_error(&error, true))?;
+        Ok(())
+    }
+
+    /// Ends a resource subscription (`resources/unsubscribe`).
+    ///
+    /// # Errors
+    /// [`McpError`] when the server refuses.
+    #[allow(deprecated)] // resources/unsubscribe: pinned versions
+    pub async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        let params = UnsubscribeRequestParams::new(uri.to_owned());
+        let request = ClientRequest::UnsubscribeRequest(UnsubscribeRequest::new(params));
+        self.inner
+            .peer
+            .send_request(request)
+            .await
+            .map_err(|error| map_service_error(&error, true))?;
+        Ok(())
+    }
+
+    async fn require_registered_resource(&self, uri: &str) -> Result<(), McpError> {
+        let policy = self.inner.config.uri_policy();
+        uri::validate_uri(&policy, uri).map_err(|denied| {
+            McpError::new(
+                ErrorKind::PolicyDenied,
+                format!("policy_denied: resource uri refused: {denied}"),
+            )
+        })?;
+        let registered = {
+            let state = self.inner.state.read().await;
+            state.resources.values().any(|entry| match &entry.kind {
+                ResourceKind::Fixed { uri: fixed } => fixed == uri,
+                ResourceKind::Template { template } => uri::template_matches(template, uri),
+            })
+        };
+        if registered {
+            Ok(())
+        } else {
+            Err(McpError::new(
+                ErrorKind::PolicyDenied,
+                "policy_denied: uri is not a registered resource",
+            ))
+        }
     }
 
     /// Reads a resource by concrete URI only when it exactly matches a

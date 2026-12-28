@@ -47,6 +47,9 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 keyring.workspace = true
+flate2.workspace = true
+blake2.workspace = true
+base64.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true

@@ -251,19 +251,28 @@ pub fn verify_package(root: &Path, public_key_hex: &str) -> Result<ToolPackageMa
         .ok_or_else(|| invalid("package has no SHA256SUMS hash tree"))?;
     let sums_bytes =
         std::fs::read(sums_path).map_err(|error| invalid(format!("read SHA256SUMS: {error}")))?;
-    let signature_path = files
-        .get("signature.hex")
-        .ok_or_else(|| invalid("package has no signature.hex"))?;
-    let signature_text = std::fs::read_to_string(signature_path)
-        .map_err(|error| invalid(format!("read signature: {error}")))?;
-    let signature =
-        decode_hex(&signature_text).ok_or_else(|| invalid("signature.hex is not hex"))?;
-    let public_key = decode_hex(public_key_hex)
-        .filter(|key| key.len() == 32)
-        .ok_or_else(|| invalid("public key must be 32 bytes of hex"))?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public_key)
-        .verify(&sums_bytes, &signature)
-        .map_err(|_| invalid("package signature does not verify under the pinned public key"))?;
+    // Two signature forms over the exact SHA256SUMS bytes:
+    // `signature.hex` (raw Ed25519, hex key) and `signature.minisig`
+    // (minisign format, hex or minisign public key) per sdk.md §2.
+    if let Some(signature_path) = files.get("signature.minisig") {
+        let signature_text = std::fs::read_to_string(signature_path)
+            .map_err(|error| invalid(format!("read signature: {error}")))?;
+        verify_minisign(&sums_bytes, &signature_text, public_key_hex)?;
+    } else {
+        let signature_path = files
+            .get("signature.hex")
+            .ok_or_else(|| invalid("package has no signature.hex or signature.minisig"))?;
+        let signature_text = std::fs::read_to_string(signature_path)
+            .map_err(|error| invalid(format!("read signature: {error}")))?;
+        let signature =
+            decode_hex(&signature_text).ok_or_else(|| invalid("signature.hex is not hex"))?;
+        let public_key = parse_public_key(public_key_hex)?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public_key)
+            .verify(&sums_bytes, &signature)
+            .map_err(|_| {
+                invalid("package signature does not verify under the pinned public key")
+            })?;
+    }
 
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let mut listed: BTreeMap<String, String> = BTreeMap::new();
@@ -278,7 +287,10 @@ pub fn verify_package(root: &Path, public_key_hex: &str) -> Result<ToolPackageMa
         listed.insert(path.trim().to_owned(), hash.trim().to_owned());
     }
     for (relative, path) in &files {
-        if relative == "SHA256SUMS" || relative == "signature.hex" {
+        if relative == "SHA256SUMS"
+            || relative == "signature.hex"
+            || relative == "signature.minisig"
+        {
             continue;
         }
         let expected = listed.get(relative).ok_or_else(|| {
@@ -302,6 +314,253 @@ pub fn verify_package(root: &Path, public_key_hex: &str) -> Result<ToolPackageMa
         }
     }
     Ok(manifest)
+}
+
+/// Parses a pinned public key: 32 bytes of hex, or a minisign
+/// public key (the base64 line, optionally with its comment line).
+fn parse_public_key(text: &str) -> Result<Vec<u8>, AppError> {
+    use base64::Engine as _;
+    if let Some(key) = decode_hex(text.trim()).filter(|key| key.len() == 32) {
+        return Ok(key);
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("untrusted comment:") {
+            continue;
+        }
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(line)
+            && decoded.len() == 42
+            && (&decoded[0..2] == b"Ed" || &decoded[0..2] == b"ED")
+        {
+            return Ok(decoded[10..42].to_vec());
+        }
+    }
+    Err(invalid(
+        "public key must be 32 bytes of hex or a minisign public key",
+    ))
+}
+
+/// Verifies a minisign signature over `message`: legacy `Ed`
+/// (pure Ed25519) and prehashed `ED` (Ed25519 over BLAKE2b-512),
+/// including the global signature over signature + trusted comment.
+fn verify_minisign(message: &[u8], signature_text: &str, public_key: &str) -> Result<(), AppError> {
+    use base64::Engine as _;
+    let decode = |line: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(line.trim())
+            .map_err(|_| invalid("signature.minisig is not valid minisign format"))
+    };
+    let mut lines = signature_text.lines();
+    let _untrusted = lines.next();
+    let signature_blob = decode(
+        lines
+            .next()
+            .ok_or_else(|| invalid("signature.minisig is truncated"))?,
+    )?;
+    let trusted = lines
+        .next()
+        .ok_or_else(|| invalid("signature.minisig has no trusted comment"))?;
+    let trusted_comment = trusted
+        .strip_prefix("trusted comment: ")
+        .ok_or_else(|| invalid("signature.minisig trusted comment is malformed"))?;
+    let global_signature = decode(
+        lines
+            .next()
+            .ok_or_else(|| invalid("signature.minisig has no global signature"))?,
+    )?;
+    if signature_blob.len() != 74 {
+        return Err(invalid("signature.minisig signature has wrong length"));
+    }
+    let algorithm = &signature_blob[0..2];
+    let signature = &signature_blob[10..74];
+    let key = parse_public_key(public_key)?;
+    let verifier = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key);
+    let signed: Vec<u8> = if algorithm == b"ED" {
+        use blake2::Digest as _;
+        blake2::Blake2b512::digest(message).to_vec()
+    } else if algorithm == b"Ed" {
+        message.to_vec()
+    } else {
+        return Err(invalid("signature.minisig algorithm is not Ed25519"));
+    };
+    verifier
+        .verify(&signed, signature)
+        .map_err(|_| invalid("minisign signature does not verify under the pinned public key"))?;
+    let mut global_message = signature.to_vec();
+    global_message.extend_from_slice(trusted_comment.as_bytes());
+    verifier
+        .verify(&global_message, &global_signature)
+        .map_err(|_| invalid("minisign global signature does not verify"))?;
+    Ok(())
+}
+
+/// Extracts a `.tar.gz` package archive into `staging` with the
+/// sdk.md §2 rules: absolute paths, `..`, symlinks, hardlinks,
+/// Windows reserved names and ADS are refused, and size/file caps
+/// apply against archive bombs. Nothing outside `staging` is
+/// written.
+///
+/// # Errors
+/// [`AppError::InvalidInput`] on the first violation.
+pub fn extract_archive(archive: &Path, staging: &Path) -> Result<(), AppError> {
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(archive).map_err(|error| invalid(format!("open archive: {error}")))?;
+    let mut decoder = flate2::read::GzDecoder::new(file);
+    let mut tar = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_PACKAGE_BYTES + 1)
+        .read_to_end(&mut tar)
+        .map_err(|error| invalid(format!("read archive: {error}")))?;
+    if tar.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(invalid("archive exceeds the 256 MiB cap"));
+    }
+    std::fs::create_dir_all(staging).map_err(|error| invalid(format!("staging dir: {error}")))?;
+    let mut offset = 0_usize;
+    let mut file_count = 0_usize;
+    while offset + 512 <= tar.len() {
+        let header = &tar[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name = tar_string(&header[0..100]);
+        let prefix = tar_string(&header[345..500]);
+        let path_text = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let size = tar_octal(&header[124..136])?;
+        let type_flag = header[156];
+        offset += 512;
+        let data_end = offset
+            .checked_add(usize::try_from(size).unwrap_or(usize::MAX))
+            .ok_or_else(|| invalid("archive entry size overflow"))?;
+        if data_end > tar.len() {
+            return Err(invalid("archive is truncated"));
+        }
+        let data = &tar[offset..data_end];
+        offset = data_end.div_ceil(512) * 512;
+        if path_text.is_empty() || path_text == "./" {
+            continue;
+        }
+        let relative = validate_archive_path(&path_text)?;
+        match type_flag {
+            b'5' => {
+                std::fs::create_dir_all(staging.join(&relative))
+                    .map_err(|error| invalid(format!("extract dir: {error}")))?;
+            }
+            b'0' | 0 => {
+                file_count += 1;
+                if file_count > MAX_PACKAGE_FILES {
+                    return Err(invalid("archive exceeds the 2000-file cap"));
+                }
+                let target = staging.join(&relative);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| invalid(format!("extract dir: {error}")))?;
+                }
+                std::fs::write(&target, data)
+                    .map_err(|error| invalid(format!("extract file: {error}")))?;
+                // Preserve the executable bit (entrypoints); other
+                // mode bits are not honored.
+                #[cfg(unix)]
+                if tar_octal(&header[100..108])? & 0o111 != 0 {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ =
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            b'1' | b'2' => {
+                return Err(invalid(format!(
+                    "archive contains a link entry: {path_text}"
+                )));
+            }
+            other => {
+                return Err(invalid(format!(
+                    "archive entry type {} is not allowed: {path_text}",
+                    char::from(other)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tar_string(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn tar_octal(bytes: &[u8]) -> Result<u64, AppError> {
+    let text = tar_string(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8)
+        .map_err(|_| invalid("archive header has a malformed numeric field"))
+}
+
+fn validate_archive_path(path_text: &str) -> Result<PathBuf, AppError> {
+    if path_text.contains(':') {
+        return Err(invalid(format!(
+            "archive path contains a drive or ADS colon: {path_text}"
+        )));
+    }
+    let mut relative = PathBuf::new();
+    for component in Path::new(path_text).components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                let stem = part.split('.').next().unwrap_or_default();
+                if matches!(
+                    stem.to_ascii_uppercase().as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                ) {
+                    return Err(invalid(format!(
+                        "archive path uses a Windows reserved name: {path_text}"
+                    )));
+                }
+                relative.push(part.as_ref());
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(invalid(format!(
+                    "archive path escapes the package root: {path_text}"
+                )));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(invalid("archive entry has an empty path"));
+    }
+    Ok(relative)
 }
 
 /// Registry offers for one installed native tool.
@@ -366,6 +625,20 @@ pub fn install_package(
     package_dir: &Path,
     public_key_hex: &str,
 ) -> Result<Value, AppError> {
+    // A `.tar.gz` archive is extracted into staging under the
+    // archive rules first; verification then runs on the extracted
+    // tree exactly as for a directory package.
+    let extracted;
+    let package_dir = if package_dir.is_file() {
+        extracted = data_dir
+            .join("tools")
+            .join(format!(".extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&extracted);
+        extract_archive(package_dir, &extracted)?;
+        &extracted
+    } else {
+        package_dir
+    };
     let manifest = verify_package(package_dir, public_key_hex)?;
     let install_dir = data_dir
         .join("tools")
