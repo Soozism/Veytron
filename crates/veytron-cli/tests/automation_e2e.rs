@@ -510,6 +510,7 @@ async fn restart_resumes_incomplete_run_without_repeating_steps() {
             correlation_id: "corr-crashed".to_owned(),
             workflow,
             input: json!({"date": "2026-12-26"}),
+            pinned_main_provider_id: None,
             trigger: veytron_core::TriggerSource::Schedule,
             occurrence_id: Some("daily-report@1".to_owned()),
             schedule_id: Some("daily-report".to_owned()),

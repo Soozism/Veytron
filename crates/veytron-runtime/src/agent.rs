@@ -772,6 +772,7 @@ pub fn agent_tool_view(
             trust_tier: offer.trust_tier,
             principal: PrincipalKind::Agent,
             trigger: TriggerSource::Manual,
+            now_unix_ms: crate::policy::now_unix_ms(),
         });
         if decision == Decision::Deny {
             continue;

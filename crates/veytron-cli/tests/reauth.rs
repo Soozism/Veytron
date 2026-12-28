@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use veytron_cli::agent_host::AgentService;
-use veytron_cli::app::{policy_change_requires_reauth, policy_set_with_reauth};
+use veytron_cli::app::{PolicySetOptions, policy_change_requires_reauth, policy_set_with_reauth};
 use veytron_cli::automation::{Automation, daily_report_definition};
 use veytron_cli::reauth::{OsReauthenticator, ReauthDenial, ReauthVerifier};
 use veytron_core::{Principal, PrincipalKind};
@@ -269,6 +269,7 @@ fn policy_widening_requires_reauth_tightening_does_not() {
             PrincipalKind::Agent,
             Decision::Allow,
             true,
+            &PolicySetOptions::default(),
             true,
             &reauth,
         );
@@ -310,6 +311,7 @@ fn policy_widening_requires_reauth_tightening_does_not() {
         PrincipalKind::Agent,
         Decision::Deny,
         true,
+        &PolicySetOptions::default(),
         true,
         &reauth,
     )
@@ -453,4 +455,200 @@ fn draft_approval_requires_reauth_and_refusal_leaves_draft_pending() {
         "verified",
         "approve workflow draft draft-1",
     );
+}
+
+#[test]
+fn destructive_allow_registration_requires_expiry_and_double_confirmation() {
+    let dir = temp_dir("policy-destructive-expiry");
+    let db = dir.join("veytron.db");
+    let (reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+
+    // Re-auth alone does not open a destructive capability to
+    // non-manual triggers: no expiry / no second confirmation.
+    let refused = policy_set_with_reauth(
+        &db,
+        "file.text.delete",
+        PrincipalKind::User,
+        Decision::Allow,
+        true,
+        &PolicySetOptions::default(),
+        true,
+        &reauth,
+    );
+    assert!(refused.is_err(), "bare destructive allow must be refused");
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(
+        !rules
+            .iter()
+            .any(|rule| rule.capability_id.as_str() == "file.text.delete"),
+        "refused rule must not persist: {rules:?}"
+    );
+
+    // With a <=90-day expiry and double confirmation it registers,
+    // and the expiry/scope round-trip through the store.
+    policy_set_with_reauth(
+        &db,
+        "file.text.delete",
+        PrincipalKind::User,
+        Decision::Allow,
+        true,
+        &PolicySetOptions {
+            expires_days: Some(30),
+            triggers: None,
+            double_confirmed: true,
+        },
+        true,
+        &reauth,
+    )
+    .expect("double-confirmed expiring destructive allow registers");
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    let rule = rules
+        .iter()
+        .find(|rule| rule.capability_id.as_str() == "file.text.delete")
+        .expect("rule persisted");
+    assert!(rule.expires_at_unix_ms.is_some(), "expiry persisted");
+    assert!(rule.created_at_unix_ms.is_some(), "creation persisted");
+}
+
+#[test]
+fn agent_registration_never_overwrites_user_deny_and_grants_manual_only() {
+    use veytron_core::{CapabilityId, TriggerSource};
+    use veytron_runtime::PolicyRule;
+
+    // Pre-existing user deny on llm.chat (agent): registration must
+    // fail loudly, persist no agent, and leave the deny intact.
+    let dir = temp_dir("agent-deny-conflict");
+    let automation =
+        Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover)).unwrap();
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        guard
+            .set_policy_rule(&PolicyRule::new(
+                CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::Agent,
+                Decision::Deny,
+            ))
+            .unwrap();
+    }
+    let (reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    let agents = AgentService::with_parts(
+        automation.store(),
+        Arc::new(InMemorySecretStore::default()),
+        reauth,
+    );
+    let error = agents
+        .add_agent(&agent_manifest(), true, true)
+        .expect_err("deny conflict must surface, not be overwritten");
+    assert!(error.to_string().contains("not overwritten"), "{error}");
+    assert!(
+        agents.registry().unwrap().list().is_empty(),
+        "no partial registration"
+    );
+    {
+        let store = automation.store();
+        let guard = store.lock().unwrap();
+        let rule = guard
+            .policy_rule(
+                &CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::Agent,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rule.decision, Decision::Deny);
+    }
+
+    // Clean registration writes manual-trigger-only expiring
+    // allows, never an all-trigger grant.
+    let (automation, _agents, _calls, _dir) = designation_setup(
+        "agent-manual-grants",
+        Mode::Allow,
+        true,
+        Duration::from_secs(5),
+    );
+    let store = automation.store();
+    let guard = store.lock().unwrap();
+    for (capability, principal) in [
+        ("llm.chat", PrincipalKind::Agent),
+        ("agent.run", PrincipalKind::User),
+    ] {
+        let rule = guard
+            .policy_rule(&CapabilityId::parse(capability).unwrap(), principal)
+            .unwrap()
+            .unwrap_or_else(|| panic!("grant for {capability}"));
+        assert_eq!(rule.decision, Decision::Allow);
+        assert_eq!(
+            rule.triggers,
+            Some(vec![TriggerSource::Manual]),
+            "{capability} grant is manual-only"
+        );
+        assert!(
+            rule.expires_at_unix_ms.is_some(),
+            "{capability} grant expires"
+        );
+    }
+}
+
+#[test]
+fn model_registration_never_overwrites_user_deny() {
+    use veytron_core::CapabilityId;
+    use veytron_runtime::{
+        LatencyClass, Locality, ModelProviderConfig, ModelProviderKind, ModelTrait, PolicyRule,
+        SecretValue,
+    };
+
+    let dir = temp_dir("model-deny-conflict");
+    let automation =
+        Automation::open(&dir.join("veytron.db"), None, Arc::new(DenyApprover)).unwrap();
+    {
+        let store = automation.store();
+        let mut guard = store.lock().unwrap();
+        guard
+            .set_policy_rule(&PolicyRule::new(
+                CapabilityId::parse("llm.chat").unwrap(),
+                PrincipalKind::User,
+                Decision::Deny,
+            ))
+            .unwrap();
+    }
+    let (reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+    let agents = AgentService::with_parts(
+        automation.store(),
+        Arc::new(InMemorySecretStore::default()),
+        reauth,
+    );
+    let config = ModelProviderConfig {
+        id: "cloud".into(),
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://example.invalid/v1".into(),
+        locality: Locality::Cloud,
+        secret_name: Some("api_key".into()),
+        models: vec![ModelTrait {
+            model: "cloud-model".into(),
+            context_window_tokens: 128_000,
+            modalities: vec!["text".into()],
+            input_cost_micros_per_1k: 100,
+            output_cost_micros_per_1k: 100,
+            latency_class: LatencyClass::Low,
+            tool_calling: true,
+            streaming: true,
+        }],
+        enabled: true,
+    };
+    let key = SecretValue::new(b"test-key".to_vec());
+    let error = agents
+        .add_model_provider(&config, Some(&key), true, true)
+        .expect_err("deny conflict must surface");
+    assert!(error.to_string().contains("not overwritten"), "{error}");
+    assert!(agents.providers().unwrap().is_empty(), "nothing persisted");
+    let store = automation.store();
+    let guard = store.lock().unwrap();
+    let rule = guard
+        .policy_rule(
+            &CapabilityId::parse("llm.chat").unwrap(),
+            PrincipalKind::User,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.decision, Decision::Deny);
 }
