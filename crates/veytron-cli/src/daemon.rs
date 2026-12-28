@@ -1,10 +1,13 @@
-//! Minimal daemon lifecycle for the skeleton phase: start (detached),
-//! status, stop, and the foreground `run` loop.
+//! Daemon lifecycle: start (detached), status, stop, and the
+//! foreground `run` loop.
 //!
-//! The daemon owns the store, recovers unknown executions at startup and
-//! records lifecycle audit entries. IPC with providers arrives in the
-//! process-host phase; the control channel here is deliberately just
-//! pid/status/stop files in the data directory.
+//! The daemon owns the store, recovers unknown executions at startup,
+//! records lifecycle audit entries, and serves the authenticated IPC
+//! channel (`crate::ipc`) through which the CLI requests capability
+//! and agent execution. Execution happens here, in the daemon
+//! process, never in the CLI process (issue #72). Pid/status/stop
+//! files remain the lifecycle control surface; the session token
+//! file and Unix socket / named pipe are the execution channel.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,6 +72,20 @@ impl DaemonPaths {
     #[must_use]
     pub fn status_file(&self) -> PathBuf {
         self.data_dir.join("daemon.status.json")
+    }
+
+    /// Unix domain socket path for daemon IPC (Unix only; Windows
+    /// uses a named pipe derived from the data directory).
+    #[must_use]
+    pub fn ipc_socket(&self) -> PathBuf {
+        self.data_dir.join("daemon.sock")
+    }
+
+    /// Per-session IPC token file (user-only, written by the daemon
+    /// at startup, removed at shutdown).
+    #[must_use]
+    pub fn session_token_file(&self) -> PathBuf {
+        self.data_dir.join("daemon.session")
     }
 }
 
@@ -276,6 +293,15 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     )?;
     std::fs::write(paths.pid_file(), std::process::id().to_string())?;
     let _ = std::fs::remove_file(paths.stop_file());
+    // Authenticated IPC: fresh 256-bit session token in a user-only
+    // file, endpoint bound before readiness is published. Any
+    // failure aborts startup: a daemon without its control channel
+    // would leave the CLI unable to execute anything, and silently
+    // falling back to in-CLI execution is exactly what #72 removes.
+    let token = crate::ipc::SessionToken::generate()?;
+    crate::ipc::write_token_file(&paths.session_token_file(), &token)?;
+    let ipc_listener = crate::ipc::bind(paths, token)?;
+    let ipc_task = tokio::spawn(ipc_listener.serve());
     let mut status = DaemonStatus {
         running: true,
         pid: Some(std::process::id()),
@@ -355,7 +381,11 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
         }
     }
 
+    ipc_task.abort();
     store.append_audit("daemon.stopped", "daemon", "{}")?;
+    let _ = std::fs::remove_file(paths.session_token_file());
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(paths.ipc_socket());
     let _ = std::fs::remove_file(paths.pid_file());
     let _ = std::fs::remove_file(paths.stop_file());
     let _ = std::fs::remove_file(paths.status_file());
@@ -398,12 +428,47 @@ pub fn start(paths: &DaemonPaths) -> Result<u32, DaemonError> {
                 "daemon exited during startup: {status}"
             ))));
         }
-        if read_pid(&paths.pid_file()) == Some(child.id()) {
+        if read_pid(&paths.pid_file()) == Some(child.id()) && paths.session_token_file().exists() {
+            #[cfg(unix)]
+            if !paths.ipc_socket().exists() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             return Ok(child.id());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(child.id())
+}
+
+/// Returns the running daemon's pid, starting the daemon detached
+/// first when none is alive. This is the CLI execution path's
+/// entry: capability/agent runs go to the daemon over IPC, so a
+/// missing daemon is started (same behavior as `daemon start`)
+/// rather than executing in the CLI process or failing opaquely.
+///
+/// # Errors
+/// [`DaemonError`] when the daemon cannot be started.
+pub fn ensure_running(paths: &DaemonPaths) -> Result<u32, DaemonError> {
+    if let Some(pid) = read_pid(&paths.pid_file())
+        && process_alive(pid)
+    {
+        if paths.session_token_file().exists() {
+            return Ok(pid);
+        }
+        // A live daemon without a session token predates IPC (or
+        // failed to publish it): executing locally instead would
+        // silently undo #72, so refuse with the remedy.
+        return Err(DaemonError::Io(std::io::Error::other(format!(
+            "daemon (pid {pid}) is running but published no IPC session token;              restart it with `veytron daemon stop` then `veytron daemon start`"
+        ))));
+    }
+    match start(paths) {
+        // AlreadyRunning: lost a start race, another CLI started
+        // the daemon first; its pid is the one to talk to.
+        Ok(pid) | Err(DaemonError::AlreadyRunning(pid)) => Ok(pid),
+        Err(error) => Err(error),
+    }
 }
 
 /// Requests graceful stop via the stop file and waits briefly for exit.

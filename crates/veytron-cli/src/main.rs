@@ -664,8 +664,19 @@ async fn run() -> anyhow::Result<()> {
                     input_stdin,
                 )
                 .map_err(anyhow::Error::msg)?;
-                let output =
-                    veytron_cli::app::capability_run(&paths.db(), &capability_id, input).await?;
+                // Execution happens in the daemon over authenticated
+                // IPC (issue #72), never in this CLI process. The
+                // daemon is started detached when not running.
+                let mut client = ipc_client(&paths).await?;
+                let output = client
+                    .request(
+                        "capability.run",
+                        serde_json::json!({
+                            "capability_id": capability_id,
+                            "input": input,
+                        }),
+                    )
+                    .await?;
                 println!("{}", json_pretty(&output)?);
             }
         },
@@ -1181,9 +1192,65 @@ fn open_agents(
     ))
 }
 
+/// Connects to the daemon's authenticated IPC channel, starting
+/// the daemon detached first when it is not running. Approval
+/// prompts are relayed to this terminal only when it is
+/// interactive; otherwise the session declares non-interactive and
+/// the daemon denies `ask` decisions without prompting.
+async fn ipc_client(paths: &DaemonPaths) -> anyhow::Result<veytron_cli::ipc::IpcClient> {
+    daemon::ensure_running(paths)?;
+    let approver: std::sync::Arc<dyn veytron_runtime::Approver> = if interactive() {
+        std::sync::Arc::new(veytron_cli::app::TtyApprover)
+    } else {
+        std::sync::Arc::new(veytron_runtime::DenyApprover)
+    };
+    // The daemon may still be publishing its token/socket right
+    // after a start race; retry briefly before giving up.
+    let mut last_error = None;
+    for _ in 0..20 {
+        match veytron_cli::ipc::IpcClient::connect(paths, interactive(), approver.clone()).await {
+            Ok(client) => return Ok(client),
+            Err(error @ veytron_cli::ipc::IpcError::DaemonNotRunning(_)) => {
+                last_error = Some(error);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(last_error.map_or_else(
+        || anyhow::anyhow!("daemon ipc unavailable"),
+        anyhow::Error::from,
+    ))
+}
+
 #[allow(clippy::too_many_lines)] // one arm per CLI action
 async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<()> {
-    let (agents, snapshot, policy, store) = open_agents(paths)?;
+    // `agent run` executes in the daemon over authenticated IPC
+    // (issue #72): the CLI does not even open the store for it.
+    // Registry management actions below remain local store
+    // operations gated by their own interactive/reauth checks.
+    if let AgentAction::Run {
+        task_file,
+        task_stdin,
+        agent,
+    } = action
+    {
+        let task = veytron_cli::secret_input::read_sensitive_text(
+            task_file.as_deref(),
+            task_stdin,
+            "task",
+        )?;
+        let mut client = ipc_client(paths).await?;
+        let output = client
+            .request(
+                "agent.run",
+                serde_json::json!({ "agent": agent, "task": task }),
+            )
+            .await?;
+        println!("{}", json_pretty(&output)?);
+        return Ok(());
+    }
+    let (agents, _snapshot, _policy, _store) = open_agents(paths)?;
     match action {
         AgentAction::List => {
             let registry = agents.registry()?;
@@ -1262,48 +1329,7 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
                 ))
             );
         }
-        AgentAction::Run {
-            task_file,
-            task_stdin,
-            agent,
-        } => {
-            let task = veytron_cli::secret_input::read_sensitive_text(
-                task_file.as_deref(),
-                task_stdin,
-                "task",
-            )?;
-            let approver: std::sync::Arc<dyn veytron_runtime::Approver> = if interactive() {
-                std::sync::Arc::new(veytron_cli::app::TtyApprover)
-            } else {
-                std::sync::Arc::new(veytron_runtime::DenyApprover)
-            };
-            let _executor = veytron_cli::app::make_executor(
-                &store,
-                None,
-                Some(std::sync::Arc::clone(&agents)),
-                approver,
-                snapshot,
-                policy,
-            );
-            let output = match agent {
-                Some(agent_id) => {
-                    agents
-                        .run_agent_as_user(
-                            &agent_id,
-                            &task,
-                            None,
-                            veytron_core::DataClassification::Personal,
-                        )
-                        .await?
-                }
-                None => {
-                    agents
-                        .run_main(&task, None, veytron_core::DataClassification::Personal)
-                        .await?
-                }
-            };
-            println!("{}", json_pretty(&output)?);
-        }
+        AgentAction::Run { .. } => unreachable!("handled above"),
     }
     Ok(())
 }

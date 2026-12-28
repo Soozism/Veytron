@@ -29,7 +29,7 @@ here.
 
 | STRIDE | Threats | Controls | Evidence |
 |---|---|---|---|
-| Spoofing | T8, T23 | IPC session token + peer PID check; designation only from interactive user channel with OS re-auth, audited | `agent_models_e2e` designation tests; daemon IPC tests |
+| Spoofing | T8, T23 | IPC session token + peer PID check; designation only from interactive user channel with OS re-auth, audited | `agent_models_e2e` designation tests; `daemon_ipc` tests incl. `sec_ipc_principal_token_and_peer_pid` (missing/wrong token, peer-pid mismatch, forged principal, approval-hash binding, separate-process CLI→daemon execution) |
 | Tampering | T6, T7, T14 | Package/update hash pinning, sequence + expiry + floor, hash-chained audit with `synchronous=FULL` | `update_rollback` refusal tests; `journal_audit` tests |
 | Repudiation | T14 | Audit chain verification; principal chain journaled per run | `acceptance_agent_delegation`; `verify_chain` in acceptance tests |
 | Information disclosure | T1, T2, T5, T21 | Path grants default-deny, egress allowlist proxy validated at connect, secrets keychain-only, privacy class + local-only pin | `egress` tests; `host_sandbox` tests; local-only tests in `agent_models_e2e` |

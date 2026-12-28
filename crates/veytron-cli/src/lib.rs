@@ -3,11 +3,12 @@
 
 #![deny(unsafe_code)]
 
-// Windows `AppContainer` confinement is raw Win32 FFI and the Windows
-// Hello verifier is WinRT interop; those are the modules allowed
-// unsafe code, each under its own explicit allow, and the workspace
-// lint stays `deny` so nothing else can slip unsafe in without the
-// same deliberate step.
+// Windows `AppContainer` confinement is raw Win32 FFI, the Windows
+// Hello verifier is WinRT interop, and the Windows named-pipe IPC
+// transport (pipe DACL + peer-pid lookup) is raw Win32 FFI; those
+// are the modules allowed unsafe code, each under its own explicit
+// allow, and the workspace lint stays `deny` so nothing else can
+// slip unsafe in without the same deliberate step.
 #[cfg(windows)]
 pub(crate) mod host_windows;
 
@@ -21,6 +22,7 @@ pub mod daemon;
 pub mod egress;
 pub mod events;
 pub mod host;
+pub mod ipc;
 pub mod keychain;
 pub mod mcp_host;
 pub mod model_http;

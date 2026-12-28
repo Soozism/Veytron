@@ -16,12 +16,12 @@ use veytron_core::{
     CapabilityId, ErrorKind, Idempotency, Principal, PrincipalChain, PrincipalKind, TriggerSource,
 };
 use veytron_runtime::{
-    Approver, AuthoringService, CancellationToken, DenyApprover, DraftState, EventWaiter, Executor,
-    LlmChat, Occurrence, OnUnavailable, OverlapDecision, PolicyEngine, Reauthenticator,
-    RegisteredWorkflow, RegistrySnapshot, RunRecord, RunState, Schedule, ScheduleKind,
-    ScheduleState, ScheduleTarget, StepFailure, StepInvocation, StepOutput, StepRunner,
-    SystemClock, WorkflowDefinition, WorkflowEngine, WorkflowError, local_date, overlap_decision,
-    plan_missed, validate_definition,
+    AgentBudget, AgentManifest, Approver, AuthoringService, CancellationToken, DenyApprover,
+    DraftState, EventWaiter, Executor, LlmChat, Occurrence, OnUnavailable, OverlapDecision,
+    PolicyEngine, Reauthenticator, RegisteredWorkflow, RegistrySnapshot, RunRecord, RunState,
+    Schedule, ScheduleKind, ScheduleState, ScheduleTarget, StepFailure, StepInvocation, StepOutput,
+    StepRunner, SystemClock, WorkflowDefinition, WorkflowEngine, WorkflowError, local_date,
+    overlap_decision, plan_missed, validate_definition,
 };
 
 use crate::app::{
@@ -74,11 +74,13 @@ pub struct TickReport {
     pub skipped: Vec<String>,
     /// Occurrences queued by overlap policy.
     pub queued: Vec<String>,
-    /// Main-agent requests queued.
+    /// Main-agent requests queued (not executed).
     pub agent_queued: Vec<String>,
+    /// Queued main-agent requests drained and executed this tick.
+    pub agent_executed: Vec<String>,
     /// Occurrences that failed (including `agent_unavailable`).
     pub failed: Vec<String>,
-    /// Expired main-agent queue entries.
+    /// Expired main-agent queue entries (never executed).
     pub expired: Vec<String>,
     /// Tick-level failure, when the tick could not run cleanly
     /// (refresh failure, store failure, or failed occurrences).
@@ -103,6 +105,25 @@ pub struct ReconcileReport {
     pub reconciled: usize,
     /// Failure that kept some (or all) occurrences unreconciled.
     pub error: Option<SchedulerFailure>,
+}
+
+/// Outcome of one fired occurrence. `terminal: false` is the queued
+/// main-agent request: recorded and waiting, explicitly not executed
+/// and not finished, so it can never read as a success.
+struct OccurrenceOutcome {
+    status: String,
+    detail: Option<String>,
+    terminal: bool,
+}
+
+impl OccurrenceOutcome {
+    fn terminal(status: &str) -> Self {
+        Self {
+            status: status.to_owned(),
+            detail: None,
+            terminal: true,
+        }
+    }
 }
 
 /// Step runner backed by the real executor.
@@ -967,7 +988,7 @@ impl Automation {
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_owned())
-            .and_then(|guard| {
+            .and_then(|mut guard| {
                 guard
                     .expire_agent_queue(now_ms)
                     .map_err(|error| error.to_string())
@@ -984,9 +1005,16 @@ impl Automation {
             self.audit(
                 "schedule_agent_queue_expired",
                 occurrence_id,
-                &json!({"occurrence_id": occurrence_id, "error_kind": "agent_unavailable"}),
+                &json!({
+                    "occurrence_id": occurrence_id,
+                    "error_kind": "agent_unavailable",
+                    "executed": false,
+                    "reason": "main agent did not become available before \
+                               the queue TTL expired; request was not executed",
+                }),
             );
         }
+        self.drain_agent_queue(now_ms, &mut report).await;
         self.fire_queued(now_ms, &mut report).await;
         let schedules = {
             let schedules = self
@@ -1329,7 +1357,7 @@ impl Automation {
         report: &mut TickReport,
     ) {
         report.fired.push(record.occurrence_id.clone());
-        let outcome: Result<String, (ErrorKind, String)> = match &schedule.target {
+        let outcome: Result<OccurrenceOutcome, (ErrorKind, String)> = match &schedule.target {
             ScheduleTarget::Workflow {
                 workflow_id,
                 version,
@@ -1378,8 +1406,12 @@ impl Automation {
                 .await
             }
         };
-        let (status, detail) = match &outcome {
-            Ok(status) => (status.clone(), None),
+        let (status, detail, terminal) = match &outcome {
+            Ok(outcome) => (
+                outcome.status.clone(),
+                outcome.detail.clone(),
+                outcome.terminal,
+            ),
             Err((kind, message)) => {
                 report.failed.push(record.occurrence_id.clone());
                 let status = if *kind == ErrorKind::AgentUnavailable {
@@ -1390,6 +1422,7 @@ impl Automation {
                 (
                     status.to_owned(),
                     Some(format!("{}: {message}", kind.as_str())),
+                    true,
                 )
             }
         };
@@ -1403,7 +1436,10 @@ impl Automation {
                         &record.occurrence_id,
                         &status,
                         detail.as_deref(),
-                        Some(now_unix_ms()),
+                        // A queued main-agent request is not finished:
+                        // no finish instant, so nothing downstream can
+                        // read it as done.
+                        terminal.then(now_unix_ms),
                     )
                     .map_err(|error| error.to_string())
             });
@@ -1411,34 +1447,42 @@ impl Automation {
             report.error =
                 Some(self.record_scheduler_failure(now_ms, "record_occurrence", &message));
         }
-        self.audit(
-            "schedule_occurrence_finished",
-            &record.occurrence_id,
-            &json!({
-                "occurrence_id": record.occurrence_id,
-                "status": status,
-                "detail": detail,
-                "missed": record.missed,
-            }),
-        );
+        if terminal {
+            self.audit(
+                "schedule_occurrence_finished",
+                &record.occurrence_id,
+                &json!({
+                    "occurrence_id": record.occurrence_id,
+                    "status": status,
+                    "detail": detail,
+                    "missed": record.missed,
+                }),
+            );
+        } else {
+            self.audit(
+                "schedule_agent_queue_queued",
+                &record.occurrence_id,
+                &json!({
+                    "occurrence_id": record.occurrence_id,
+                    "schedule_id": record.schedule_id,
+                    "status": status,
+                    "detail": detail,
+                    "executed": false,
+                    "trigger": "schedule",
+                }),
+            );
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_scheduled_main_agent(
-        &self,
-        record: &OccurrenceRecord,
-        task: &str,
-        budget: veytron_runtime::AgentBudget,
-        on_unavailable: OnUnavailable,
-        queue_ttl_seconds: Option<u64>,
-        fallback_agent_id: Option<&str>,
-        now_ms: i64,
-        report: &mut TickReport,
-    ) -> Result<String, (ErrorKind, String)> {
-        // Designated main, else the schedule's explicit fallback,
-        // else the designation fallback inside resolve_main. Zero
-        // main agents queues or fails explicitly; deterministic
-        // schedules are unaffected.
+    /// Designated main agent, else the schedule's explicit fallback,
+    /// else the designation fallback inside `resolve_main` — but only
+    /// when this process can actually route `agent.run` to it (its
+    /// offer is in the registry snapshot). An agent registered after
+    /// this process opened counts as unavailable here: the request
+    /// queues (or stays queued) instead of being claimed and failing
+    /// terminally on routing, and a refreshed/restarted process
+    /// drains it.
+    fn resolve_main_or_fallback(&self, fallback_agent_id: Option<&str>) -> Option<AgentManifest> {
         let manifest = match self.agents.resolve_main() {
             Ok(manifest) => Some(manifest),
             Err(_) => fallback_agent_id.and_then(|fallback_id| {
@@ -1448,43 +1492,30 @@ impl Automation {
                     .and_then(|registry| registry.get(fallback_id).cloned())
                     .filter(|manifest| manifest.enabled)
             }),
-        };
-        let Some(manifest) = manifest else {
-            return match on_unavailable {
-                OnUnavailable::Fail => Err((
-                    ErrorKind::AgentUnavailable,
-                    "no main agent designated or available".to_owned(),
-                )),
-                OnUnavailable::Queue => {
-                    let ttl_ms = i64::try_from(queue_ttl_seconds.unwrap_or(0))
-                        .unwrap_or(0)
-                        .saturating_mul(1000);
-                    let queued = {
-                        let Ok(guard) = self.store.lock() else {
-                            return Err((ErrorKind::Internal, "store lock poisoned".into()));
-                        };
-                        // A failed enqueue must not report
-                        // `queued_agent`: nothing is queued, so the
-                        // occurrence fails explicitly instead.
-                        guard
-                            .enqueue_agent_request(&AgentQueueRecord {
-                                occurrence_id: record.occurrence_id.clone(),
-                                schedule_id: record.schedule_id.clone(),
-                                task: task.to_owned(),
-                                budget_json: serde_json::to_string(&budget).unwrap_or_default(),
-                                fallback_agent_id: fallback_agent_id.map(str::to_owned),
-                                status: "queued".to_owned(),
-                                expires_at_ms: now_ms.saturating_add(ttl_ms),
-                            })
-                            .map_err(|error| (ErrorKind::Internal, error.to_string()))?
-                    };
-                    if queued {
-                        report.agent_queued.push(record.occurrence_id.clone());
-                    }
-                    Ok("queued_agent".to_owned())
-                }
-            };
-        };
+        }?;
+        let provider_id = format!("agent-{}", manifest.id);
+        let routable = CapabilityId::parse("agent.run").is_ok_and(|capability| {
+            self.snapshot
+                .offers_for(&capability)
+                .iter()
+                .any(|offer| offer.provider_id.as_str() == provider_id)
+        });
+        routable.then_some(manifest)
+    }
+
+    /// Executes one main-agent request through the executor with the
+    /// schedule's recorded identity: user principal, root chain,
+    /// `schedule` trigger, correlation/idempotency keyed by the
+    /// occurrence, and the recorded budget. Shared by the immediate
+    /// fire path and queue draining so a drained request runs exactly
+    /// as it would have at fire time.
+    async fn execute_main_agent(
+        &self,
+        occurrence_id: &str,
+        manifest: &AgentManifest,
+        task: &str,
+        budget: AgentBudget,
+    ) -> Result<(), (ErrorKind, String)> {
         let executor = make_executor(
             &self.store,
             self.host.clone(),
@@ -1495,7 +1526,7 @@ impl Automation {
         );
         let mut request = veytron_runtime::ExecutionRequest::new(
             uuid::Uuid::now_v7().to_string(),
-            format!("schedule:{}", record.occurrence_id),
+            format!("schedule:{occurrence_id}"),
             CapabilityId::parse("agent.run")
                 .map_err(|error| (ErrorKind::InvalidInput, error.to_string()))?,
             json!({
@@ -1512,10 +1543,22 @@ impl Automation {
             PrincipalChain::root(),
             TriggerSource::Schedule,
         );
+        let provider_id = format!("agent-{}", manifest.id);
         request.constraints.preferred_provider_id =
-            veytron_core::ProviderId::new(format!("agent-{}", manifest.id)).ok();
+            veytron_core::ProviderId::new(provider_id.clone()).ok();
+        request.constraints.required_provider_id =
+            veytron_core::ProviderId::new(provider_id.clone()).ok();
+        // Standing authority: creating the schedule was an explicit,
+        // OS-re-authenticated user act fixing this exact task, budget
+        // and agent (the queue record preserves all three), so it
+        // satisfies an `ask` decision for this provider exactly like
+        // a registered workflow's approved scope. A `deny` decision
+        // is never satisfied, and the inner agent loop still runs
+        // under its own manifest/budget/policy checks.
+        request.scope_approved = true;
+        request.scope_provider_id = Some(provider_id);
         request.deadline = std::time::Duration::from_secs(300);
-        request.idempotency_key = Some(format!("schedule:{}", record.occurrence_id));
+        request.idempotency_key = Some(format!("schedule:{occurrence_id}"));
         executor
             .execute(
                 &self.snapshot,
@@ -1524,8 +1567,214 @@ impl Automation {
                 CancellationToken::new(),
             )
             .await
-            .map(|_| "completed".to_owned())
+            .map(|_| ())
             .map_err(|error| (error.kind, error.message))
+    }
+
+    /// Drains the main-agent queue: every queued request still inside
+    /// its TTL whose agent (designated main or its recorded explicit
+    /// fallback) is available again is claimed atomically and really
+    /// executed with its recorded task/budget; the outcome closes the
+    /// queue row and the occurrence and is audited. Requests whose
+    /// agent is still unavailable stay queued untouched — expiry, not
+    /// a silent drop or a fake completion, is their only other exit.
+    /// A request another tick claimed or expired first is skipped:
+    /// the claim is the exactly-once gate.
+    async fn drain_agent_queue(&self, now_ms: i64, report: &mut TickReport) {
+        let queued = {
+            let Ok(guard) = self.store.lock() else {
+                return;
+            };
+            guard.queued_agent_requests(now_ms).unwrap_or_default()
+        };
+        for record in queued {
+            let Some(manifest) = self.resolve_main_or_fallback(record.fallback_agent_id.as_deref())
+            else {
+                continue;
+            };
+            let claimed = {
+                let Ok(mut guard) = self.store.lock() else {
+                    return;
+                };
+                guard
+                    .claim_agent_request(&record.occurrence_id, now_ms)
+                    .unwrap_or(false)
+            };
+            if !claimed {
+                continue;
+            }
+            self.audit(
+                "schedule_agent_queue_claimed",
+                &record.occurrence_id,
+                &json!({
+                    "occurrence_id": record.occurrence_id,
+                    "schedule_id": record.schedule_id,
+                    "agent_id": manifest.id,
+                    "trigger": "schedule",
+                }),
+            );
+            // The recorded budget is authoritative; an unreadable or
+            // zero-ceiling budget fails the claimed request explicitly
+            // instead of executing unbounded or re-queueing forever.
+            let outcome = match serde_json::from_str::<AgentBudget>(&record.budget_json)
+                .map_err(|error| {
+                    (
+                        ErrorKind::InvalidInput,
+                        format!("recorded agent budget is unreadable: {error}"),
+                    )
+                })
+                .and_then(|budget| {
+                    budget.validate().map_err(|error| {
+                        (
+                            ErrorKind::InvalidInput,
+                            format!("recorded agent budget is invalid: {error}"),
+                        )
+                    })?;
+                    Ok(budget)
+                }) {
+                Ok(budget) => {
+                    self.execute_main_agent(&record.occurrence_id, &manifest, &record.task, budget)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let (queue_status, occurrence_status, detail) = match &outcome {
+                Ok(()) => ("completed", "completed", None),
+                Err((kind, message)) => {
+                    report.failed.push(record.occurrence_id.clone());
+                    let status = if *kind == ErrorKind::AgentUnavailable {
+                        "agent_unavailable"
+                    } else {
+                        "failed"
+                    };
+                    (
+                        "failed",
+                        status,
+                        Some(format!("{}: {message}", kind.as_str())),
+                    )
+                }
+            };
+            let recorded = {
+                let Ok(mut guard) = self.store.lock() else {
+                    return;
+                };
+                guard
+                    .finish_agent_request(
+                        &record.occurrence_id,
+                        queue_status,
+                        occurrence_status,
+                        detail.as_deref(),
+                        now_unix_ms(),
+                    )
+                    .unwrap_or(false)
+            };
+            if recorded && outcome.is_ok() {
+                report.agent_executed.push(record.occurrence_id.clone());
+            }
+            self.audit(
+                "schedule_agent_queue_finished",
+                &record.occurrence_id,
+                &json!({
+                    "occurrence_id": record.occurrence_id,
+                    "schedule_id": record.schedule_id,
+                    "agent_id": manifest.id,
+                    "status": occurrence_status,
+                    "detail": detail,
+                    "executed": outcome.is_ok(),
+                    "recorded": recorded,
+                    "trigger": "schedule",
+                }),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_scheduled_main_agent(
+        &self,
+        record: &OccurrenceRecord,
+        task: &str,
+        budget: AgentBudget,
+        on_unavailable: OnUnavailable,
+        queue_ttl_seconds: Option<u64>,
+        fallback_agent_id: Option<&str>,
+        now_ms: i64,
+        report: &mut TickReport,
+    ) -> Result<OccurrenceOutcome, (ErrorKind, String)> {
+        // Zero available main agents queues or fails explicitly;
+        // deterministic schedules are unaffected.
+        let Some(manifest) = self.resolve_main_or_fallback(fallback_agent_id) else {
+            return match on_unavailable {
+                OnUnavailable::Fail => Err((
+                    ErrorKind::AgentUnavailable,
+                    "no main agent designated or available".to_owned(),
+                )),
+                OnUnavailable::Queue => {
+                    let ttl_ms = i64::try_from(queue_ttl_seconds.unwrap_or(0))
+                        .unwrap_or(0)
+                        .saturating_mul(1000);
+                    let expires_at_ms = now_ms.saturating_add(ttl_ms);
+                    let budget_json = serde_json::to_string(&budget)
+                        .map_err(|error| (ErrorKind::Internal, format!("agent budget: {error}")))?;
+                    {
+                        let Ok(guard) = self.store.lock() else {
+                            return Err((ErrorKind::Internal, "store lock poisoned".into()));
+                        };
+                        let inserted = guard
+                            .enqueue_agent_request(&AgentQueueRecord {
+                                occurrence_id: record.occurrence_id.clone(),
+                                schedule_id: record.schedule_id.clone(),
+                                task: task.to_owned(),
+                                budget_json,
+                                fallback_agent_id: fallback_agent_id.map(str::to_owned),
+                                status: "queued".to_owned(),
+                                expires_at_ms,
+                            })
+                            .map_err(|error| (ErrorKind::Internal, error.to_string()))?;
+                        if !inserted {
+                            // A duplicate is only a queued outcome when
+                            // the existing request really is still
+                            // queued; anything else (already executed,
+                            // failed, expired) must not be reported as
+                            // waiting — and never as success.
+                            match guard.agent_queue_record(&record.occurrence_id) {
+                                Ok(Some(existing)) if existing.status == "queued" => {}
+                                Ok(Some(existing)) => {
+                                    return Err((
+                                        ErrorKind::Conflict,
+                                        format!(
+                                            "agent request for {} already {}",
+                                            record.occurrence_id, existing.status
+                                        ),
+                                    ));
+                                }
+                                Ok(None) => {
+                                    return Err((
+                                        ErrorKind::Internal,
+                                        "agent queue insert was ignored but no request exists"
+                                            .to_owned(),
+                                    ));
+                                }
+                                Err(error) => {
+                                    return Err((ErrorKind::Internal, error.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    report.agent_queued.push(record.occurrence_id.clone());
+                    Ok(OccurrenceOutcome {
+                        status: "queued_agent".to_owned(),
+                        detail: Some(format!(
+                            "agent_unavailable: queued until the main agent returns \
+                             or the queue TTL expires at {expires_at_ms}; not executed"
+                        )),
+                        terminal: false,
+                    })
+                }
+            };
+        };
+        self.execute_main_agent(&record.occurrence_id, &manifest, task, budget)
+            .await
+            .map(|()| OccurrenceOutcome::terminal("completed"))
     }
 
     async fn run_scheduled_workflow(
@@ -1535,7 +1784,7 @@ impl Automation {
         workflow_id: &str,
         version: Option<&str>,
         input: &Value,
-    ) -> Result<String, (ErrorKind, String)> {
+    ) -> Result<OccurrenceOutcome, (ErrorKind, String)> {
         let workflow = self.load_workflow(workflow_id, version).map_err(|error| {
             // Deleted target: schedule goes broken, never silently runs.
             let mut message = error.to_string();
@@ -1588,9 +1837,9 @@ impl Automation {
                 }
             })?;
         match run.state {
-            RunState::Succeeded => Ok("completed".to_owned()),
-            RunState::Compensated => Ok("compensated".to_owned()),
-            RunState::Waiting => Ok("waiting".to_owned()),
+            RunState::Succeeded => Ok(OccurrenceOutcome::terminal("completed")),
+            RunState::Compensated => Ok(OccurrenceOutcome::terminal("compensated")),
+            RunState::Waiting => Ok(OccurrenceOutcome::terminal("waiting")),
             _ => Err((
                 ErrorKind::Internal,
                 format!("workflow run {} ended {}", run.run_id, run.state.as_str()),
@@ -1605,7 +1854,7 @@ impl Automation {
         capability_id: &str,
         major_version: u64,
         input: &Value,
-    ) -> Result<String, (ErrorKind, String)> {
+    ) -> Result<OccurrenceOutcome, (ErrorKind, String)> {
         let parsed = CapabilityId::parse(capability_id)
             .map_err(|error| (ErrorKind::InvalidInput, error.to_string()))?;
         let executor = make_executor(
@@ -1635,7 +1884,7 @@ impl Automation {
                 CancellationToken::new(),
             )
             .await
-            .map(|_| "completed".to_owned())
+            .map(|_| OccurrenceOutcome::terminal("completed"))
             .map_err(|error| (error.kind, error.message))
     }
 
@@ -1719,11 +1968,12 @@ impl Automation {
                     "crash after claim before run creation; not re-fired".to_owned(),
                 ),
             };
+            let mut queue_closed = false;
             let closed = self
                 .store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_owned())
-                .and_then(|guard| {
+                .and_then(|mut guard| {
                     guard
                         .update_occurrence(
                             &record.occurrence_id,
@@ -1731,7 +1981,24 @@ impl Automation {
                             Some(&detail),
                             Some(now_unix_ms()),
                         )
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?;
+                    // A main-agent request claimed before the crash
+                    // closes with the same outcome instead of staying
+                    // `claimed` forever; never re-executed.
+                    queue_closed = guard
+                        .finish_agent_request(
+                            &record.occurrence_id,
+                            if status == "completed" {
+                                "completed"
+                            } else {
+                                "failed"
+                            },
+                            status,
+                            Some(&detail),
+                            now_unix_ms(),
+                        )
+                        .unwrap_or(false);
+                    Ok(())
                 });
             match closed {
                 Ok(()) => report.reconciled += 1,
@@ -1739,6 +2006,22 @@ impl Automation {
                     report.error =
                         Some(self.record_scheduler_failure(now_unix_ms(), "reconcile", &message));
                 }
+            }
+            if queue_closed {
+                self.audit(
+                    "schedule_agent_queue_finished",
+                    &record.occurrence_id,
+                    &json!({
+                        "occurrence_id": record.occurrence_id,
+                        "schedule_id": record.schedule_id,
+                        "status": status,
+                        "detail": detail,
+                        "executed": status == "completed",
+                        "recorded": true,
+                        "reconciled": true,
+                        "trigger": "schedule",
+                    }),
+                );
             }
         }
         if report.error.is_none() {
