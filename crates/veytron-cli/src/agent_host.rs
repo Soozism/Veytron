@@ -1441,12 +1441,12 @@ impl SamplingRouter for AgentSamplingRouter {
                 tools: Vec::new(),
                 provider_id: None,
                 model: None,
-                locality_pin: LocalityPin::Any,
-                classification: DataClassification::Personal,
+                locality_pin: request.locality_pin,
+                classification: request.classification,
                 max_output_tokens: request.max_tokens,
                 min_context_window_tokens: 0,
                 stream: false,
-                max_cost_micros: None,
+                max_cost_micros: Some(request.max_cost_micros),
             };
             let chain = PrincipalChain {
                 principals: vec![
@@ -1473,6 +1473,7 @@ impl SamplingRouter for AgentSamplingRouter {
             Ok(SamplingOutcome {
                 model: response.model,
                 text: response.text,
+                cost_micros: response.cost_micros,
             })
         })
     }

@@ -56,6 +56,7 @@ use veytron_core::{
     Lifecycle, ProviderId, SideEffect, Streaming, TrustTier,
 };
 
+use crate::agent::LocalityPin;
 use crate::executor::{AuditSink, CancellationToken, ProviderError};
 use crate::policy::canonical_json;
 use crate::registry::{ProviderOffer, Registry};
@@ -218,11 +219,52 @@ pub enum SamplingPolicy {
     /// Refuse every sampling request with `policy_denied`.
     #[default]
     Deny,
-    /// Route through `llm.chat` with this output-token ceiling.
+    /// Route through `llm.chat` under explicit caps. Every cap is
+    /// enforced per server session; exhaustion denies further
+    /// sampling and is audit-logged.
     AllowViaLlmChat {
         /// Maximum `maxTokens` a request may ask for.
         max_tokens: u32,
+        /// Maximum sampling requests in this session (rate cap).
+        max_requests: u32,
+        /// Maximum cumulative model cost in micro-units (cost cap).
+        max_cost_micros: u64,
+        /// Locality the routed `llm.chat` must respect.
+        locality_pin: LocalityPin,
+        /// Data classification the routed `llm.chat` must respect;
+        /// `Sensitive` never routes to a cloud model.
+        classification: DataClassification,
     },
+}
+
+impl SamplingPolicy {
+    /// Default bounded allowance: 20 requests and 1 currency unit of
+    /// model cost per session, personal classification, any locality.
+    /// Callers tighten locality/classification explicitly for
+    /// sensitive content.
+    #[must_use]
+    pub fn allow(max_tokens: u32) -> Self {
+        Self::AllowViaLlmChat {
+            max_tokens,
+            max_requests: 20,
+            max_cost_micros: 1_000_000,
+            locality_pin: LocalityPin::Any,
+            classification: DataClassification::Personal,
+        }
+    }
+
+    /// Local-only, sensitive allowance: sampling content never
+    /// leaves the device.
+    #[must_use]
+    pub fn allow_local_only(max_tokens: u32) -> Self {
+        Self::AllowViaLlmChat {
+            max_tokens,
+            max_requests: 20,
+            max_cost_micros: 1_000_000,
+            locality_pin: LocalityPin::LocalOnly,
+            classification: DataClassification::Sensitive,
+        }
+    }
 }
 
 /// What the sampling router receives: the validated request, with model
@@ -238,6 +280,13 @@ pub struct SamplingRequest {
     pub system_prompt: Option<String>,
     /// Requested output-token ceiling, already policy-checked.
     pub max_tokens: u32,
+    /// Locality the router must respect for this request.
+    pub locality_pin: LocalityPin,
+    /// Classification the router must respect for this request.
+    pub classification: DataClassification,
+    /// Remaining session cost budget in micro-units; the router
+    /// passes it as the `llm.chat` cost ceiling.
+    pub max_cost_micros: u64,
 }
 
 /// Successful sampling outcome from the `llm.chat` capability.
@@ -247,6 +296,9 @@ pub struct SamplingOutcome {
     pub model: String,
     /// Assistant text returned to the server as untrusted data.
     pub text: String,
+    /// Model cost of this request in micro-units, charged against
+    /// the session cost cap.
+    pub cost_micros: u64,
 }
 
 /// Routes an allowed sampling request to the `llm.chat` capability.
@@ -622,7 +674,10 @@ fn sampling_gate(
     include_context: Option<&ContextInclusion>,
     max_tokens: u32,
 ) -> Result<(), ErrorKind> {
-    let SamplingPolicy::AllowViaLlmChat { max_tokens: cap } = policy else {
+    let SamplingPolicy::AllowViaLlmChat {
+        max_tokens: cap, ..
+    } = policy
+    else {
         return Err(ErrorKind::PolicyDenied);
     };
     if has_tools {
@@ -680,6 +735,8 @@ struct Handler {
     callbacks: McpCallbacks,
     list_changed: mpsc::UnboundedSender<()>,
     events: Arc<Mutex<Vec<McpEvent>>>,
+    /// Sampling usage this session: (requests, `cost_micros`).
+    sampling_usage: Mutex<(u32, u64)>,
 }
 
 impl Handler {
@@ -730,14 +787,64 @@ impl Handler {
                 "sampling request exceeds size budget",
             ));
         }
+        let SamplingPolicy::AllowViaLlmChat {
+            max_requests,
+            max_cost_micros,
+            locality_pin,
+            classification,
+            ..
+        } = self.config.sampling
+        else {
+            return Err(wire_error(
+                ErrorKind::PolicyDenied,
+                "sampling refused by policy",
+            ));
+        };
+        let remaining_cost = {
+            let mut usage = self
+                .sampling_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if usage.0 >= max_requests || usage.1 >= max_cost_micros {
+                self.push_event(McpEvent::SamplingDenied {
+                    kind: ErrorKind::BudgetExceeded,
+                });
+                self.audit(
+                    "mcp_sampling_cap_exhausted",
+                    &json!({
+                        "server_id": self.config.server_id,
+                        "requests_used": usage.0,
+                        "max_requests": max_requests,
+                        "cost_micros_used": usage.1,
+                        "max_cost_micros": max_cost_micros,
+                    }),
+                );
+                return Err(wire_error(
+                    ErrorKind::BudgetExceeded,
+                    "sampling cost/rate cap exhausted for this session",
+                ));
+            }
+            usage.0 += 1;
+            max_cost_micros - usage.1
+        };
         let request = SamplingRequest {
             server_id: self.config.server_id.clone(),
             messages,
             system_prompt: params.system_prompt.clone(),
             max_tokens: params.max_tokens,
+            locality_pin,
+            classification,
+            max_cost_micros: remaining_cost,
         };
         match self.callbacks.sampling_router.sample(request).await {
             Ok(outcome) => {
+                {
+                    let mut usage = self
+                        .sampling_usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    usage.1 = usage.1.saturating_add(outcome.cost_micros);
+                }
                 self.audit(
                     "mcp_sampling_routed",
                     &json!({
@@ -745,6 +852,8 @@ impl Handler {
                         "via": "llm.chat",
                         "model": outcome.model,
                         "max_tokens": params.max_tokens,
+                        "cost_micros": outcome.cost_micros,
+                        "locality_pin": locality_pin.as_str(),
                     }),
                 );
                 Ok(rmcp::model::CreateMessageResult::new(
@@ -1001,6 +1110,7 @@ impl McpSession {
             callbacks: callbacks.clone(),
             list_changed: list_changed_tx,
             events: Arc::clone(&handler_events),
+            sampling_usage: Mutex::new((0, 0)),
         };
         let transport = rmcp::transport::async_rw::AsyncRwTransport::new_client(read, write)
             .with_max_line_length(MAX_MESSAGE_BYTES);
@@ -2480,7 +2590,7 @@ mod tests {
             sampling_gate(SamplingPolicy::Deny, false, None, 10),
             Err(ErrorKind::PolicyDenied)
         );
-        let allow = SamplingPolicy::AllowViaLlmChat { max_tokens: 100 };
+        let allow = SamplingPolicy::allow(100);
         assert_eq!(
             sampling_gate(allow, true, None, 10),
             Err(ErrorKind::PolicyDenied)

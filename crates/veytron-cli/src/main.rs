@@ -391,9 +391,18 @@ enum McpAction {
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
         /// Allow MCP sampling via llm.chat with this output-token cap
-        /// (default: sampling denied).
+        /// (default: sampling denied; bounded cost/rate caps apply).
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
+        /// Sampling content is sensitive: local models only.
+        #[arg(long)]
+        sampling_local_only: bool,
+        /// Sampling request cap for this session (default 20).
+        #[arg(long)]
+        sampling_max_requests: Option<u32>,
+        /// Sampling cost cap in micro-units (default 1000000).
+        #[arg(long)]
+        sampling_max_cost_micros: Option<u64>,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -415,9 +424,18 @@ enum McpAction {
         #[arg(long = "path-grant")]
         path_grants: Vec<PathBuf>,
         /// Allow MCP sampling via llm.chat with this output-token cap
-        /// (default: sampling denied).
+        /// (default: sampling denied; bounded cost/rate caps apply).
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
+        /// Sampling content is sensitive: local models only.
+        #[arg(long)]
+        sampling_local_only: bool,
+        /// Sampling request cap for this session (default 20).
+        #[arg(long)]
+        sampling_max_requests: Option<u32>,
+        /// Sampling cost cap in micro-units (default 1000000).
+        #[arg(long)]
+        sampling_max_cost_micros: Option<u64>,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -586,6 +604,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             schemes,
             path_grants,
             sampling_max_tokens,
+            sampling_local_only,
+            sampling_max_requests,
+            sampling_max_cost_micros,
             argv,
         } => {
             let output = veytron_cli::app::mcp_run(
@@ -598,6 +619,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 None,
                 serde_json::json!({}),
                 sampling_max_tokens,
+                sampling_local_only,
+                sampling_max_requests,
+                sampling_max_cost_micros,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -609,6 +633,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
             schemes,
             path_grants,
             sampling_max_tokens,
+            sampling_local_only,
+            sampling_max_requests,
+            sampling_max_cost_micros,
             argv,
         } => {
             let input: serde_json::Value = serde_json::from_str(&input)?;
@@ -622,6 +649,9 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 Some(&capability_id),
                 input,
                 sampling_max_tokens,
+                sampling_local_only,
+                sampling_max_requests,
+                sampling_max_cost_micros,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&output)?);

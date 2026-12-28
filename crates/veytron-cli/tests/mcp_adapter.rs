@@ -519,6 +519,7 @@ impl SamplingRouter for RecordingRouter {
             Ok(SamplingOutcome {
                 model: "test-model".to_owned(),
                 text: "model says hi".to_owned(),
+                cost_micros: 10,
             })
         })
     }
@@ -552,7 +553,7 @@ async fn sampling_denied_by_default_and_routed_only_via_llm_chat() {
 
     // Allowed policy but no llm.* provider: model_unavailable.
     let (harness, _) = connect_alpha("sampling-unavailable", &[], |config, _| {
-        config.sampling = SamplingPolicy::AllowViaLlmChat { max_tokens: 128 };
+        config.sampling = SamplingPolicy::allow(128);
     })
     .await;
     let session = harness.session("mcp-alpha");
@@ -584,7 +585,7 @@ async fn sampling_denied_by_default_and_routed_only_via_llm_chat() {
     let router = Arc::new(RecordingRouter::default());
     let router_clone = Arc::clone(&router);
     let (harness, _) = connect_alpha("sampling-allowed", &[], move |config, callbacks| {
-        config.sampling = SamplingPolicy::AllowViaLlmChat { max_tokens: 128 };
+        config.sampling = SamplingPolicy::allow(128);
         callbacks.sampling_router = router_clone;
     })
     .await;
@@ -1152,5 +1153,102 @@ async fn oversized_message_rejected_and_connection_closed() {
         .await
         .expect_err("connection closed after oversized message");
     assert_eq!(err.kind, ErrorKind::ProviderUnavailable);
+    harness.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn sampling_rate_and_cost_caps_deny_beyond_session_budget() {
+    // Rate cap: one request allowed, the second is budget_exceeded
+    // and never reaches the router; locality/classification from the
+    // policy reach the router verbatim.
+    let router = Arc::new(RecordingRouter::default());
+    let router_clone = Arc::clone(&router);
+    let (harness, _) = connect_alpha("sampling-rate-cap", &[], move |config, callbacks| {
+        config.sampling = SamplingPolicy::AllowViaLlmChat {
+            max_tokens: 128,
+            max_requests: 1,
+            max_cost_micros: 1_000_000,
+            locality_pin: veytron_runtime::LocalityPin::LocalOnly,
+            classification: veytron_core::DataClassification::Sensitive,
+        };
+        callbacks.sampling_router = router_clone;
+    })
+    .await;
+    let session = harness.session("mcp-alpha");
+    let output = session
+        .invoke(
+            &CapabilityId::parse("mcp.alpha.sample").unwrap(),
+            json!({"mode": "plain"}),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("first sample answers");
+    assert!(text_of(&output).contains("model says hi"), "{output}");
+    {
+        let requests = router.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].locality_pin,
+            veytron_runtime::LocalityPin::LocalOnly,
+            "local-only sampling stays local"
+        );
+        assert_eq!(
+            requests[0].classification,
+            veytron_core::DataClassification::Sensitive
+        );
+    }
+    let output = session
+        .invoke(
+            &CapabilityId::parse("mcp.alpha.sample").unwrap(),
+            json!({"mode": "plain"}),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("second sample answers");
+    assert_eq!(text_of(&output), "error:-32000:budget_exceeded");
+    assert_eq!(router.requests.lock().unwrap().len(), 1);
+    assert!(
+        harness
+            .audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, _)| kind == "mcp_sampling_cap_exhausted"),
+        "cap exhaustion audit-logged"
+    );
+    harness.host.shutdown().await;
+
+    // Cost cap: first request costs 10 micros against a 10-micro cap;
+    // the next is denied before routing.
+    let router = Arc::new(RecordingRouter::default());
+    let router_clone = Arc::clone(&router);
+    let (harness, _) = connect_alpha("sampling-cost-cap", &[], move |config, callbacks| {
+        config.sampling = SamplingPolicy::AllowViaLlmChat {
+            max_tokens: 128,
+            max_requests: 100,
+            max_cost_micros: 10,
+            locality_pin: veytron_runtime::LocalityPin::Any,
+            classification: veytron_core::DataClassification::Personal,
+        };
+        callbacks.sampling_router = router_clone;
+    })
+    .await;
+    let session = harness.session("mcp-alpha");
+    for expected in ["model says hi", "error:-32000:budget_exceeded"] {
+        let output = session
+            .invoke(
+                &CapabilityId::parse("mcp.alpha.sample").unwrap(),
+                json!({"mode": "plain"}),
+                CancellationToken::new(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("sample answers");
+        assert!(text_of(&output).contains(expected), "{output}");
+    }
+    assert_eq!(router.requests.lock().unwrap().len(), 1);
     harness.host.shutdown().await;
 }

@@ -570,10 +570,27 @@ async fn authoring_direct_llm_and_sampling_router() {
             messages: json!([{"role": "user", "content": {"type": "text", "text": "say hi"}}]),
             system_prompt: Some("you are helpful".into()),
             max_tokens: 100,
+            locality_pin: LocalityPin::Any,
+            classification: veytron_core::DataClassification::Personal,
+            max_cost_micros: 1_000_000,
         })
         .await
         .unwrap();
     assert_eq!(outcome.text, "sampled text");
+    // Sensitive local-only sampling must not reach the cloud mock:
+    // no local provider is registered, so it fails closed.
+    let local_only = router
+        .sample(SamplingRequest {
+            server_id: "alpha".into(),
+            messages: json!([{"role": "user", "content": {"type": "text", "text": "say hi"}}]),
+            system_prompt: None,
+            max_tokens: 100,
+            locality_pin: LocalityPin::LocalOnly,
+            classification: veytron_core::DataClassification::Sensitive,
+            max_cost_micros: 1_000_000,
+        })
+        .await;
+    assert!(local_only.is_err(), "local-only sampling stays off cloud");
     let usage = setup.agents.model_usage(10).unwrap();
     assert!(
         usage

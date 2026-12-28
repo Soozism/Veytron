@@ -600,6 +600,9 @@ pub async fn mcp_run(
     capability_id: Option<&str>,
     input: Value,
     sampling_max_tokens: Option<u32>,
+    sampling_local_only: bool,
+    sampling_max_requests: Option<u32>,
+    sampling_max_cost_micros: Option<u64>,
 ) -> Result<Value, AppError> {
     let (store, registry, policy) = open_app(db_path)?;
     let agents = agent_service(&store);
@@ -612,7 +615,24 @@ pub async fn mcp_run(
         // Explicit user allowance for this server: sampling routes
         // through llm.chat under tool-principal policy and accounting.
         // The grant is recorded as a policy rule the user can revoke.
-        config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
+        config.sampling = if sampling_local_only {
+            veytron_runtime::mcp::SamplingPolicy::allow_local_only(max_tokens)
+        } else {
+            veytron_runtime::mcp::SamplingPolicy::allow(max_tokens)
+        };
+        if let veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat {
+            max_requests,
+            max_cost_micros,
+            ..
+        } = &mut config.sampling
+        {
+            if let Some(requests) = sampling_max_requests {
+                *max_requests = requests;
+            }
+            if let Some(cost) = sampling_max_cost_micros {
+                *max_cost_micros = cost;
+            }
+        }
         if let Ok(capability_id) = CapabilityId::parse("llm.chat")
             && let Ok(mut guard) = store.lock()
         {
