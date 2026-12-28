@@ -1211,6 +1211,13 @@ fn run_activity(paths: &DaemonPaths, action: &ActivityAction) -> anyhow::Result<
     Ok(())
 }
 
+/// Reads a JSON file tolerating a UTF-8 BOM (PowerShell
+/// `Set-Content -Encoding utf8` writes one; `serde_json` rejects it).
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> anyhow::Result<T> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
+}
+
 fn os_reauth() -> std::sync::Arc<dyn veytron_runtime::Reauthenticator> {
     std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
 }
@@ -1857,8 +1864,7 @@ async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Re
     let now = veytron_cli::store::now_unix_ms();
     match action {
         ScheduleAction::Create { file, confirm } => {
-            let schedule: veytron_runtime::Schedule =
-                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let schedule: veytron_runtime::Schedule = read_json_file(&file)?;
             let created = automation.create_schedule(schedule, now, confirm)?;
             println!("{}", json_pretty(&created)?);
         }
@@ -1904,8 +1910,7 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
     let mut automation = automation(paths)?;
     match action {
         WorkflowAction::Register { file, confirm } => {
-            let definition: veytron_runtime::WorkflowDefinition =
-                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let definition: veytron_runtime::WorkflowDefinition = read_json_file(&file)?;
             let scope = veytron_runtime::validate_definition(
                 &definition,
                 automation.snapshot(),
@@ -2235,7 +2240,7 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
             );
         }
         AgentAction::Add { file, confirm } => {
-            let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let value: serde_json::Value = read_json_file(&file)?;
             let manifest = veytron_runtime::parse_agent_manifest(&value)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             println!(
@@ -2311,8 +2316,7 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
             key_from_terminal,
             confirm,
         } => {
-            let config: veytron_runtime::ModelProviderConfig =
-                serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+            let config: veytron_runtime::ModelProviderConfig = read_json_file(&file)?;
             let key = if key_from_terminal {
                 if !interactive() {
                     anyhow::bail!("API key entry requires an interactive terminal");
