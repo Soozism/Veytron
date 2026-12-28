@@ -371,58 +371,6 @@ impl Automation {
         )
     }
 
-    /// Persists the path grants a registered workflow's `file.*`
-    /// steps need, derived from the approved scope the user just
-    /// previewed, confirmed and re-authenticated (policy doc §4/§10).
-    /// Without this the steps would fail closed at run time; with it
-    /// the grant is exactly the directory/file scope registration
-    /// approved, audited per grant and revocable via
-    /// `policy path-grant-remove`. Reference-fed paths derive no
-    /// grant and stay denied until the user adds one explicitly.
-    fn persist_path_grants(&self, registered: &RegisteredWorkflow, auth_method: &str) {
-        let grants = crate::providers::derive_path_grants(&registered.definition);
-        if grants.is_empty() {
-            return;
-        }
-        let Ok(mut guard) = self.store.lock() else {
-            return;
-        };
-        for grant in &grants {
-            match guard.add_local_path_grant(grant) {
-                Ok(version) => {
-                    let _ = guard.append_audit(
-                        "local_path_grant_added",
-                        &registered.definition.id,
-                        &json!({
-                            "path": grant.path.to_string_lossy(),
-                            "write": grant.write,
-                            "grant_version": version,
-                            "channel": "workflow_registration",
-                            "workflow_id": registered.definition.id,
-                            "workflow_version": registered.definition.version.to_string(),
-                            "auth_method": auth_method,
-                        })
-                        .to_string(),
-                    );
-                }
-                Err(error) => {
-                    // Registration already persisted; a grant failure
-                    // leaves file steps fail-closed, never widened.
-                    // Surface it in audit instead of failing silently.
-                    let _ = guard.append_audit(
-                        "local_path_grant_failed",
-                        &registered.definition.id,
-                        &json!({
-                            "path": grant.path.to_string_lossy(),
-                            "error": error.to_string(),
-                        })
-                        .to_string(),
-                    );
-                }
-            }
-        }
-    }
-
     fn audit(&self, kind: &str, correlation_id: &str, detail: &Value) {
         if let Ok(mut guard) = self.store.lock() {
             let _ = guard.append_audit(kind, correlation_id, &detail.to_string());
@@ -485,9 +433,16 @@ impl Automation {
                 "scope_steps": registered.approved_scope.steps.len(),
                 "channel": "interactive_cli",
                 "auth_method": auth_method,
+                // Registration creates no path grant (fail-closed);
+                // these are the grants the user must add manually.
+                "required_path_grants_not_created": crate::providers::derive_path_grants(
+                    &registered.definition,
+                )
+                .iter()
+                .map(|grant| grant.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             }),
         );
-        self.persist_path_grants(&registered, &auth_method);
         Ok(registered)
     }
 
@@ -555,9 +510,14 @@ impl Automation {
                 "channel": "interactive_cli",
                 "auth_method": auth_method,
                 "draft_id": draft_id,
+                "required_path_grants_not_created": crate::providers::derive_path_grants(
+                    &registered.definition,
+                )
+                .iter()
+                .map(|grant| grant.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
             }),
         );
-        self.persist_path_grants(&registered, &auth_method);
         Ok(registered)
     }
 

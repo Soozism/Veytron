@@ -489,8 +489,11 @@ pub fn path_grant_list(db_path: &Path) -> Result<Vec<crate::host::PathGrant>, Ap
 /// standing authority, so it is interactive-only, needs explicit
 /// confirmation and successful OS re-authentication (same gate as a
 /// widening policy change); refusal persists nothing. The path must
-/// be absolute and `..`-free; granting `{home}` as a whole is
-/// refused (policy doc §4).
+/// be absolute and `..`-free; the filesystem root, `{home}` as a
+/// whole (or an ancestor of it), `~/.ssh`, and any path containing
+/// Veytron's own data directory/store are refused outright (policy
+/// doc §4) — no confirmation level grants those. The grant and its
+/// audit record commit atomically.
 ///
 /// # Errors
 /// [`AppError`] when non-interactive, unconfirmed, the path is
@@ -538,7 +541,8 @@ pub fn path_grant_add_with_reauth(
             "path grant not confirmed".to_owned(),
         ));
     }
-    validate_grant_path(path)?;
+    let path = &crate::store::normalize_grant_path(path);
+    validate_grant_path(path, db_path)?;
     let (store, _registry, _policy) = open_app(db_path)?;
     let audited = crate::reauth::AuditedReauthenticator::new(
         Arc::clone(reauth),
@@ -560,21 +564,25 @@ pub fn path_grant_add_with_reauth(
     let mut guard = store
         .lock()
         .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
-    let version = guard.add_local_path_grant(&crate::host::PathGrant {
-        path: path.to_path_buf(),
-        write,
-    })?;
-    guard.append_audit(
+    // Grant + audit in one transaction: an audit failure leaves no
+    // grant standing, and the error reaches the caller.
+    let version = guard.add_local_path_grant_with_audit(
+        &crate::host::PathGrant {
+            path: path.clone(),
+            write,
+        },
         "local_path_grant_added",
         "cli",
-        &serde_json::json!({
-            "path": path.to_string_lossy(),
-            "write": write,
-            "grant_version": version,
-            "channel": "interactive_cli",
-            "auth_method": proof.method,
-        })
-        .to_string(),
+        |version| {
+            serde_json::json!({
+                "path": path.to_string_lossy(),
+                "write": write,
+                "grant_version": version,
+                "channel": "interactive_cli",
+                "auth_method": proof.method,
+            })
+            .to_string()
+        },
     )?;
     Ok(version)
 }
@@ -582,10 +590,14 @@ pub fn path_grant_add_with_reauth(
 /// Removes one local-provider path grant. Tightening only, so —
 /// like a `deny` policy rule — it needs an interactive terminal and
 /// confirmation but no OS re-authentication: the user can always
-/// lock a path back down. Returns whether a grant was removed.
+/// lock a path back down. The path is normalized (a trailing slash
+/// names the same grant), removal and its audit record commit
+/// atomically, and removing a grant that does not exist is an
+/// explicit error, not a silent no-op.
 ///
 /// # Errors
-/// [`AppError`] when non-interactive, unconfirmed, or the store fails.
+/// [`AppError`] when non-interactive, unconfirmed, no such grant
+/// exists, or the store fails.
 pub fn path_grant_remove(db_path: &Path, path: &Path, confirmed: bool) -> Result<bool, AppError> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     path_grant_remove_interactive(db_path, path, confirmed, interactive)
@@ -611,49 +623,72 @@ pub fn path_grant_remove_interactive(
             "path grant removal not confirmed".to_owned(),
         ));
     }
+    let path = &crate::store::normalize_grant_path(path);
     let (store, _registry, _policy) = open_app(db_path)?;
     let mut guard = store
         .lock()
         .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
-    let removed = guard.remove_local_path_grant(path)?;
-    if removed {
-        guard.append_audit(
-            "local_path_grant_removed",
-            "cli",
-            &serde_json::json!({
-                "path": path.to_string_lossy(),
-                "channel": "interactive_cli",
-            })
-            .to_string(),
-        )?;
+    let removed = guard.remove_local_path_grant_with_audit(
+        path,
+        "local_path_grant_removed",
+        "cli",
+        &serde_json::json!({
+            "path": path.to_string_lossy(),
+            "channel": "interactive_cli",
+        })
+        .to_string(),
+    )?;
+    if !removed {
+        return Err(AppError::InvalidInput(format!(
+            "no path grant recorded for {}; nothing removed (list grants with policy path-grant-list)",
+            path.display()
+        )));
     }
     Ok(removed)
 }
 
-/// Grant-path shape gate shared by the CLI surface: absolute,
-/// `..`-free, and never the home directory as a whole (§4).
-fn validate_grant_path(path: &Path) -> Result<(), AppError> {
-    if !path.is_absolute() {
-        return Err(AppError::InvalidInput(format!(
-            "path grant must be absolute: {}",
-            path.display()
-        )));
+/// Grant-path gate for the manual CLI surface: the shared caps
+/// (absolute, `..`-free, never root/home/`~/.ssh`) plus Veytron's
+/// own data directory — a grant containing the store would let
+/// file capabilities rewrite the audit chain and policy, so any
+/// path that is the data dir or an ancestor of the store file is
+/// refused. Existing paths are also checked canonicalized, so a
+/// symlink to `/`, home, `~/.ssh` or the data dir cannot smuggle
+/// the grant past the lexical check.
+fn validate_grant_path(path: &Path, db_path: &Path) -> Result<(), AppError> {
+    let home = std::env::home_dir();
+    if let Some(reason) = crate::providers::grant_path_rejection(path, home.as_deref()) {
+        return Err(AppError::InvalidInput(reason));
     }
-    if path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return Err(AppError::InvalidInput(format!(
-            "path grant must not contain ..: {}",
-            path.display()
-        )));
-    }
-    if let Some(home) = std::env::home_dir()
-        && path == home
-    {
-        return Err(AppError::InvalidInput(
-            "granting the home directory as a whole is refused; grant a subdirectory".to_owned(),
-        ));
+    let check_data_dir = |candidate: &Path| -> Result<(), AppError> {
+        // Lexical containment of the store file, plus canonical
+        // containment when both sides exist on disk.
+        let db_lexical = crate::store::normalize_grant_path(db_path);
+        let contains_store = db_lexical.starts_with(candidate)
+            || std::fs::canonicalize(db_path).is_ok_and(|db| db.starts_with(candidate));
+        if contains_store {
+            return Err(AppError::InvalidInput(format!(
+                "granting {} is refused: it contains Veytron's own data directory/store,                  which file capabilities must never rewrite; grant a directory outside it",
+                candidate.display()
+            )));
+        }
+        Ok(())
+    };
+    check_data_dir(path)?;
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        let canonical_home = home
+            .as_deref()
+            .and_then(|home| std::fs::canonicalize(home).ok());
+        if let Some(reason) =
+            crate::providers::grant_path_rejection(&canonical, canonical_home.as_deref())
+        {
+            return Err(AppError::InvalidInput(format!(
+                "{} resolves to {}: {reason}",
+                path.display(),
+                canonical.display()
+            )));
+        }
+        check_data_dir(&canonical)?;
     }
     Ok(())
 }

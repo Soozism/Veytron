@@ -379,7 +379,8 @@ enum PolicyAction {
     PathGrantList,
     /// Grant a path to local file capabilities: interactive
     /// terminal, confirmation and OS re-authentication required;
-    /// absolute path, never the home directory as a whole.
+    /// absolute path, never the root, the home directory as a
+    /// whole, ~/.ssh, or Veytron's own data directory.
     PathGrantAdd {
         /// Absolute directory or file path to grant.
         path: PathBuf,
@@ -777,6 +778,10 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
             .map_err(|error| anyhow::anyhow!("{error}"))?;
             let preview = veytron_runtime::build_preview(&definition, &scope, None);
             println!("{}", preview.text);
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&definition)
+            );
             if !interactive() || !confirm {
                 anyhow::bail!(
                     "registration requires an interactive terminal and --confirm after reviewing the preview"
@@ -872,6 +877,10 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 "{}",
                 veytron_runtime::build_preview(&definition, &scope, None).text
             );
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&definition)
+            );
             if !interactive() || !confirm {
                 anyhow::bail!(
                     "daily-report setup requires an interactive terminal and --confirm after reviewing the preview"
@@ -911,6 +920,10 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             println!("{}", draft.preview.text);
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&draft.definition)
+            );
             println!("draft {} pending approval", draft.draft_id);
         }
         WorkflowAction::Drafts => {
@@ -938,11 +951,26 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .load_draft(&draft_id)?
                 .ok_or_else(|| anyhow::anyhow!("draft {draft_id} not found"))?;
             println!("{}", draft.preview.text);
+            print!(
+                "{}",
+                veytron_cli::providers::required_path_grants_preview(&draft.definition)
+            );
             println!("{}", serde_json::to_string_pretty(&draft.cost)?);
         }
         WorkflowAction::DraftApprove { draft_id, confirm } => {
             if !interactive() || !confirm {
                 anyhow::bail!("draft approval requires an interactive terminal and --confirm");
+            }
+            {
+                let store = automation.store();
+                let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+                if let Some(draft) = guard.load_draft(&draft_id)? {
+                    println!("{}", draft.preview.text);
+                    print!(
+                        "{}",
+                        veytron_cli::providers::required_path_grants_preview(&draft.definition)
+                    );
+                }
             }
             let registered = automation.approve_draft(&draft_id, true)?;
             println!(

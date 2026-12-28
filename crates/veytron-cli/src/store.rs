@@ -546,6 +546,19 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let entry = Self::append_audit_tx(&tx, kind, correlation_id, detail_json)?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
+    /// Audit insert inside a caller's transaction, so a state change
+    /// and its audit record commit or roll back together.
+    fn append_audit_tx(
+        tx: &rusqlite::Transaction<'_>,
+        kind: &str,
+        correlation_id: &str,
+        detail_json: &str,
+    ) -> Result<AuditEntry, StoreError> {
         let head: Option<(i64, String)> = tx
             .query_row(
                 "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
@@ -581,7 +594,6 @@ impl Store {
                 LOCAL_DEVICE,
             ],
         )?;
-        tx.commit()?;
         Ok(entry)
     }
 
@@ -815,6 +827,99 @@ impl Store {
         ))
     }
 
+    /// Persists one local-provider path grant and its audit record
+    /// in a single transaction: if the audit insert fails, the
+    /// grant rolls back with it — a grant never stands unaudited.
+    /// `detail_json` receives the new grant version. Returns it.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure (grant not persisted).
+    pub fn add_local_path_grant_with_audit(
+        &mut self,
+        grant: &crate::host::PathGrant,
+        kind: &str,
+        correlation_id: &str,
+        detail_json: impl FnOnce(u64) -> String,
+    ) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = Self::add_local_path_grant_tx(&tx, grant)?;
+        Self::append_audit_tx(&tx, kind, correlation_id, &detail_json(version))?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// Removes one local-provider path grant and its audit record
+    /// in a single transaction. Returns whether a grant was
+    /// removed; an audit failure rolls the removal back and is
+    /// surfaced, never swallowed.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn remove_local_path_grant_with_audit(
+        &mut self,
+        path: &Path,
+        kind: &str,
+        correlation_id: &str,
+        detail_json: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = Self::remove_local_path_grant_tx(&tx, path)?;
+        if removed {
+            Self::append_audit_tx(&tx, kind, correlation_id, detail_json)?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn add_local_path_grant_tx(
+        tx: &rusqlite::Transaction<'_>,
+        grant: &crate::host::PathGrant,
+    ) -> Result<u64, StoreError> {
+        tx.execute(
+            "INSERT INTO local_path_grants(path, write, created_at_unix_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET write = excluded.write",
+            params![
+                normalize_grant_path(&grant.path).to_string_lossy(),
+                i64::from(grant.write),
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE registry_meta SET grant_version = grant_version + 1 WHERE id = 1",
+            [],
+        )?;
+        let version: i64 = tx.query_row(
+            "SELECT grant_version FROM registry_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(version).unwrap_or(0))
+    }
+
+    fn remove_local_path_grant_tx(
+        tx: &rusqlite::Transaction<'_>,
+        path: &Path,
+    ) -> Result<bool, StoreError> {
+        let removed = tx.execute(
+            "DELETE FROM local_path_grants WHERE path = ?1",
+            params![normalize_grant_path(path).to_string_lossy()],
+        )?;
+        if removed > 0 {
+            tx.execute(
+                "UPDATE registry_meta SET grant_version = grant_version + 1 WHERE id = 1",
+                [],
+            )?;
+        }
+        Ok(removed > 0)
+    }
+
     /// Persists one local-provider path grant and bumps the grant
     /// version atomically (policy doc §4: a grant change applies from
     /// the next execution and the previous version stays in audit).
@@ -831,29 +936,9 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO local_path_grants(path, write, created_at_unix_ms, owner_id, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(path) DO UPDATE SET write = excluded.write",
-            params![
-                grant.path.to_string_lossy(),
-                i64::from(grant.write),
-                now_unix_ms(),
-                LOCAL_OWNER,
-                LOCAL_DEVICE,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE registry_meta SET grant_version = grant_version + 1 WHERE id = 1",
-            [],
-        )?;
-        let version: i64 = tx.query_row(
-            "SELECT grant_version FROM registry_meta WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
+        let version = Self::add_local_path_grant_tx(&tx, grant)?;
         tx.commit()?;
-        Ok(u64::try_from(version).unwrap_or(0))
+        Ok(version)
     }
 
     /// Removes one local-provider path grant, bumping the grant
@@ -867,18 +952,9 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let removed = tx.execute(
-            "DELETE FROM local_path_grants WHERE path = ?1",
-            params![path.to_string_lossy()],
-        )?;
-        if removed > 0 {
-            tx.execute(
-                "UPDATE registry_meta SET grant_version = grant_version + 1 WHERE id = 1",
-                [],
-            )?;
-        }
+        let removed = Self::remove_local_path_grant_tx(&tx, path)?;
         tx.commit()?;
-        Ok(removed > 0)
+        Ok(removed)
     }
 
     /// All persisted local-provider path grants, ordered by path.
@@ -916,6 +992,28 @@ impl Store {
         )?;
         Ok(count)
     }
+}
+
+/// Lexical normalization for grant paths as store keys: trailing
+/// separators and `.` components are dropped, so adding
+/// `/data/reports/` and removing `/data/reports` name the same
+/// grant. `..` is left untouched here — the grant gate refuses it
+/// on add, and a removal spelling with `..` simply matches nothing
+/// (reported as no such grant) rather than resolving through
+/// symlinks.
+#[must_use]
+pub fn normalize_grant_path(path: &Path) -> std::path::PathBuf {
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
 }
 
 /// Fields of a write-ahead intent record.
@@ -1009,4 +1107,179 @@ pub fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_from_schema5_with_data_preserves_rows_and_adds_grants() {
+        // Build a schema-5 database with real rows, as an installed
+        // pre-grants build would have left it, then open it through
+        // the normal path: migration 6 must apply, data must
+        // survive, and the grants table starts empty (fail-closed).
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_unix_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        let mut ordered: Vec<&(i64, &str)> = MIGRATIONS
+            .iter()
+            .filter(|(version, _)| *version <= 5)
+            .collect();
+        ordered.sort_by_key(|(version, _)| *version);
+        for (version, sql) in ordered {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at_unix_ms) VALUES (?1, 1)",
+                params![version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id)
+             VALUES ('file.text.write', 'workflow-run', 'ask', ?1, ?2)",
+            params![LOCAL_OWNER, LOCAL_DEVICE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflows(workflow_id, version, registered_json, registered_at_ms, owner_id, device_id)
+             VALUES ('daily-report', '1.0.0', '{}', 1, ?1, ?2)",
+            params![LOCAL_OWNER, LOCAL_DEVICE],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE registry_meta SET grant_version = 7 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+        let mut store = Store::from_connection(conn).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 6);
+        // Pre-existing data survived the migration.
+        let policy = store.load_policy().unwrap();
+        assert_eq!(policy.rules().len(), 1);
+        let workflow_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM workflows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(workflow_rows, 1);
+        // No grant is minted by migration; adding one works and
+        // continues the grant version sequence.
+        assert_eq!(store.list_local_path_grants().unwrap().len(), 0);
+        let version = store
+            .add_local_path_grant(&crate::host::PathGrant {
+                path: std::path::PathBuf::from("/data/reports"),
+                write: true,
+            })
+            .unwrap();
+        assert_eq!(version, 8);
+        assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
+        // Reopening/migrating again is a no-op.
+        store.migrate().unwrap();
+        assert_eq!(store.schema_version().unwrap(), 6);
+    }
+
+    #[test]
+    fn grant_add_and_audit_are_atomic() {
+        let mut store = Store::open_in_memory().unwrap();
+        // Force the audit insert to fail inside the transaction.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_grant_audit
+                 BEFORE INSERT ON audit_log
+                 WHEN NEW.kind = 'local_path_grant_added'
+                 BEGIN SELECT RAISE(ABORT, 'audit boom'); END;",
+            )
+            .unwrap();
+        let grant = crate::host::PathGrant {
+            path: std::path::PathBuf::from("/data/reports"),
+            write: true,
+        };
+        let result = store.add_local_path_grant_with_audit(
+            &grant,
+            "local_path_grant_added",
+            "cli",
+            |version| format!("{{\"grant_version\":{version}}}"),
+        );
+        assert!(result.is_err(), "audit failure must surface");
+        assert!(
+            store.list_local_path_grants().unwrap().is_empty(),
+            "audit failure must not leave the grant standing"
+        );
+
+        // Removal is atomic the same way: audit failure keeps the
+        // grant and surfaces the error instead of swallowing it.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_grant_audit;")
+            .unwrap();
+        store
+            .add_local_path_grant_with_audit(&grant, "local_path_grant_added", "cli", |_| {
+                "{}".to_owned()
+            })
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_remove_audit
+                 BEFORE INSERT ON audit_log
+                 WHEN NEW.kind = 'local_path_grant_removed'
+                 BEGIN SELECT RAISE(ABORT, 'audit boom'); END;",
+            )
+            .unwrap();
+        let result = store.remove_local_path_grant_with_audit(
+            &grant.path,
+            "local_path_grant_removed",
+            "cli",
+            "{}",
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            store.list_local_path_grants().unwrap().len(),
+            1,
+            "failed audit rolls the removal back"
+        );
+    }
+
+    #[test]
+    fn grant_remove_normalizes_trailing_slash_and_reports_absence() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .add_local_path_grant(&crate::host::PathGrant {
+                path: std::path::PathBuf::from("/data/reports/"),
+                write: true,
+            })
+            .unwrap();
+        // Stored normalized; removal without the slash matches.
+        assert_eq!(
+            store.list_local_path_grants().unwrap()[0].path,
+            std::path::PathBuf::from("/data/reports")
+        );
+        assert!(
+            store
+                .remove_local_path_grant(Path::new("/data/reports"))
+                .unwrap()
+        );
+        assert_eq!(store.list_local_path_grants().unwrap().len(), 0);
+        // Absence is reported (false), never a silent success.
+        assert!(
+            !store
+                .remove_local_path_grant(Path::new("/data/reports/"))
+                .unwrap()
+        );
+        assert_eq!(
+            normalize_grant_path(Path::new("/data/./reports//")),
+            std::path::PathBuf::from("/data/reports")
+        );
+        assert_eq!(
+            normalize_grant_path(Path::new("/")),
+            std::path::PathBuf::from("/")
+        );
+    }
 }

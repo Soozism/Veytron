@@ -234,23 +234,68 @@ pub fn invoke_local(
     })
 }
 
-/// Path grants a workflow definition needs for its `file.*` steps
-/// (including compensation), derived from the input scope the user
-/// previews and approves at registration (policy doc §10):
-///
-/// - an exact `path` string grants that file itself;
-/// - a `path` template grants the fixed directory prefix before the
-///   first variable (the approved-scope template constraint still
-///   bounds the variable part at run time);
-/// - a `path` fed by reference grants nothing: its value is data, so
-///   the user must add an explicit grant or the step fails closed.
-///
-/// Only absolute, `..`-free roots are derived; anything else yields
-/// no grant. Registration persists these after OS re-authentication;
-/// derivation alone grants nothing.
+/// Why a path may never be granted to local file capabilities, or
+/// `None` when it is grantable in shape. The caps (policy doc §4):
+/// absolute and `..`-free, never the filesystem root, never the
+/// home directory as a whole or an ancestor of it, and never
+/// `~/.ssh` or anything under it. The manual grant gate and the
+/// workflow preview derivation share this, so a workflow can never
+/// even *suggest* a grant the manual gate would refuse.
 #[must_use]
-pub fn derive_path_grants(definition: &WorkflowDefinition) -> Vec<PathGrant> {
-    let mut grants: Vec<PathGrant> = Vec::new();
+pub fn grant_path_rejection(path: &Path, home: Option<&Path>) -> Option<String> {
+    if !path.is_absolute() {
+        return Some(format!("path grant must be absolute: {}", path.display()));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Some(format!(
+            "path grant must not contain ..: {}",
+            path.display()
+        ));
+    }
+    if path.parent().is_none() {
+        return Some(format!(
+            "granting the filesystem root is refused: {}",
+            path.display()
+        ));
+    }
+    if let Some(home) = home {
+        if path == home {
+            return Some(
+                "granting the home directory as a whole is refused; grant a subdirectory"
+                    .to_owned(),
+            );
+        }
+        if home.starts_with(path) {
+            return Some(format!(
+                "granting {} would include the whole home directory; grant a subdirectory of it",
+                path.display()
+            ));
+        }
+        let ssh = home.join(".ssh");
+        if path == ssh || path.starts_with(&ssh) {
+            return Some(format!(
+                "granting {} is refused: ~/.ssh holds private keys and is never grantable",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Grant roots a workflow definition's `file.*` steps (including
+/// compensation) would need, split into grantable roots and roots
+/// the caps refuse (with the reason). Exact paths name the file
+/// itself; templates name the fixed directory prefix before the
+/// first variable; reference-fed paths name nothing (their value is
+/// data). A template whose fixed part reaches the root or the home
+/// directory lands in the refused list, never the grantable one.
+fn derived_grant_roots(definition: &WorkflowDefinition) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    let home = std::env::home_dir();
+    let mut grantable: Vec<PathBuf> = Vec::new();
+    let mut refused: Vec<(PathBuf, String)> = Vec::new();
     let mut consider = |capability_id: &str, input: &Value| {
         if !matches!(capability_id, "file.text.write" | "file.text.delete") {
             return;
@@ -265,17 +310,20 @@ pub fn derive_path_grants(definition: &WorkflowDefinition) -> Vec<PathGrant> {
         } else {
             None
         };
-        if let Some(root) = root
-            && root.is_absolute()
-            && !root
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-            && !grants.iter().any(|grant| grant.path == root)
-        {
-            grants.push(PathGrant {
-                path: root,
-                write: true,
-            });
+        let Some(root) = root else {
+            return;
+        };
+        match grant_path_rejection(&root, home.as_deref()) {
+            None => {
+                if !grantable.contains(&root) {
+                    grantable.push(root);
+                }
+            }
+            Some(reason) => {
+                if !refused.iter().any(|(existing, _)| existing == &root) {
+                    refused.push((root, reason));
+                }
+            }
         }
     };
     for step in &definition.steps {
@@ -291,7 +339,58 @@ pub fn derive_path_grants(definition: &WorkflowDefinition) -> Vec<PathGrant> {
             consider(compensate.capability_id.as_str(), &compensate.input);
         }
     }
-    grants
+    (grantable, refused)
+}
+
+/// Path grants a workflow definition needs for its `file.*` steps,
+/// for the registration preview only. Registration deliberately
+/// does **not** persist these: a derived grant cannot be tied to
+/// the workflow's lifecycle (there is no workflow deletion to
+/// revoke it with, and one path may serve several workflows and
+/// manual grants), so minting standing authority as a registration
+/// side effect would outlive its justification. Fail-closed: the
+/// user adds each grant explicitly with `policy path-grant-add`
+/// (interactive confirmation + OS re-authentication), and until
+/// then the file steps are denied. Roots the caps refuse (root,
+/// home, `~/.ssh`) are never derived.
+#[must_use]
+pub fn derive_path_grants(definition: &WorkflowDefinition) -> Vec<PathGrant> {
+    derived_grant_roots(definition)
+        .0
+        .into_iter()
+        .map(|path| PathGrant { path, write: true })
+        .collect()
+}
+
+/// Preview lines naming exactly which path grants registration
+/// will *not* create and the user must add manually, plus any
+/// derived root the caps refuse outright. Empty when the workflow
+/// needs no file grant.
+#[must_use]
+pub fn required_path_grants_preview(definition: &WorkflowDefinition) -> String {
+    let (grantable, refused) = derived_grant_roots(definition);
+    if grantable.is_empty() && refused.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "path grants: registration creates NO path grant. file.* steps fail closed until          each grant below is added manually (interactive confirmation + OS re-authentication):\n",
+    );
+    for root in &grantable {
+        let _ = writeln!(
+            out,
+            "  required grant (write): {} — add with: policy path-grant-add --write --confirm {}",
+            root.display(),
+            root.display()
+        );
+    }
+    for (root, reason) in &refused {
+        let _ = writeln!(
+            out,
+            "  REFUSED grant root {}: {reason}; narrow the workflow path — this step can never run as written",
+            root.display()
+        );
+    }
+    out
 }
 
 /// Directory root fixed by a path template: everything up to the
@@ -305,7 +404,15 @@ fn template_grant_root(template: &str) -> Option<PathBuf> {
         return None;
     }
     if fixed.ends_with('/') || fixed.ends_with('\\') {
-        return Some(PathBuf::from(fixed.trim_end_matches(['/', '\\'])));
+        let trimmed = fixed.trim_end_matches(['/', '\\']);
+        // A template variable directly under the root (`/{date}.md`)
+        // names the root itself, which the caps then refuse by name
+        // instead of silently deriving nothing.
+        return Some(if trimmed.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(trimmed)
+        });
     }
     Path::new(fixed).parent().map(Path::to_path_buf)
 }
@@ -828,5 +935,94 @@ mod tests {
             "template grants its directory, exact grants the file, \
              reference-fed paths grant nothing"
         );
+    }
+    #[test]
+    fn derive_path_grants_refuses_root_home_and_ssh_templates() {
+        let home = std::env::home_dir().expect("home dir in test env");
+        let home_str = home.to_string_lossy().into_owned();
+        let definition: WorkflowDefinition = serde_json::from_value(json!({
+            "id": "greedy", "version": "1.0.0", "title": "Greedy",
+            "steps": [
+                {"id": "root-template", "kind": "capability",
+                 "capability_id": "file.text.write", "major_version": 1,
+                 "input": {"path": {"template": "/{date}.md",
+                                    "vars": {"date": {"ref": "run.date"}}},
+                           "content": "x"}},
+                {"id": "root-exact", "kind": "capability",
+                 "capability_id": "file.text.write", "major_version": 1,
+                 "input": {"path": "/", "content": "x"}},
+                {"id": "home-template", "kind": "capability",
+                 "capability_id": "file.text.write", "major_version": 1,
+                 "input": {"path": {"template": format!("{home_str}/{{date}}.md"),
+                                    "vars": {"date": {"ref": "run.date"}}},
+                           "content": "x"}},
+                {"id": "ssh-template", "kind": "capability",
+                 "capability_id": "file.text.write", "major_version": 1,
+                 "input": {"path": {"template": format!("{home_str}/.ssh/{{name}}"),
+                                    "vars": {"name": {"ref": "run.name"}}},
+                           "content": "x"}},
+                {"id": "ok", "kind": "capability",
+                 "capability_id": "file.text.write", "major_version": 1,
+                 "input": {"path": {"template": "/data/reports/{date}.md",
+                                    "vars": {"date": {"ref": "run.date"}}},
+                           "content": "x"}}
+            ]
+        }))
+        .unwrap();
+        // Only the narrow directory is even suggestible; root, home
+        // and ~/.ssh roots are refused by the same caps as the
+        // manual gate.
+        assert_eq!(
+            derive_path_grants(&definition),
+            vec![PathGrant {
+                path: PathBuf::from("/data/reports"),
+                write: true,
+            }]
+        );
+        let preview = required_path_grants_preview(&definition);
+        assert!(
+            preview.contains("registration creates NO path grant"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("required grant (write): /data/reports"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("policy path-grant-add --write --confirm /data/reports"),
+            "{preview}"
+        );
+        assert!(preview.contains("REFUSED grant root /:"), "{preview}");
+        assert!(
+            preview.contains(&format!("REFUSED grant root {home_str}:")),
+            "{preview}"
+        );
+        assert!(preview.contains(".ssh"), "{preview}");
+    }
+
+    #[test]
+    fn grant_path_caps_refuse_root_home_ancestors_and_ssh() {
+        let home = Path::new("/home/user");
+        for refused in [
+            "/",
+            "/home",
+            "/home/user",
+            "/home/user/.ssh",
+            "/home/user/.ssh/id_ed25519",
+            "relative/path",
+            "/data/../etc",
+        ] {
+            assert!(
+                grant_path_rejection(Path::new(refused), Some(home)).is_some(),
+                "{refused} must be refused"
+            );
+        }
+        for allowed in ["/data/reports", "/home/user/reports", "/home/user/notes.md"] {
+            assert_eq!(
+                grant_path_rejection(Path::new(allowed), Some(home)),
+                None,
+                "{allowed} must be grantable"
+            );
+        }
     }
 }
