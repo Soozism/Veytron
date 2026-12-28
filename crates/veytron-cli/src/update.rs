@@ -18,11 +18,43 @@
 //! an anti-rollback version floor, and the artifact SHA-256. Replayed
 //! (sequence not greater than the last applied), expired, below-floor,
 //! unsigned or hash-mismatched metadata is refused before anything is
-//! installed. The signature field must be present and name a pinned
-//! signer; cryptographic verification against the offline release key
-//! happens in the release pipeline (see `packaging/README.md`) — this
-//! module refuses unsigned metadata but does not claim to verify the
-//! signature itself, and says so in its log output.
+//! installed. The metadata carries a detached Ed25519 signature over
+//! every other field (see [`UpdateMetadata::signing_payload`]) and this
+//! module verifies it cryptographically against the release public key
+//! pinned in the binary ([`PINNED_UPDATE_PUBLIC_KEY`],
+//! `docs/06-security/supply-chain.md` section 6). The signer is never
+//! taken from the metadata, the command line, or any other caller
+//! input: metadata signed by any other key is refused, however it is
+//! presented.
+//!
+//! Installing an update and rolling back are standing-authority
+//! changes, so both additionally require an interactive terminal, an
+//! explicit confirmation, and successful OS re-authentication
+//! ([`UpdateGate`], `crate::reauth`), failing closed on any refusal
+//! before the pointer moves.
+//!
+//! Verification is not a one-time check on a path that can change
+//! under it: after the gate, the staged copy is hashed again against
+//! the signed metadata before it is renamed into place, and the
+//! installed binary is hashed again before the pointer flips and
+//! its self-test executes it, so an artifact swapped after the
+//! first verification is refused instead of installed. The pointer
+//! file records the SHA-256 of the current and previous binaries as
+//! installed; rollback re-hashes its target against that record
+//! (before the gate and again before executing its self-test) and
+//! refuses — fail-closed — when no hash was recorded or the bytes
+//! no longer match, so a tampered previous version is never run.
+//!
+//! Ed25519 verification uses `ring`, deliberately: `ring` is
+//! already in the dependency tree as the rustls crypto provider
+//! (workspace `Cargo.toml`), so verification adds no new crate, no
+//! new build script and no new audit surface, where a dedicated
+//! Ed25519 crate would. Only the verification half is used — this
+//! module never signs and never handles a private key; signing
+//! stays with the offline release key. The key-injecting
+//! `*_with_key` layer is crate-private (exposed to integration
+//! tests only under the `test-support` feature), so no caller can
+//! substitute a signer through the public API.
 //!
 //! Database migrations follow expand/contract: expand migrations keep
 //! the previous binary working on the new schema, so rollback stays a
@@ -37,6 +69,27 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use veytron_runtime::Reauthenticator;
+
+/// Ed25519 public key pinned in the binary for update-metadata
+/// verification. This is the only key the production install path
+/// accepts; there is no CLI flag, metadata field, or config value
+/// that can substitute another signer.
+///
+/// PLACEHOLDER: the project has no production release key yet, so
+/// this is a placeholder public key whose private half was generated
+/// and discarded without ever being stored or printed. The release
+/// owner must replace it with the production (offline root) public
+/// key before any signed release ships. Until then no metadata can
+/// verify against it, so every update install fails closed — which
+/// is the intended state, not a bypass to work around. Key rotation
+/// follows `docs/06-security/supply-chain.md` section 6 (bridging
+/// release signed by the old key); the private key never enters
+/// this repository.
+pub const PINNED_UPDATE_PUBLIC_KEY: [u8; 32] = [
+    0x2b, 0xd3, 0x91, 0x2f, 0x43, 0x04, 0x40, 0x0b, 0xd9, 0x52, 0x3c, 0xa3, 0x29, 0x68, 0x34, 0xfe,
+    0x0b, 0x77, 0x9f, 0x37, 0x55, 0xcd, 0xd8, 0x07, 0xeb, 0xb4, 0x8a, 0x52, 0x05, 0x41, 0xf8, 0xb3,
+];
 
 /// Update/rollback failures. Every refusal is explicit; nothing is
 /// silently downgraded.
@@ -73,9 +126,22 @@ pub enum UpdateError {
         /// Active floor.
         floor: String,
     },
-    /// Metadata carries no signature or an unpinned signer.
-    #[error("unsigned update metadata refused (signer: {0})")]
-    Unsigned(String),
+    /// Metadata carries no signature at all.
+    #[error("unsigned update metadata refused")]
+    Unsigned,
+    /// Signature is malformed or does not verify against the pinned
+    /// update public key. The detail never contains key or signature
+    /// bytes.
+    #[error("update metadata signature refused: {0}")]
+    BadSignature(String),
+    /// Install/rollback was not explicitly confirmed on an
+    /// interactive terminal.
+    #[error("update refused: {0}")]
+    NotConfirmed(String),
+    /// OS re-authentication was refused, cancelled, unavailable, or
+    /// timed out. Nothing was installed or flipped.
+    #[error("update refused: OS re-authentication failed: {0}")]
+    ReauthRefused(String),
     /// Artifact bytes do not match the metadata hash.
     #[error("artifact hash mismatch: metadata {expected}, actual {actual}")]
     HashMismatch {
@@ -100,6 +166,10 @@ pub enum UpdateError {
     /// No previous version recorded / nothing installed.
     #[error("no {0} version recorded")]
     NoVersion(&'static str),
+    /// Rollback target has no install-time hash on record, or its
+    /// bytes no longer match it. The target is never executed.
+    #[error("rollback refused: {0}")]
+    RollbackHashMismatch(String),
     /// Installed binary failed its self-test; pointer was restored.
     #[error("self-test failed for version {version}: {detail}; rolled back")]
     SelfTestFailed {
@@ -110,8 +180,12 @@ pub enum UpdateError {
     },
 }
 
-/// TUF-lite update metadata as published with a release.
+/// TUF-lite update metadata as published with a release. Unknown
+/// fields are refused: metadata this binary does not fully
+/// understand must not be acted on, and every field below except
+/// `signature` itself is covered by the signature.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateMetadata {
     /// Version being offered, e.g. `0.2.0`.
     pub version: String,
@@ -123,10 +197,11 @@ pub struct UpdateMetadata {
     pub floor_version: String,
     /// SHA-256 (hex) of the artifact binary.
     pub artifact_sha256: String,
-    /// Signer identity; must be in the pinned signer list.
-    pub signer: String,
-    /// Detached signature over the metadata (verified by the release
-    /// pipeline against the offline key; presence is required here).
+    /// Detached Ed25519 signature (hex, 64 bytes) over
+    /// [`UpdateMetadata::signing_payload`], made by the offline
+    /// release key whose public half is pinned in this binary.
+    /// There is deliberately no signer-identity field: the pinned
+    /// key is the only accepted signer.
     pub signature: String,
     /// Highest database schema this version understands.
     pub max_schema: i64,
@@ -154,6 +229,95 @@ pub struct InstallState {
     /// version was active.
     #[serde(default)]
     pub contract_applied: bool,
+    /// SHA-256 of the current binary as verified at install time.
+    /// Recorded so a later rollback *to* this version can prove the
+    /// bytes on disk are still the bytes that were installed.
+    /// `default` so pointer files written before hashes were
+    /// recorded still parse; a missing hash fails rollback closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
+    /// SHA-256 of the previous binary as verified when it was
+    /// installed; rollback refuses when this is missing or the
+    /// previous binary no longer matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_sha256: Option<String>,
+}
+
+impl UpdateMetadata {
+    /// Canonical bytes the release key signs: a domain-separation
+    /// magic followed by every metadata field except `signature`,
+    /// strings length-prefixed and integers fixed-width little
+    /// endian, so no two distinct metadata values share a payload
+    /// and a signature cannot be replayed onto another document
+    /// type. The release pipeline signs exactly these bytes; any
+    /// field changed after signing fails verification.
+    #[must_use]
+    pub fn signing_payload(&self) -> Vec<u8> {
+        fn push_field(payload: &mut Vec<u8>, bytes: &[u8]) {
+            payload
+                .extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+            payload.extend_from_slice(bytes);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"veytron.update.metadata.v1\0");
+        push_field(&mut payload, self.version.as_bytes());
+        payload.extend_from_slice(&self.sequence.to_le_bytes());
+        payload.extend_from_slice(&self.expires_at_unix.to_le_bytes());
+        push_field(&mut payload, self.floor_version.as_bytes());
+        push_field(&mut payload, self.artifact_sha256.as_bytes());
+        payload.extend_from_slice(&self.max_schema.to_le_bytes());
+        payload.push(u8::from(self.contract_migration));
+        payload
+    }
+}
+
+/// Authorization gate for update install and rollback: an
+/// interactive terminal, an explicit user confirmation, and
+/// successful OS re-authentication (`crate::reauth`: Windows Hello
+/// or polkit), checked in that order and failing closed. The
+/// re-authenticator is injected so tests use a fake; production
+/// wiring passes the audited OS re-authenticator. `interactive`
+/// must come from a real terminal check by the caller.
+pub struct UpdateGate<'a> {
+    interactive: bool,
+    confirmed: bool,
+    reauth: &'a dyn Reauthenticator,
+}
+
+impl<'a> UpdateGate<'a> {
+    /// Gate over the caller's terminal state, confirmation, and
+    /// re-authenticator.
+    #[must_use]
+    pub fn new(interactive: bool, confirmed: bool, reauth: &'a dyn Reauthenticator) -> Self {
+        Self {
+            interactive,
+            confirmed,
+            reauth,
+        }
+    }
+
+    /// Runs the gate for `reason`, returning the OS verification
+    /// method name on success. Confirmation is checked before the
+    /// OS prompt so an unconfirmed request never prompts, and any
+    /// refusal (non-interactive, unconfirmed, cancelled,
+    /// unavailable, timed out) is an error the caller must not
+    /// proceed past.
+    fn authorize(&self, reason: &str) -> Result<String, UpdateError> {
+        if !self.interactive {
+            return Err(UpdateError::NotConfirmed(
+                "update install and rollback require an interactive terminal".to_owned(),
+            ));
+        }
+        if !self.confirmed {
+            return Err(UpdateError::NotConfirmed(
+                "not confirmed; review the update and re-run with --confirm".to_owned(),
+            ));
+        }
+        self.reauth
+            .reauthenticate(reason)
+            .map(|proof| proof.method)
+            .map_err(|error| UpdateError::ReauthRefused(error.to_string()))
+    }
 }
 
 /// Result of an install/rollback, with human-readable log lines.
@@ -241,8 +405,11 @@ pub fn sha256_file(path: &Path) -> Result<String, UpdateError> {
 }
 
 /// Verifies metadata against the current state and the artifact on
-/// disk. Returns log lines; refuses replayed, expired, below-floor,
-/// unsigned/unpinned or hash-mismatched updates.
+/// disk, with the signature checked against the public key pinned
+/// in this binary ([`PINNED_UPDATE_PUBLIC_KEY`]). This is the only
+/// verification the production CLI path uses. Returns log lines;
+/// refuses replayed, expired, below-floor, unsigned, badly signed
+/// or hash-mismatched updates.
 ///
 /// # Errors
 /// The specific [`UpdateError`] refusal.
@@ -250,10 +417,35 @@ pub fn verify_metadata(
     metadata: &UpdateMetadata,
     state: Option<&InstallState>,
     artifact: &Path,
-    pinned_signers: &[&str],
+    now_unix: i64,
+) -> Result<Vec<String>, UpdateError> {
+    verify_metadata_with_key(
+        metadata,
+        state,
+        artifact,
+        &PINNED_UPDATE_PUBLIC_KEY,
+        now_unix,
+    )
+}
+
+/// [`verify_metadata`] against an explicitly pinned key: the
+/// crate-private layer the production entry point binds to
+/// [`PINNED_UPDATE_PUBLIC_KEY`]. It is not public API, so no caller
+/// can supply a signer; integration tests reach it only through
+/// the `test-support` feature wrapper below.
+fn verify_metadata_with_key(
+    metadata: &UpdateMetadata,
+    state: Option<&InstallState>,
+    artifact: &Path,
+    pinned_public_key: &[u8; 32],
     now_unix: i64,
 ) -> Result<Vec<String>, UpdateError> {
     let mut log = Vec::new();
+    if metadata.sequence == 0 {
+        return Err(UpdateError::Invalid(
+            "metadata sequence must be at least 1".to_owned(),
+        ));
+    }
     let version = parse_version(&metadata.version)?;
     let floor = parse_version(&metadata.floor_version)?;
     if version < floor {
@@ -283,14 +475,8 @@ pub fn verify_metadata(
             now_unix,
         });
     }
-    if metadata.signature.trim().is_empty() || !pinned_signers.contains(&metadata.signer.as_str()) {
-        return Err(UpdateError::Unsigned(metadata.signer.clone()));
-    }
-    log.push(format!(
-        "metadata signed by pinned signer {:?}; signature cryptography is verified \
-         by the release pipeline, not re-verified here",
-        metadata.signer
-    ));
+    verify_signature(metadata, pinned_public_key)?;
+    log.push("metadata Ed25519 signature verified against the pinned update public key".to_owned());
     let actual = sha256_file(artifact)?;
     if !actual.eq_ignore_ascii_case(&metadata.artifact_sha256) {
         return Err(UpdateError::HashMismatch {
@@ -307,6 +493,54 @@ pub fn verify_metadata(
         metadata.sequence, metadata.expires_at_unix, metadata.floor_version
     ));
     Ok(log)
+}
+
+/// Test-only access to the key-injecting verification layer.
+/// Compiled only under the `test-support` feature (enabled for this
+/// crate's own integration tests via a dev-dependency); production
+/// builds do not contain it.
+///
+/// # Errors
+/// The specific [`UpdateError`] refusal.
+#[cfg(feature = "test-support")]
+pub fn verify_metadata_with_key_for_test(
+    metadata: &UpdateMetadata,
+    state: Option<&InstallState>,
+    artifact: &Path,
+    pinned_public_key: &[u8; 32],
+    now_unix: i64,
+) -> Result<Vec<String>, UpdateError> {
+    verify_metadata_with_key(metadata, state, artifact, pinned_public_key, now_unix)
+}
+
+/// Cryptographic signature check: hex-decodes the detached
+/// signature and verifies it over [`UpdateMetadata::signing_payload`]
+/// with the pinned Ed25519 public key. Empty, malformed, wrong-length
+/// and non-verifying signatures are all refused; no key or signature
+/// bytes appear in errors or logs.
+fn verify_signature(
+    metadata: &UpdateMetadata,
+    pinned_public_key: &[u8; 32],
+) -> Result<(), UpdateError> {
+    let signature_hex = metadata.signature.trim();
+    if signature_hex.is_empty() {
+        return Err(UpdateError::Unsigned);
+    }
+    let signature = hex::decode(signature_hex)
+        .map_err(|_| UpdateError::BadSignature("signature is not valid hex".to_owned()))?;
+    if signature.len() != 64 {
+        return Err(UpdateError::BadSignature(format!(
+            "signature must be 64 bytes, got {}",
+            signature.len()
+        )));
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pinned_public_key)
+        .verify(&metadata.signing_payload(), &signature)
+        .map_err(|_| {
+            UpdateError::BadSignature(
+                "signature does not verify against the pinned update public key".to_owned(),
+            )
+        })
 }
 
 /// Expand/contract guard for rollback: allowed while only expand
@@ -333,11 +567,21 @@ pub fn check_rollback_compat(
 }
 
 /// Runs `<binary> --version` as the post-install self-test.
+/// Retries briefly on `ETXTBSY`: the binary was written moments
+/// earlier and a just-forked process may still hold it open for
+/// writing, which must not fail an otherwise healthy install.
 fn self_test(binary: &Path) -> Result<String, String> {
-    let output = std::process::Command::new(binary)
-        .arg("--version")
-        .output()
-        .map_err(|error| error.to_string())?;
+    let mut attempt = 0;
+    let output = loop {
+        match std::process::Command::new(binary).arg("--version").output() {
+            Ok(output) => break output,
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 25 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
@@ -352,20 +596,85 @@ fn self_test(binary: &Path) -> Result<String, String> {
 /// Installs `artifact` as `metadata.version` side by side with the
 /// current version, flips the pointer, self-tests the new binary and
 /// automatically flips back on self-test failure. The previous
-/// version directory is never touched.
+/// version directory is never touched. The metadata signature is
+/// verified against the key pinned in this binary, and `gate`
+/// (interactive confirmation + OS re-authentication) must pass
+/// before anything is written.
 ///
 /// # Errors
-/// Verification refusals, io failures, or
+/// Verification or gate refusals, io failures, or
 /// [`UpdateError::SelfTestFailed`] (pointer already restored).
 pub fn install_update(
     root: &Path,
     artifact: &Path,
     metadata: &UpdateMetadata,
-    pinned_signers: &[&str],
     now_unix: i64,
+    gate: &UpdateGate<'_>,
+) -> Result<UpdateReport, UpdateError> {
+    install_update_with_key(
+        root,
+        artifact,
+        metadata,
+        &PINNED_UPDATE_PUBLIC_KEY,
+        now_unix,
+        gate,
+    )
+}
+
+/// [`install_update`] against an explicitly pinned key: the
+/// crate-private layer the production entry point binds to
+/// [`PINNED_UPDATE_PUBLIC_KEY`]. Not public API; integration tests
+/// reach it only through the `test-support` feature wrapper below.
+///
+/// # Errors
+/// Verification or gate refusals, io failures, or
+/// [`UpdateError::SelfTestFailed`] (pointer already restored).
+fn install_update_with_key(
+    root: &Path,
+    artifact: &Path,
+    metadata: &UpdateMetadata,
+    pinned_public_key: &[u8; 32],
+    now_unix: i64,
+    gate: &UpdateGate<'_>,
 ) -> Result<UpdateReport, UpdateError> {
     let prior = read_state(root)?;
-    let mut log = verify_metadata(metadata, prior.as_ref(), artifact, pinned_signers, now_unix)?;
+    let mut log = verify_metadata_with_key(
+        metadata,
+        prior.as_ref(),
+        artifact,
+        pinned_public_key,
+        now_unix,
+    )?;
+    // Authenticate the metadata first so a forged update never
+    // triggers an OS prompt, then require the user's confirmation
+    // and OS re-authentication before any filesystem change.
+    let method = gate.authorize(&format!(
+        "install Veytron update {} (sequence {})",
+        metadata.version, metadata.sequence
+    ))?;
+    log.push(format!(
+        "install authorized: interactive confirmation + OS re-authentication ({method})"
+    ));
+
+    // TOCTOU guard: everything below re-hashes what is actually on
+    // disk against the signed metadata. The artifact verified above
+    // may have been swapped while the user was confirming /
+    // re-authenticating; only bytes matching the signed hash may be
+    // renamed into place, pointed at, or executed.
+    let check_hash = |path: &Path, what: &str| -> Result<(), UpdateError> {
+        let actual = sha256_file(path)?;
+        if actual.eq_ignore_ascii_case(&metadata.artifact_sha256) {
+            Ok(())
+        } else {
+            Err(UpdateError::HashMismatch {
+                expected: format!(
+                    "{} ({what} changed after verification)",
+                    metadata.artifact_sha256
+                ),
+                actual,
+            })
+        }
+    };
 
     let dir = version_dir(root, &metadata.version);
     std::fs::create_dir_all(&dir)?;
@@ -392,9 +701,24 @@ pub fn install_update(
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
         }
+        // Re-hash the staged copy after the gate, before the rename:
+        // a tampered artifact (swapped between verification and
+        // copy) is refused here and never lands as the version
+        // binary. The staging file is removed so a later retry
+        // cannot pick it up.
+        if let Err(error) = check_hash(&staging, "staged artifact") {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error);
+        }
         std::fs::rename(&staging, &target)?;
         log.push(format!("installed side by side at {}", target.display()));
     }
+
+    // Final re-hash of the exact binary the pointer is about to
+    // name and the self-test is about to execute (covers the
+    // already-present path too).
+    check_hash(&target, "installed binary")?;
+    log.push("installed binary sha256 re-verified after the gate".to_owned());
 
     let new_state = InstallState {
         current: metadata.version.clone(),
@@ -404,6 +728,10 @@ pub fn install_update(
         current_max_schema: metadata.max_schema,
         previous_max_schema: prior.as_ref().map(|state| state.current_max_schema),
         contract_applied: metadata.contract_migration,
+        current_sha256: Some(metadata.artifact_sha256.to_ascii_lowercase()),
+        previous_sha256: prior
+            .as_ref()
+            .and_then(|state| state.current_sha256.clone()),
     };
     write_state(root, &new_state)?;
     log.push(format!(
@@ -439,19 +767,42 @@ pub fn install_update(
     }
 }
 
+/// Test-only access to the key-injecting install layer. Compiled
+/// only under the `test-support` feature; production builds do not
+/// contain it.
+///
+/// # Errors
+/// Verification or gate refusals, io failures, or
+/// [`UpdateError::SelfTestFailed`] (pointer already restored).
+#[cfg(feature = "test-support")]
+pub fn install_update_with_key_for_test(
+    root: &Path,
+    artifact: &Path,
+    metadata: &UpdateMetadata,
+    pinned_public_key: &[u8; 32],
+    now_unix: i64,
+    gate: &UpdateGate<'_>,
+) -> Result<UpdateReport, UpdateError> {
+    install_update_with_key(root, artifact, metadata, pinned_public_key, now_unix, gate)
+}
+
 /// Rolls back to the previous version by flipping the pointer.
 /// Refused below the anti-rollback floor and across a contract
 /// migration the target cannot read (unless the caller accepts the
-/// backup-restore data-loss window). The version rolled back from
-/// becomes the new "previous", so rollback is itself reversible.
+/// backup-restore data-loss window). `gate` (interactive
+/// confirmation + OS re-authentication) must pass before the
+/// pointer moves. The version rolled back from becomes the new
+/// "previous", so rollback is itself reversible.
 ///
 /// # Errors
 /// [`UpdateError::NoVersion`], [`UpdateError::BelowFloor`],
-/// [`UpdateError::ContractMigration`] or io failures.
+/// [`UpdateError::ContractMigration`], gate refusals, or io
+/// failures.
 pub fn rollback(
     root: &Path,
     db_schema: i64,
     accept_backup_restore: bool,
+    gate: &UpdateGate<'_>,
 ) -> Result<UpdateReport, UpdateError> {
     let state = read_state(root)?.ok_or(UpdateError::NoVersion("installed"))?;
     let target = state
@@ -480,6 +831,37 @@ pub fn rollback(
             binary.display()
         )));
     }
+    // The rollback target must be byte-identical to what was
+    // verified when it was installed. No recorded hash (pointer
+    // written before hashes were recorded) or a mismatch refuses
+    // the rollback before any prompt and before the target is
+    // executed for its self-test: fail closed, never run
+    // unverified bytes as the "previous version".
+    let check_target_hash = |when: &str| -> Result<String, UpdateError> {
+        let Some(expected) = &state.previous_sha256 else {
+            return Err(UpdateError::RollbackHashMismatch(format!(
+                "no install-time sha256 recorded for previous version {target};                  refusing to roll back to unverified bytes"
+            )));
+        };
+        let actual = sha256_file(&binary)?;
+        if actual.eq_ignore_ascii_case(expected) {
+            Ok(expected.clone())
+        } else {
+            Err(UpdateError::RollbackHashMismatch(format!(
+                "previous version {target} sha256 mismatch {when}: recorded {expected},                  actual {actual}; refusing to execute tampered bytes"
+            )))
+        }
+    };
+    let target_sha256 = check_target_hash("before authorization")?;
+    // All refusal checks that do not need the user run first; then
+    // confirmation + OS re-authentication gate the flip itself.
+    let method = gate.authorize(&format!(
+        "roll back Veytron {} to {}",
+        state.current, target
+    ))?;
+    // Re-hash after the gate, immediately before executing the
+    // target's self-test, so a swap during confirmation is caught.
+    check_target_hash("after authorization")?;
     let version_line = self_test(&binary).map_err(|detail| UpdateError::SelfTestFailed {
         version: target.clone(),
         detail,
@@ -492,10 +874,16 @@ pub fn rollback(
         current_max_schema: target_max_schema,
         previous_max_schema: Some(state.current_max_schema),
         contract_applied: false,
+        current_sha256: Some(target_sha256),
+        previous_sha256: state.current_sha256.clone(),
     };
     write_state(root, &new_state)?;
     Ok(UpdateReport {
         log: vec![
+            format!(
+                "rollback authorized: interactive confirmation + OS re-authentication ({method})"
+            ),
+            "previous binary sha256 verified against the install-time record".to_owned(),
             format!("self-test passed: {version_line}"),
             format!(
                 "pointer flipped back: {} -> {target} (floor {} respected)",

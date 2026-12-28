@@ -65,6 +65,7 @@ impl Catalog {
                 trust_tier: offer.trust_tier,
                 principal,
                 trigger,
+                now_unix_ms: crate::policy::now_unix_ms(),
             });
             if principal != PrincipalKind::User && decision == Decision::Deny {
                 continue;
@@ -114,6 +115,12 @@ pub struct ResolveRequest {
     pub min_trust_tier: Option<TrustTier>,
     /// User-preferred provider, scored but never overriding health.
     pub preferred_provider_id: Option<ProviderId>,
+    /// Hard pin: only this provider may resolve (a named agent, or
+    /// the main agent pinned at workflow run start). Unlike the
+    /// preference this is a filter — another provider never
+    /// substitutes, so a changed designation cannot move an
+    /// invocation that was pinned to its predecessor.
+    pub required_provider_id: Option<ProviderId>,
 }
 
 /// One scored candidate, recorded for replay.
@@ -206,6 +213,7 @@ pub fn resolve(
             trust_tier: offer.trust_tier,
             principal,
             trigger,
+            now_unix_ms: crate::policy::now_unix_ms(),
         });
         if decision != Decision::Deny {
             allowed.push((offer, decision));
@@ -226,6 +234,10 @@ pub fn resolve(
                 && request
                     .min_trust_tier
                     .is_none_or(|min| offer.trust_tier <= min)
+                && request
+                    .required_provider_id
+                    .as_ref()
+                    .is_none_or(|required| required == &offer.provider_id)
         })
         .collect();
     if constrained.is_empty() {

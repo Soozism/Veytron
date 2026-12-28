@@ -180,9 +180,12 @@ impl ProviderHandler for RuntimeHandler {
         }
         if offer.provider_id.as_str() == veytron_runtime::BUILTIN_PROVIDER_ID {
             let id = offer.descriptor.id.clone();
-            return Box::pin(
-                async move { invoke_builtin(&id, &input).map_err(ProviderError::from) },
-            );
+            return Box::pin(async move {
+                // ADR 0007: a built-in panic is contained and becomes
+                // a structured error, never a dead host.
+                crate::providers::catch_panic(|| invoke_builtin(&id, &input))
+                    .map_err(ProviderError::from)
+            });
         }
         if offer.provider_id.as_str() == crate::providers::LOCAL_PROVIDER_ID {
             let id = offer.descriptor.id.clone();
@@ -191,7 +194,14 @@ impl ProviderHandler for RuntimeHandler {
                 let guard = store
                     .lock()
                     .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?;
-                crate::providers::invoke_local(Some(&guard), &id, &input)
+                // Path grants are read per invocation, so a grant
+                // change applies from the next execution (policy
+                // doc §4). A store failure denies file access rather
+                // than widening it.
+                let grants = guard
+                    .list_local_path_grants()
+                    .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?;
+                crate::providers::invoke_local(Some(&guard), &grants, &id, &input)
                     .map_err(ProviderError::from)
             });
         }
@@ -204,20 +214,37 @@ impl ProviderHandler for RuntimeHandler {
     }
 }
 
-/// Interactive TTY approver: shows the exact invocation and binding hash.
-/// Constructed only when stdin is a terminal; otherwise `DenyApprover`.
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Interactive TTY approver: shows the exact invocation, redacted
+/// input summary, destructive target and binding hash. Constructed
+/// only when stdin is a terminal; otherwise `DenyApprover`.
 pub struct TtyApprover;
 
 impl Approver for TtyApprover {
     fn approve(&self, request: &ApprovalRequest) -> bool {
         let mut stderr = std::io::stderr();
+        let target = request
+            .target_summary
+            .as_ref()
+            .map(|target| format!("\n  target:\n{}", indent(target)))
+            .unwrap_or_default();
         let _ = writeln!(
             stderr,
-            "approval required: {} via {} (side effect: {})\n  chain: {}\n  binding: {}\n  approve? [y/N] ",
+            "approval required: {} via {} (side effect: {}, trust: {}, trigger: {})\n  chain: {}\n  input:\n{}{}\n  binding: {}\n  approve exactly this invocation? [y/N] ",
             request.capability_id,
             request.provider_id,
             request.side_effect,
+            request.trust_tier,
+            request.trigger,
             request.chain_display,
+            indent(&request.input_summary),
+            target,
             request.binding_hash
         );
         let _ = stderr.flush();
@@ -357,6 +384,21 @@ pub fn policy_change_requires_reauth(decision: Decision) -> bool {
     decision != Decision::Deny
 }
 
+/// Registration options for [`policy_set`]: expiry, trigger scope and
+/// the second confirmation required to open a destructive/external
+/// capability to non-manual triggers.
+#[derive(Debug, Clone, Default)]
+pub struct PolicySetOptions {
+    /// Rule lifetime in days from now; required (<= 90) for a
+    /// destructive/external `allow` covering non-manual triggers.
+    pub expires_days: Option<u32>,
+    /// Trigger scope; `None` covers every trigger.
+    pub triggers: Option<Vec<TriggerSource>>,
+    /// Second explicit confirmation for the non-manual
+    /// destructive/external case, on top of confirm + re-auth.
+    pub double_confirmed: bool,
+}
+
 /// Sets one policy override. Interactive-only: refuses without a TTY
 /// and requires explicit confirmation; the change is audited.
 /// Widening changes (`allow`/`ask`) additionally require successful
@@ -371,6 +413,7 @@ pub fn policy_set(
     principal: veytron_core::PrincipalKind,
     decision: Decision,
     confirmed: bool,
+    options: &PolicySetOptions,
 ) -> Result<u64, AppError> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     policy_set_with_reauth(
@@ -379,6 +422,7 @@ pub fn policy_set(
         principal,
         decision,
         confirmed,
+        options,
         interactive,
         &(Arc::new(crate::reauth::OsReauthenticator::new())
             as Arc<dyn veytron_runtime::Reauthenticator>),
@@ -392,12 +436,14 @@ pub fn policy_set(
 /// # Errors
 /// [`AppError`] when non-interactive, unconfirmed, re-authentication
 /// is refused, or the store fails.
+#[allow(clippy::too_many_arguments)]
 pub fn policy_set_with_reauth(
     db_path: &Path,
     capability_id: &str,
     principal: veytron_core::PrincipalKind,
     decision: Decision,
     confirmed: bool,
+    options: &PolicySetOptions,
     interactive: bool,
     reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
 ) -> Result<u64, AppError> {
@@ -413,7 +459,29 @@ pub fn policy_set_with_reauth(
     }
     let capability_id =
         CapabilityId::parse(capability_id).map_err(|e| AppError::InvalidInput(e.to_string()))?;
-    let (store, _registry, _policy) = open_app(db_path)?;
+    let (store, registry, _policy) = open_app(db_path)?;
+    // Side-effect class of the strictest known offer; an unknown
+    // capability is treated as external so registration fails closed.
+    let side_effect = registry
+        .snapshot()
+        .offers_for(&capability_id)
+        .iter()
+        .map(|offer| offer.descriptor.side_effect)
+        .max()
+        .unwrap_or(veytron_core::SideEffect::External);
+    let now = veytron_runtime::now_unix_ms();
+    let rule = PolicyRule {
+        capability_id: capability_id.clone(),
+        principal,
+        decision,
+        created_at_unix_ms: Some(now),
+        expires_at_unix_ms: options
+            .expires_days
+            .map(|days| now.saturating_add(i64::from(days) * 24 * 60 * 60 * 1000)),
+        triggers: options.triggers.clone(),
+    };
+    veytron_runtime::validate_rule_registration(&rule, side_effect, options.double_confirmed, now)
+        .map_err(AppError::InvalidInput)?;
     let auth_method = if policy_change_requires_reauth(decision) {
         let audited = crate::reauth::AuditedReauthenticator::new(
             Arc::clone(reauth),
@@ -440,25 +508,249 @@ pub fn policy_set_with_reauth(
     let mut guard = store
         .lock()
         .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
-    let version = guard.set_policy_rule(&PolicyRule {
-        capability_id: capability_id.clone(),
-        principal,
-        decision,
+    // Rule and audit record commit in one transaction: an audit
+    // failure rolls the grant back instead of leaving an
+    // unaudited permission behind.
+    let version =
+        guard.set_policy_rule_with_audit(&rule, "policy_rule_changed", "cli", |version| {
+            serde_json::json!({
+                "capability_id": capability_id.as_str(),
+                "principal": principal_kind_name(principal),
+                "decision": decision.as_str(),
+                "expires_at_unix_ms": rule.expires_at_unix_ms,
+                "triggers": rule.triggers.as_ref().map(|triggers| triggers
+                    .iter()
+                    .map(|trigger| trigger_name(*trigger))
+                    .collect::<Vec<_>>()),
+                "policy_version": version,
+                "channel": "interactive_cli",
+                "auth_method": auth_method,
+            })
+            .to_string()
+        })?;
+    Ok(version)
+}
+
+/// Current local-provider path grants. Empty denies every `file.*`
+/// call (fail-closed); there is no implicit grant, not even over
+/// Veytron's own data dir.
+///
+/// # Errors
+/// [`AppError`] when the store cannot be opened.
+pub fn path_grant_list(db_path: &Path) -> Result<Vec<crate::host::PathGrant>, AppError> {
+    let (store, _registry, _policy) = open_app(db_path)?;
+    let guard = store
+        .lock()
+        .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+    Ok(guard.list_local_path_grants()?)
+}
+
+/// Adds one local-provider path grant. Granting a path widens
+/// standing authority, so it is interactive-only, needs explicit
+/// confirmation and successful OS re-authentication (same gate as a
+/// widening policy change); refusal persists nothing. The path must
+/// be absolute and `..`-free; the filesystem root, `{home}` as a
+/// whole (or an ancestor of it), `~/.ssh`, and any path containing
+/// Veytron's own data directory/store are refused outright (policy
+/// doc §4) — no confirmation level grants those. The grant and its
+/// audit record commit atomically.
+///
+/// # Errors
+/// [`AppError`] when non-interactive, unconfirmed, the path is
+/// invalid, re-authentication is refused, or the store fails.
+pub fn path_grant_add(
+    db_path: &Path,
+    path: &Path,
+    write: bool,
+    confirmed: bool,
+) -> Result<u64, AppError> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    path_grant_add_with_reauth(
+        db_path,
+        path,
+        write,
+        confirmed,
+        interactive,
+        &(Arc::new(crate::reauth::OsReauthenticator::new())
+            as Arc<dyn veytron_runtime::Reauthenticator>),
+    )
+}
+
+/// [`path_grant_add`] with an injected re-authenticator and channel
+/// state (tests and embedding). `interactive` must come from a real
+/// terminal check by the caller.
+///
+/// # Errors
+/// [`AppError`] when non-interactive, unconfirmed, the path is
+/// invalid, re-authentication is refused, or the store fails.
+pub fn path_grant_add_with_reauth(
+    db_path: &Path,
+    path: &Path,
+    write: bool,
+    confirmed: bool,
+    interactive: bool,
+    reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
+) -> Result<u64, AppError> {
+    if !interactive {
+        return Err(AppError::InvalidInput(
+            "path grants require an interactive terminal".to_owned(),
+        ));
+    }
+    if !confirmed {
+        return Err(AppError::InvalidInput(
+            "path grant not confirmed".to_owned(),
+        ));
+    }
+    let path = &crate::store::normalize_grant_path(path);
+    validate_grant_path(path, db_path)?;
+    let (store, _registry, _policy) = open_app(db_path)?;
+    let audited = crate::reauth::AuditedReauthenticator::new(
+        Arc::clone(reauth),
+        Arc::clone(&store),
+        "local-path-grant",
+    );
+    let proof = veytron_runtime::Reauthenticator::reauthenticate(
+        &audited,
+        &format!(
+            "grant {} access to {} for local file capabilities",
+            if write { "write" } else { "read" },
+            path.display()
+        ),
+    )
+    .map_err(|error| AppError::Execution {
+        kind: error.kind(),
+        message: error.to_string(),
     })?;
-    guard.append_audit(
-        "policy_rule_changed",
+    let mut guard = store
+        .lock()
+        .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+    // Grant + audit in one transaction: an audit failure leaves no
+    // grant standing, and the error reaches the caller.
+    let version = guard.add_local_path_grant_with_audit(
+        &crate::host::PathGrant {
+            path: path.clone(),
+            write,
+        },
+        "local_path_grant_added",
+        "cli",
+        |version| {
+            serde_json::json!({
+                "path": path.to_string_lossy(),
+                "write": write,
+                "grant_version": version,
+                "channel": "interactive_cli",
+                "auth_method": proof.method,
+            })
+            .to_string()
+        },
+    )?;
+    Ok(version)
+}
+
+/// Removes one local-provider path grant. Tightening only, so —
+/// like a `deny` policy rule — it needs an interactive terminal and
+/// confirmation but no OS re-authentication: the user can always
+/// lock a path back down. The path is normalized (a trailing slash
+/// names the same grant), removal and its audit record commit
+/// atomically, and removing a grant that does not exist is an
+/// explicit error, not a silent no-op.
+///
+/// # Errors
+/// [`AppError`] when non-interactive, unconfirmed, no such grant
+/// exists, or the store fails.
+pub fn path_grant_remove(db_path: &Path, path: &Path, confirmed: bool) -> Result<bool, AppError> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    path_grant_remove_interactive(db_path, path, confirmed, interactive)
+}
+
+/// [`path_grant_remove`] with an injected channel state (tests).
+///
+/// # Errors
+/// [`AppError`] when non-interactive, unconfirmed, or the store fails.
+pub fn path_grant_remove_interactive(
+    db_path: &Path,
+    path: &Path,
+    confirmed: bool,
+    interactive: bool,
+) -> Result<bool, AppError> {
+    if !interactive {
+        return Err(AppError::InvalidInput(
+            "path grant changes require an interactive terminal".to_owned(),
+        ));
+    }
+    if !confirmed {
+        return Err(AppError::InvalidInput(
+            "path grant removal not confirmed".to_owned(),
+        ));
+    }
+    let path = &crate::store::normalize_grant_path(path);
+    let (store, _registry, _policy) = open_app(db_path)?;
+    let mut guard = store
+        .lock()
+        .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+    let removed = guard.remove_local_path_grant_with_audit(
+        path,
+        "local_path_grant_removed",
         "cli",
         &serde_json::json!({
-            "capability_id": capability_id.as_str(),
-            "principal": principal_kind_name(principal),
-            "decision": decision.as_str(),
-            "policy_version": version,
+            "path": path.to_string_lossy(),
             "channel": "interactive_cli",
-            "auth_method": auth_method,
         })
         .to_string(),
     )?;
-    Ok(version)
+    if !removed {
+        return Err(AppError::InvalidInput(format!(
+            "no path grant recorded for {}; nothing removed (list grants with policy path-grant-list)",
+            path.display()
+        )));
+    }
+    Ok(removed)
+}
+
+/// Grant-path gate for the manual CLI surface: the shared caps
+/// (absolute, `..`-free, never root/home/`~/.ssh`) plus Veytron's
+/// own data directory — a grant containing the store would let
+/// file capabilities rewrite the audit chain and policy, so any
+/// path that is the data dir or an ancestor of the store file is
+/// refused. Existing paths are also checked canonicalized, so a
+/// symlink to `/`, home, `~/.ssh` or the data dir cannot smuggle
+/// the grant past the lexical check.
+fn validate_grant_path(path: &Path, db_path: &Path) -> Result<(), AppError> {
+    let home = std::env::home_dir();
+    if let Some(reason) = crate::providers::grant_path_rejection(path, home.as_deref()) {
+        return Err(AppError::InvalidInput(reason));
+    }
+    let check_data_dir = |candidate: &Path| -> Result<(), AppError> {
+        // Lexical containment of the store file, plus canonical
+        // containment when both sides exist on disk.
+        let db_lexical = crate::store::normalize_grant_path(db_path);
+        let contains_store = db_lexical.starts_with(candidate)
+            || std::fs::canonicalize(db_path).is_ok_and(|db| db.starts_with(candidate));
+        if contains_store {
+            return Err(AppError::InvalidInput(format!(
+                "granting {} is refused: it contains Veytron's own data directory/store,                  which file capabilities must never rewrite; grant a directory outside it",
+                candidate.display()
+            )));
+        }
+        Ok(())
+    };
+    check_data_dir(path)?;
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        let canonical_home = home
+            .as_deref()
+            .and_then(|home| std::fs::canonicalize(home).ok());
+        if let Some(reason) =
+            crate::providers::grant_path_rejection(&canonical, canonical_home.as_deref())
+        {
+            return Err(AppError::InvalidInput(format!(
+                "{} resolves to {}: {reason}",
+                path.display(),
+                canonical.display()
+            )));
+        }
+        check_data_dir(&canonical)?;
+    }
+    Ok(())
 }
 
 fn principal_kind_name(kind: veytron_core::PrincipalKind) -> &'static str {
@@ -613,20 +905,24 @@ pub async fn mcp_run(
         // through llm.chat under tool-principal policy and accounting.
         // The grant is recorded as a policy rule the user can revoke.
         config.sampling = veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat { max_tokens };
-        if let Ok(capability_id) = CapabilityId::parse("llm.chat")
-            && let Ok(mut guard) = store.lock()
-        {
-            let _ = guard.set_policy_rule(&PolicyRule {
-                capability_id,
-                principal: veytron_core::PrincipalKind::Tool,
-                decision: veytron_runtime::Decision::Allow,
-            });
-            let _ = guard.append_audit(
-                "mcp_sampling_allowed",
-                server_id,
-                &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
-            );
-        }
+        // Manual-trigger-only expiring allow, validated on write,
+        // audited in the same transaction. A user ask/deny is never
+        // overwritten, a live rule is never renewed by re-running,
+        // and any failure aborts the run instead of being swallowed.
+        let capability_id =
+            CapabilityId::parse("llm.chat").map_err(|e| AppError::InvalidInput(e.to_string()))?;
+        let mut guard = store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        guard.ensure_internal_manual_allow_with_audit(
+            &capability_id,
+            veytron_core::PrincipalKind::Tool,
+            veytron_runtime::now_unix_ms(),
+            "mcp_sampling_allowed",
+            server_id,
+            &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
+        )?;
+        drop(guard);
     }
     // Sampling needs an executor bound before the session can ask;
     // bind with the pre-discovery snapshot, then rebind after.

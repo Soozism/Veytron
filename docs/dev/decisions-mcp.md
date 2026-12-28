@@ -87,9 +87,31 @@
   during the discovery handshake. Servers needing network access wait
   for an explicit grant flow. Secrets are likewise not delivered to
   MCP servers yet (no environment inheritance by design).
-- JSON Schema validation uses the runtime's existing subset
-  validator; schemas using keywords outside that subset are checked
-  only for size/depth at discovery and partially at invocation.
+- JSON Schema validation is fail-closed. The runtime validator
+  enforces the structural Draft 2020-12 subset exactly (type incl.
+  arrays, enum/const, numeric and size bounds, properties/required/
+  additionalProperties with or without properties, items/prefixItems,
+  contains, uniqueItems, allOf/anyOf/oneOf/not/if-then-else, boolean
+  schemas, local `$ref`/`$defs`). Keywords outside that subset —
+  `pattern`, `format`, `patternProperties`, `unevaluated*`, external
+  or dynamic references, content keywords, any unknown keyword — and
+  malformed keyword values or non-object/non-boolean schemas are
+  refused explicitly at workflow registration and again before
+  dispatch at invocation, never silently ignored. At MCP discovery
+  only the offending tool is dropped (audit warning
+  `mcp_tool_schema_rejected` plus a `ToolSchemaRejected` event);
+  the rest of the server stays usable. Unused `$defs` entries
+  constrain nothing and do not reject a schema. Validation work is
+  bounded: composition over shared `$ref` targets is memoized per
+  (schema, value) pair and a step budget fails closed instead of
+  hanging on exponential schemas. No
+  JSON Schema library was added: the enforced subset covers the
+  schemas built-ins, manifests and typical MCP tools declare, and a
+  full validator would still need a policy for `pattern`/`format`
+  assertion and external reference resolution; explicit refusal is
+  the safer contract until that policy exists. This is a recorded
+  deviation from the capability contract's blanket "Draft 2020-12"
+  wording: conformance is subset-plus-refusal, not full-draft.
 - Resource URI host checks are lexical: a public hostname that
   resolves to an internal address (DNS rebinding) is not detected
   here, because the adapter performs no DNS resolution and the server
