@@ -1,9 +1,12 @@
 //! Application wiring: store-backed registry, policy, journal and audit
 //! behind the runtime executor, with built-in transforms registered.
 //!
-//! Until the daemon IPC channel lands, capability execution runs in the
-//! CLI process against the same store the daemon owns; the pipeline,
-//! policy and journal are identical either way.
+//! Capability and agent execution runs in the daemon process,
+//! reached over the authenticated IPC channel (`crate::ipc`,
+//! issue #72); the CLI never executes them itself. The functions
+//! here are the daemon-side entry points and take the approver
+//! explicitly: over IPC that is the relay to the CLI's terminal, or
+//! denial for non-interactive sessions.
 
 use std::future::Future;
 use std::io::{IsTerminal, Write};
@@ -353,24 +356,23 @@ pub fn capability_list(db_path: &Path) -> Result<Catalog, AppError> {
     ))
 }
 
-/// Runs one capability as the local user through the full pipeline.
+/// Runs one capability as the authenticated local user through the
+/// full pipeline. Daemon-side only: the caller is the IPC dispatch
+/// (or another in-daemon service), and `approver` is the approval
+/// channel bound to the session — the CLI terminal relay for
+/// interactive sessions, denial otherwise.
 ///
 /// # Errors
 /// [`AppError`] with the normalized execution kind on failure.
-pub async fn capability_run(
+pub async fn capability_run_with_approver(
     db_path: &Path,
     capability_id: &str,
     input: Value,
+    approver: Arc<dyn Approver>,
 ) -> Result<Value, AppError> {
     let capability_id =
         CapabilityId::parse(capability_id).map_err(|e| AppError::InvalidInput(e.to_string()))?;
     let (store, registry, policy) = open_app(db_path)?;
-    let approver: Arc<dyn Approver> = if std::io::stdin().is_terminal() {
-        Arc::new(TtyApprover)
-    } else {
-        // Non-interactive mutations are denied: no TTY, no approval.
-        Arc::new(DenyApprover)
-    };
     let agents = agent_service(&store);
     let executor = make_executor(
         &store,
@@ -402,6 +404,50 @@ pub async fn capability_run(
             message: e.message,
         })?;
     Ok(result.output)
+}
+
+/// Runs one registered agent (or the designated main agent when
+/// `agent` is `None`) on a task as the authenticated local user.
+/// Daemon-side only, same approver contract as
+/// [`capability_run_with_approver`]: nested capability calls from
+/// the agent loop ask through the same session approval channel.
+///
+/// # Errors
+/// [`AppError`] with the normalized execution kind on failure
+/// (including `agent_unavailable` when no main agent is designated).
+pub async fn agent_run_with_approver(
+    db_path: &Path,
+    agent: Option<&str>,
+    task: &str,
+    approver: Arc<dyn Approver>,
+) -> Result<Value, AppError> {
+    let automation = crate::automation::Automation::open(db_path, None, Arc::clone(&approver))?;
+    let agents = automation.agents();
+    let _executor = make_executor(
+        &automation.store(),
+        None,
+        Some(Arc::clone(&agents)),
+        approver,
+        automation.snapshot().clone(),
+        automation.policy().clone(),
+    );
+    match agent {
+        Some(agent_id) => {
+            agents
+                .run_agent_as_user(
+                    agent_id,
+                    task,
+                    None,
+                    veytron_core::DataClassification::Personal,
+                )
+                .await
+        }
+        None => {
+            agents
+                .run_main(task, None, veytron_core::DataClassification::Personal)
+                .await
+        }
+    }
 }
 
 /// Current policy overrides and versions.
