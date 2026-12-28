@@ -19,9 +19,12 @@ pub mod app;
 pub mod audit_checkpoint;
 pub mod automation;
 pub mod automation_store;
+pub mod backup;
+pub mod config;
 pub mod daemon;
 pub mod egress;
 pub mod events;
+pub mod facts;
 pub mod host;
 pub mod ipc;
 pub mod keychain;
@@ -34,6 +37,7 @@ pub mod secret_input;
 pub mod store;
 pub mod surface;
 pub mod terminal;
+pub mod trace;
 pub mod update;
 
 /// Native protocol versions this build speaks (from `veytron-sdk`).

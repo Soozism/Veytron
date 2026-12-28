@@ -103,6 +103,112 @@ enum Command {
         #[command(subcommand)]
         action: UpdateAction,
     },
+    /// Encrypted backup and restore (passphrase prompted, no echo).
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    /// Facts memory with provenance and quarantine.
+    Facts {
+        #[command(subcommand)]
+        action: FactsAction,
+    },
+    /// config.toml registry: show and set registered keys.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Structured rotating trace log.
+    Trace {
+        #[command(subcommand)]
+        action: TraceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupAction {
+    /// Create an encrypted backup file.
+    Create {
+        /// Output file path.
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Verify a backup (decrypt + manifest + hash) without restoring.
+    Verify {
+        /// Backup file path.
+        #[arg(long)]
+        input: std::path::PathBuf,
+    },
+    /// Restore a backup over the data directory (daemon must be stopped).
+    Restore {
+        /// Backup file path.
+        #[arg(long)]
+        input: std::path::PathBuf,
+        /// Explicit confirmation.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FactsAction {
+    /// Record a user-asserted fact (confirmed, shared by default).
+    Add {
+        /// Subject.
+        subject: String,
+        /// Predicate.
+        predicate: String,
+        /// Object.
+        object: String,
+        /// Scope override (shared or agent:<id>).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// List facts in a scope.
+    List {
+        /// Scope to list.
+        #[arg(long, default_value = "shared")]
+        scope: String,
+        /// Status filter.
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Confirm a quarantined fact (optionally promote to shared).
+    Confirm {
+        /// Fact id.
+        id: String,
+        /// Promote to shared scope.
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Reject a fact (kept in history).
+    Reject {
+        /// Fact id.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Show effective config with definitions and warnings.
+    Show,
+    /// Set one registered key (atomic file rewrite).
+    Set {
+        /// Key name.
+        name: String,
+        /// New value.
+        value: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TraceAction {
+    /// Show the last trace records.
+    Tail {
+        /// Maximum records.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -845,12 +951,6 @@ fn print_path_grants_preview(definition: &veytron_runtime::WorkflowDefinition) {
 
 #[tokio::main]
 async fn run() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
     // Clap errors echo the offending argument; a crafted argument
     // with a newline/tab must not forge a fake prompt line inside
     // the parser's own error output, so errors are collapsed to one
@@ -868,6 +968,33 @@ async fn run() -> anyhow::Result<()> {
         }
     };
     let paths = DaemonPaths::new(cli.data_dir.unwrap_or_else(default_data_dir));
+    // Structured rotating trace (JSON lines) plus stderr. Config
+    // caps apply when config.toml loads cleanly; defaults otherwise.
+    {
+        let config = veytron_cli::config::Config::load(&paths.data_dir).ok();
+        let max_mb = config
+            .as_ref()
+            .and_then(|c| c.get("trace_max_file_mb").parse().ok())
+            .unwrap_or(10);
+        let keep = config
+            .as_ref()
+            .and_then(|c| c.get("trace_keep_files").parse().ok())
+            .unwrap_or(7);
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        match veytron_cli::trace::TraceWriter::open(&paths.data_dir, max_mb, keep) {
+            Ok(writer) => {
+                tracing_subscriber::fmt()
+                    .json()
+                    .with_env_filter(filter)
+                    .with_writer(move || writer.clone())
+                    .init();
+            }
+            Err(_) => {
+                tracing_subscriber::fmt().with_env_filter(filter).init();
+            }
+        }
+    }
     match cli.command {
         Command::Daemon { action } => match action {
             DaemonAction::Start => {
@@ -935,6 +1062,105 @@ async fn run() -> anyhow::Result<()> {
         Command::Journal { action } => run_journal(&paths, action)?,
         Command::Events { action } => run_events(&paths, action)?,
         Command::Grant { action } => run_grant(&paths, action)?,
+        Command::Backup { action } => run_backup(&paths, action)?,
+        Command::Facts { action } => run_facts(&paths, action)?,
+        Command::Config { action } => run_config(&paths, action)?,
+        Command::Trace { action } => run_trace(&paths, &action)?,
+    }
+    Ok(())
+}
+
+fn run_backup(paths: &DaemonPaths, action: BackupAction) -> anyhow::Result<()> {
+    let passphrase = veytron_cli::secret_input::read_secret_line("backup passphrase: ")?;
+    match action {
+        BackupAction::Create { output } => {
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let manifest =
+                veytron_cli::backup::create_backup(&store, &output, passphrase.as_str())?;
+            println!("{}", json_pretty(&manifest)?);
+        }
+        BackupAction::Verify { input } => {
+            let manifest = veytron_cli::backup::verify_backup(&input, passphrase.as_str())?;
+            println!("{}", json_pretty(&manifest)?);
+        }
+        BackupAction::Restore { input, confirm } => {
+            if !confirm {
+                anyhow::bail!("restore requires --confirm");
+            }
+            let manifest =
+                veytron_cli::backup::restore_backup(&input, passphrase.as_str(), &paths.data_dir)?;
+            println!("{}", json_pretty(&manifest)?);
+        }
+    }
+    Ok(())
+}
+
+fn run_facts(paths: &DaemonPaths, action: FactsAction) -> anyhow::Result<()> {
+    let mut store = veytron_cli::store::Store::open(&paths.db())?;
+    match action {
+        FactsAction::Add {
+            subject,
+            predicate,
+            object,
+            scope,
+        } => {
+            let fact = store.record_fact(
+                &subject,
+                &predicate,
+                &object,
+                "manual",
+                "user",
+                None,
+                scope.as_deref(),
+                false,
+            )?;
+            println!("{}", json_pretty(&serde_json::to_value(&fact)?)?);
+        }
+        FactsAction::List { scope, status } => {
+            let facts = store.list_facts(&scope, status.as_deref())?;
+            println!("{}", json_pretty(&serde_json::to_value(&facts)?)?);
+        }
+        FactsAction::Confirm { id, shared } => {
+            store.decide_fact(&id, true, shared)?;
+            println!("fact confirmed");
+        }
+        FactsAction::Reject { id } => {
+            store.decide_fact(&id, false, false)?;
+            println!("fact rejected");
+        }
+    }
+    Ok(())
+}
+
+fn run_config(paths: &DaemonPaths, action: ConfigAction) -> anyhow::Result<()> {
+    let mut config = veytron_cli::config::Config::load(&paths.data_dir)?;
+    for warning in &config.warnings {
+        eprintln!("warning: {}", sanitize_multiline(warning));
+    }
+    match action {
+        ConfigAction::Show => println!("{}", json_pretty(&config.to_json())?),
+        ConfigAction::Set { name, value } => {
+            let restart_needed = config.set(&name, &value)?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "set": name,
+                    "value": value,
+                    "restart_needed": restart_needed,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_trace(paths: &DaemonPaths, action: &TraceAction) -> anyhow::Result<()> {
+    match action {
+        TraceAction::Tail { limit } => {
+            for line in veytron_cli::trace::tail_trace(&paths.data_dir, *limit)? {
+                println!("{}", sanitize_multiline(&line));
+            }
+        }
     }
     Ok(())
 }

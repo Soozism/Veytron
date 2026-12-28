@@ -85,6 +85,26 @@ pub enum InternalGrant {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        11,
+        "CREATE TABLE facts (
+            id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL,
+            predicate TEXT NOT NULL,
+            object TEXT NOT NULL,
+            source TEXT NOT NULL,
+            asserted_by TEXT NOT NULL,
+            asserted_by_agent_id TEXT,
+            scope TEXT NOT NULL,
+            asserted_at_unix_ms INTEGER NOT NULL,
+            confidence REAL NOT NULL,
+            status TEXT NOT NULL,
+            evidence_ref TEXT,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX facts_scope_status ON facts(scope, status);",
+    ),
+    (
         10,
         "CREATE TABLE native_tools (
             tool_id TEXT PRIMARY KEY,
@@ -2248,7 +2268,7 @@ mod tests {
         .unwrap();
 
         let mut store = Store::from_connection(conn, None).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 10);
+        assert_eq!(store.schema_version().unwrap(), 11);
         // Pre-existing data survived the migration.
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
@@ -2270,7 +2290,7 @@ mod tests {
         assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
         // Reopening/migrating again is a no-op.
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 10);
+        assert_eq!(store.schema_version().unwrap(), 11);
     }
 
     #[test]
@@ -2413,7 +2433,7 @@ mod tests {
         // Opening migrates through v6 to v7; the legacy rule survives with
         // unknown creation/expiry/scope...
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 10);
+        assert_eq!(store.schema_version().unwrap(), 11);
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
         let rule = &policy.rules()[0];
