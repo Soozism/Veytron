@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::activity::FocusSource as _;
 use crate::store::{Store, StoreError, now_unix_ms};
 
 /// Daemon failures.
@@ -260,6 +261,7 @@ async fn open_scheduler(
 ///
 /// # Errors
 /// [`DaemonError`] on store/io failure or when already running.
+#[allow(clippy::too_many_lines)]
 pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     std::fs::create_dir_all(&paths.data_dir)?;
     // Exclusive ownership BEFORE opening the store or recovering unknown
@@ -334,6 +336,17 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
     let mut last_mono_ms = 0_i64;
     let mut last_tick = std::time::Instant::now();
     let mut last_checkpoint = std::time::Instant::now();
+    // Activity collection (#95): poll the real foreground source
+    // every 5 s; titles only under explicit config opt-in. A
+    // degraded source records nothing and says so once in the log.
+    let include_titles = crate::config::Config::load(&paths.data_dir)
+        .is_ok_and(|config| config.get("activity_window_titles") == "true");
+    let mut activity_tracker = crate::activity::SessionTracker::new(include_titles);
+    let mut activity_source = crate::activity::default_focus_source();
+    let mut last_activity_poll = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut activity_degraded_logged = false;
     loop {
         tokio::select! {
             () = tokio::time::sleep(Duration::from_millis(200)) => {
@@ -343,6 +356,31 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
                 if last_checkpoint.elapsed() >= Duration::from_secs(60) {
                     periodic_checkpoint(&store);
                     last_checkpoint = std::time::Instant::now();
+                }
+                if last_activity_poll.elapsed() >= Duration::from_secs(5) {
+                    last_activity_poll = std::time::Instant::now();
+                    let observation = activity_source.current_focus();
+                    if let Some(app) = observation.app {
+                            if let Some(ended) = activity_tracker.observe(
+                                &app,
+                                observation.title.as_deref(),
+                                now_unix_ms(),
+                            ) {
+                                let _ = store.insert_activity_session(&ended);
+                            }
+                    } else {
+                            if !activity_degraded_logged {
+                                tracing::info!(
+                                    source = observation.source_label,
+                                    degraded = observation.degraded.as_deref().unwrap_or(""),
+                                    "activity tracking inactive on this session"
+                                );
+                                activity_degraded_logged = true;
+                            }
+                            if let Some(ended) = activity_tracker.finish(now_unix_ms()) {
+                                let _ = store.insert_activity_session(&ended);
+                            }
+                    }
                 }
                 let wall_ms = now_unix_ms();
                 let mono_ms = i64::try_from(mono_start.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -387,6 +425,10 @@ pub async fn run(paths: &DaemonPaths) -> Result<DaemonStatus, DaemonError> {
         }
     }
 
+    if let Some(ended) = activity_tracker.finish(now_unix_ms()) {
+        let _ = store.insert_activity_session(&ended);
+    }
+    let _ = store.purge_expired_activity_sessions(now_unix_ms());
     ipc_task.abort();
     store.append_audit("daemon.stopped", "daemon", "{}")?;
     let _ = std::fs::remove_file(paths.session_token_file());

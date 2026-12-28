@@ -123,6 +123,23 @@ enum Command {
         #[command(subcommand)]
         action: TraceAction,
     },
+    /// Foreground activity sessions and daily report.
+    Activity {
+        #[command(subcommand)]
+        action: ActivityAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ActivityAction {
+    /// Daily per-app report (day offset: 0 = today UTC).
+    Report {
+        /// Days before today.
+        #[arg(long, default_value_t = 0)]
+        days_ago: i64,
+    },
+    /// Current foreground source reading (real or explicitly degraded).
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1066,6 +1083,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Facts { action } => run_facts(&paths, action)?,
         Command::Config { action } => run_config(&paths, action)?,
         Command::Trace { action } => run_trace(&paths, &action)?,
+        Command::Activity { action } => run_activity(&paths, &action)?,
     }
     Ok(())
 }
@@ -1160,6 +1178,34 @@ fn run_trace(paths: &DaemonPaths, action: &TraceAction) -> anyhow::Result<()> {
             for line in veytron_cli::trace::tail_trace(&paths.data_dir, *limit)? {
                 println!("{}", sanitize_multiline(&line));
             }
+        }
+    }
+    Ok(())
+}
+
+fn run_activity(paths: &DaemonPaths, action: &ActivityAction) -> anyhow::Result<()> {
+    match action {
+        ActivityAction::Status => {
+            use veytron_cli::activity::FocusSource as _;
+            let mut source = veytron_cli::activity::default_focus_source();
+            let observation = source.current_focus();
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({
+                    "source": observation.source_label,
+                    "app": observation.app,
+                    "degraded": observation.degraded,
+                }))?
+            );
+        }
+        ActivityAction::Report { days_ago } => {
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let sessions = store.activity_sessions()?;
+            let now = veytron_cli::store::now_unix_ms();
+            let day_ms = 24 * 60 * 60 * 1000_i64;
+            let day_start = (now / day_ms - *days_ago) * day_ms;
+            let report = veytron_cli::activity::daily_report(&sessions, day_start);
+            println!("{}", json_pretty(&report)?);
         }
     }
     Ok(())
