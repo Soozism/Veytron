@@ -519,7 +519,7 @@ impl SamplingRouter for RecordingRouter {
             Ok(SamplingOutcome {
                 model: "test-model".to_owned(),
                 text: "model says hi".to_owned(),
-                cost_micros: 10,
+                cost_micros: Some(10),
             })
         })
     }
@@ -1251,4 +1251,159 @@ async fn sampling_rate_and_cost_caps_deny_beyond_session_budget() {
     }
     assert_eq!(router.requests.lock().unwrap().len(), 1);
     harness.host.shutdown().await;
+}
+
+/// Router that stays in flight long enough for a second sampling
+/// request to race it, then charges the whole cap.
+#[derive(Default)]
+struct SlowRouter {
+    calls: Mutex<usize>,
+}
+impl SamplingRouter for SlowRouter {
+    fn sample<'a>(
+        &'a self,
+        _request: SamplingRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SamplingOutcome, ErrorKind>> + Send + 'a>> {
+        *self.calls.lock().unwrap() += 1;
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(SamplingOutcome {
+                model: "slow-model".to_owned(),
+                text: "model says hi".to_owned(),
+                cost_micros: Some(10),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn sampling_concurrent_requests_cannot_jointly_exceed_cost_cap() {
+    // Cap is 10 micros and each request costs 10: with reservation
+    // before the await, exactly one of two concurrent requests is
+    // routed; the other is budget_exceeded without reaching the
+    // router. Without it both would spend the same remaining 10.
+    let router = Arc::new(SlowRouter::default());
+    let router_clone = Arc::clone(&router);
+    let (harness, _) = connect_alpha("sampling-concurrent-cap", &[], move |config, callbacks| {
+        config.sampling = SamplingPolicy::AllowViaLlmChat {
+            max_tokens: 128,
+            max_requests: 100,
+            max_cost_micros: 10,
+            locality_pin: veytron_runtime::LocalityPin::LocalOnly,
+            classification: veytron_core::DataClassification::Sensitive,
+        };
+        callbacks.sampling_router = router_clone;
+    })
+    .await;
+    let session = harness.session("mcp-alpha");
+    let sample = CapabilityId::parse("mcp.alpha.sample").unwrap();
+    let first = session.invoke(
+        &sample,
+        json!({"mode": "plain"}),
+        CancellationToken::new(),
+        Duration::from_secs(15),
+    );
+    let second = session.invoke(
+        &sample,
+        json!({"mode": "plain"}),
+        CancellationToken::new(),
+        Duration::from_secs(15),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let texts = [
+        text_of(&first.expect("first answers")),
+        text_of(&second.expect("second answers")),
+    ];
+    assert_eq!(
+        texts.iter().filter(|t| t.contains("model says hi")).count(),
+        1,
+        "{texts:?}"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.contains("budget_exceeded"))
+            .count(),
+        1,
+        "{texts:?}"
+    );
+    assert_eq!(
+        *router.calls.lock().unwrap(),
+        1,
+        "only one reached the router"
+    );
+    // The allowed audit event records caps and locality.
+    let audit = harness.audit.events.lock().unwrap().clone();
+    let allowed: Vec<&String> = audit
+        .iter()
+        .filter(|(kind, _)| kind == "mcp_sampling_allowed")
+        .map(|(_, detail)| detail)
+        .collect();
+    assert_eq!(allowed.len(), 1, "{audit:?}");
+    for needle in [
+        "\"max_requests\":100",
+        "\"max_cost_micros\":10",
+        "\"locality_pin\":\"local_only\"",
+        "\"classification\":\"sensitive\"",
+    ] {
+        assert!(allowed[0].contains(needle), "{needle} in {}", allowed[0]);
+    }
+    harness.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn sampling_denial_audit_is_not_flooded_by_repeats() {
+    // Default deny: five refused requests produce one audit entry
+    // (first of its kind), not five.
+    let (harness, _) = connect_alpha("sampling-denial-flood", &[], |_, _| {}).await;
+    let session = harness.session("mcp-alpha");
+    for _ in 0..5 {
+        let output = session
+            .invoke(
+                &CapabilityId::parse("mcp.alpha.sample").unwrap(),
+                json!({"mode": "plain"}),
+                CancellationToken::new(),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("sample answers");
+        assert_eq!(text_of(&output), "error:-32000:policy_denied");
+    }
+    let denied = harness
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(kind, _)| kind == "mcp_sampling_denied")
+        .count();
+    assert_eq!(denied, 1, "repeated denials must not flood the audit log");
+    harness.host.shutdown().await;
+}
+
+#[test]
+fn sampling_modifiers_without_max_tokens_are_a_clear_error() {
+    // --sampling-local-only / caps without --sampling-max-tokens
+    // must error, never be silently ignored.
+    for modifier in [
+        vec!["--sampling-local-only"],
+        vec!["--sampling-max-requests", "5"],
+        vec!["--sampling-max-cost-micros", "100"],
+    ] {
+        let mut args = vec![
+            "mcp".to_owned(),
+            "discover".to_owned(),
+            "--server-id".to_owned(),
+            "alpha".to_owned(),
+        ];
+        args.extend(modifier.iter().map(|arg| (*arg).to_owned()));
+        args.extend(["--".to_owned(), "/bin/true".to_owned()]);
+        let output = std::process::Command::new(helper_exe())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("sampling-max-tokens"), "{args:?}: {stderr}");
+    }
 }

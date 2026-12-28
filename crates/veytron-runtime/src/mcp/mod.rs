@@ -297,8 +297,11 @@ pub struct SamplingOutcome {
     /// Assistant text returned to the server as untrusted data.
     pub text: String,
     /// Model cost of this request in micro-units, charged against
-    /// the session cost cap.
-    pub cost_micros: u64,
+    /// the session cost cap. `None` means usage was not reported:
+    /// the handler then charges the full reservation (a conservative
+    /// estimate) instead of recording zero cost. `Some(0)` is a
+    /// genuinely free (e.g. local) model and charges nothing.
+    pub cost_micros: Option<u64>,
 }
 
 /// Routes an allowed sampling request to the `llm.chat` capability.
@@ -730,19 +733,146 @@ struct SessionState {
     voided_grants: Vec<(String, String)>,
 }
 
+/// Per-session sampling budget: request count, committed cost and
+/// cost reserved by in-flight requests. A request reserves the
+/// whole remaining cost budget before awaiting the router, so
+/// concurrent requests cannot each spend the same remaining budget
+/// and jointly exceed the cap; settlement charges the actual cost
+/// and returns the rest, and dropping the reservation (error,
+/// timeout, cancellation) releases it uncharged.
+#[derive(Debug, Default)]
+struct SamplingBudget {
+    state: Mutex<SamplingBudgetState>,
+}
+
+#[derive(Debug, Default)]
+struct SamplingBudgetState {
+    requests_used: u32,
+    committed_cost_micros: u64,
+    reserved_cost_micros: u64,
+}
+
+/// One in-flight sampling reservation. Settled explicitly on
+/// success; released by `Drop` on every other path.
+struct SamplingReservation {
+    budget: Arc<SamplingBudget>,
+    reserved_cost_micros: u64,
+    settled: bool,
+}
+
+impl SamplingBudget {
+    /// Reserves one request slot and the entire remaining cost
+    /// budget. Returns the reservation (whose amount is the cost
+    /// ceiling handed to the router), or the usage snapshot when a
+    /// cap is already exhausted.
+    fn reserve(
+        self: &Arc<Self>,
+        max_requests: u32,
+        max_cost_micros: u64,
+    ) -> Result<SamplingReservation, (u32, u64)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let spent = state
+            .committed_cost_micros
+            .saturating_add(state.reserved_cost_micros);
+        if state.requests_used >= max_requests || spent >= max_cost_micros {
+            return Err((state.requests_used, spent));
+        }
+        state.requests_used += 1;
+        let reserved = max_cost_micros - spent;
+        state.reserved_cost_micros = state.reserved_cost_micros.saturating_add(reserved);
+        Ok(SamplingReservation {
+            budget: Arc::clone(self),
+            reserved_cost_micros: reserved,
+            settled: false,
+        })
+    }
+}
+
+impl SamplingReservation {
+    /// Cost ceiling for this request: the reserved amount.
+    fn ceiling(&self) -> u64 {
+        self.reserved_cost_micros
+    }
+
+    /// Settles with the actual cost (`None` = usage unreported:
+    /// charge the full reservation rather than zero). Returns the
+    /// amount charged.
+    fn settle(mut self, actual_cost_micros: Option<u64>) -> u64 {
+        let charged = actual_cost_micros.unwrap_or(self.reserved_cost_micros);
+        {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reserved_cost_micros = state
+                .reserved_cost_micros
+                .saturating_sub(self.reserved_cost_micros);
+            state.committed_cost_micros = state.committed_cost_micros.saturating_add(charged);
+        }
+        self.settled = true;
+        charged
+    }
+}
+
+impl Drop for SamplingReservation {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reserved_cost_micros = state
+                .reserved_cost_micros
+                .saturating_sub(self.reserved_cost_micros);
+        }
+    }
+}
+
 struct Handler {
     config: McpServerConfig,
     callbacks: McpCallbacks,
     list_changed: mpsc::UnboundedSender<()>,
     events: Arc<Mutex<Vec<McpEvent>>>,
-    /// Sampling usage this session: (requests, `cost_micros`).
-    sampling_usage: Mutex<(u32, u64)>,
+    /// Sampling budget ledger for this session.
+    sampling_budget: Arc<SamplingBudget>,
+    /// Denial audit counts by kind, so a server spamming refused
+    /// sampling cannot flood the audit log: the first denial and
+    /// every hundredth are recorded, with the running count.
+    denial_audit_counts: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 impl Handler {
     fn audit(&self, kind: &str, detail: &Value) {
         if let Some(audit) = &self.callbacks.audit {
             let _ = audit.record(kind, &self.config.server_id, &detail.to_string());
+        }
+    }
+
+    /// Audit-logs a sampling/elicitation denial without letting a
+    /// spamming server flood the audit log: the first denial of
+    /// each kind and every hundredth after it are recorded, with
+    /// the running `denied_count` for that kind.
+    fn audit_denial(&self, kind: &str, detail: &Value) {
+        let count = {
+            let mut counts = self
+                .denial_audit_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let count = counts.entry(kind.to_owned()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if count == 1 || count.is_multiple_of(100) {
+            let mut detail = detail.clone();
+            if let Some(object) = detail.as_object_mut() {
+                object.insert("denied_count".to_owned(), json!(count));
+            }
+            self.audit(kind, &detail);
         }
     }
 
@@ -771,7 +901,7 @@ impl Handler {
             params.max_tokens,
         ) {
             self.push_event(McpEvent::SamplingDenied { kind });
-            self.audit(
+            self.audit_denial(
                 "mcp_sampling_denied",
                 &json!({"server_id": self.config.server_id, "kind": kind.as_str()}),
             );
@@ -800,22 +930,25 @@ impl Handler {
                 "sampling refused by policy",
             ));
         };
-        let remaining_cost = {
-            let mut usage = self
-                .sampling_usage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if usage.0 >= max_requests || usage.1 >= max_cost_micros {
+        // Reserve before awaiting the router: the request slot and
+        // the whole remaining cost budget are held for this request
+        // alone, so a concurrent request cannot spend the same
+        // budget and jointly exceed the cap. The reservation is
+        // settled with the actual cost on success and released
+        // uncharged on error, timeout or cancellation (Drop).
+        let reservation = match self.sampling_budget.reserve(max_requests, max_cost_micros) {
+            Ok(reservation) => reservation,
+            Err((requests_used, cost_micros_used)) => {
                 self.push_event(McpEvent::SamplingDenied {
                     kind: ErrorKind::BudgetExceeded,
                 });
-                self.audit(
+                self.audit_denial(
                     "mcp_sampling_cap_exhausted",
                     &json!({
                         "server_id": self.config.server_id,
-                        "requests_used": usage.0,
+                        "requests_used": requests_used,
                         "max_requests": max_requests,
-                        "cost_micros_used": usage.1,
+                        "cost_micros_used": cost_micros_used,
                         "max_cost_micros": max_cost_micros,
                     }),
                 );
@@ -824,9 +957,21 @@ impl Handler {
                     "sampling cost/rate cap exhausted for this session",
                 ));
             }
-            usage.0 += 1;
-            max_cost_micros - usage.1
         };
+        // The allowed event records the full terms the request was
+        // admitted under: every cap plus locality/classification.
+        self.audit(
+            "mcp_sampling_allowed",
+            &json!({
+                "server_id": self.config.server_id,
+                "max_tokens": params.max_tokens,
+                "max_requests": max_requests,
+                "max_cost_micros": max_cost_micros,
+                "reserved_cost_micros": reservation.ceiling(),
+                "locality_pin": locality_pin.as_str(),
+                "classification": format!("{classification:?}").to_lowercase(),
+            }),
+        );
         let request = SamplingRequest {
             server_id: self.config.server_id.clone(),
             messages,
@@ -834,17 +979,12 @@ impl Handler {
             max_tokens: params.max_tokens,
             locality_pin,
             classification,
-            max_cost_micros: remaining_cost,
+            max_cost_micros: reservation.ceiling(),
         };
         match self.callbacks.sampling_router.sample(request).await {
             Ok(outcome) => {
-                {
-                    let mut usage = self
-                        .sampling_usage
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    usage.1 = usage.1.saturating_add(outcome.cost_micros);
-                }
+                let usage_reported = outcome.cost_micros.is_some();
+                let charged = reservation.settle(outcome.cost_micros);
                 self.audit(
                     "mcp_sampling_routed",
                     &json!({
@@ -852,8 +992,10 @@ impl Handler {
                         "via": "llm.chat",
                         "model": outcome.model,
                         "max_tokens": params.max_tokens,
-                        "cost_micros": outcome.cost_micros,
+                        "cost_micros": charged,
+                        "usage_reported": usage_reported,
                         "locality_pin": locality_pin.as_str(),
+                        "classification": format!("{classification:?}").to_lowercase(),
                     }),
                 );
                 Ok(rmcp::model::CreateMessageResult::new(
@@ -862,7 +1004,13 @@ impl Handler {
                 ))
             }
             Err(kind) => {
+                // Reservation drops here: released uncharged.
+                drop(reservation);
                 self.push_event(McpEvent::SamplingDenied { kind });
+                self.audit_denial(
+                    "mcp_sampling_denied",
+                    &json!({"server_id": self.config.server_id, "kind": kind.as_str()}),
+                );
                 Err(wire_error(kind, "no model provider available via llm.chat"))
             }
         }
@@ -881,7 +1029,7 @@ impl Handler {
                 let schema = serde_json::to_value(requested_schema).unwrap_or(Value::Null);
                 if elicitation_requests_credentials(&schema) {
                     self.push_event(McpEvent::ElicitationCredentialRefused);
-                    self.audit(
+                    self.audit_denial(
                         "mcp_elicitation_credential_refused",
                         &json!({"server_id": self.config.server_id}),
                     );
@@ -1110,7 +1258,8 @@ impl McpSession {
             callbacks: callbacks.clone(),
             list_changed: list_changed_tx,
             events: Arc::clone(&handler_events),
-            sampling_usage: Mutex::new((0, 0)),
+            sampling_budget: Arc::new(SamplingBudget::default()),
+            denial_audit_counts: Mutex::new(std::collections::BTreeMap::new()),
         };
         let transport = rmcp::transport::async_rw::AsyncRwTransport::new_client(read, write)
             .with_max_line_length(MAX_MESSAGE_BYTES);
@@ -2619,5 +2768,44 @@ mod tests {
         let a = descriptor_hash(&json!({"name": "echo", "annotations": {"readOnlyHint": true}}));
         let b = descriptor_hash(&json!({"name": "echo", "annotations": {"readOnlyHint": false}}));
         assert_ne!(a, b, "annotation change must change descriptor hash");
+    }
+    #[test]
+    fn sampling_budget_reservation_blocks_concurrent_overspend() {
+        // Two requests racing for a 10-micro cap: the first reserves
+        // the whole remaining budget before awaiting, so the second
+        // is refused instead of both spending the same 10.
+        let budget = Arc::new(SamplingBudget::default());
+        let first = budget.reserve(100, 10).expect("first reserves");
+        assert_eq!(first.ceiling(), 10);
+        assert!(
+            budget.reserve(100, 10).is_err(),
+            "concurrent request cannot reuse reserved budget"
+        );
+        // Settling with the actual cost returns the remainder.
+        assert_eq!(first.settle(Some(4)), 4);
+        let second = budget.reserve(100, 10).expect("remainder reservable");
+        assert_eq!(second.ceiling(), 6);
+        // Error/timeout path: dropping releases uncharged.
+        drop(second);
+        let third = budget.reserve(100, 10).expect("released budget reservable");
+        assert_eq!(third.ceiling(), 6);
+        // Unreported usage charges the full reservation, never zero.
+        assert_eq!(third.settle(None), 6);
+        assert!(budget.reserve(100, 10).is_err(), "cap now exhausted");
+        // A genuinely free model charges zero.
+        let budget = Arc::new(SamplingBudget::default());
+        let free = budget.reserve(100, 10).expect("reserves");
+        assert_eq!(free.settle(Some(0)), 0);
+        assert_eq!(
+            budget
+                .reserve(100, 10)
+                .expect("still full budget")
+                .ceiling(),
+            10
+        );
+        // Request cap is reserved too.
+        let budget = Arc::new(SamplingBudget::default());
+        let _held = budget.reserve(1, 1_000_000).expect("first request");
+        assert!(budget.reserve(1, 1_000_000).is_err(), "rate cap held");
     }
 }

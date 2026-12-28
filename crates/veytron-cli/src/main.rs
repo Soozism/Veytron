@@ -395,13 +395,16 @@ enum McpAction {
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
         /// Sampling content is sensitive: local models only.
-        #[arg(long)]
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
         sampling_local_only: bool,
         /// Sampling request cap for this session (default 20).
-        #[arg(long)]
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
         sampling_max_requests: Option<u32>,
         /// Sampling cost cap in micro-units (default 1000000).
-        #[arg(long)]
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
         sampling_max_cost_micros: Option<u64>,
         /// Server command after `--`.
         #[arg(last = true, required = true)]
@@ -428,13 +431,16 @@ enum McpAction {
         #[arg(long)]
         sampling_max_tokens: Option<u32>,
         /// Sampling content is sensitive: local models only.
-        #[arg(long)]
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
         sampling_local_only: bool,
         /// Sampling request cap for this session (default 20).
-        #[arg(long)]
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
         sampling_max_requests: Option<u32>,
         /// Sampling cost cap in micro-units (default 1000000).
-        #[arg(long)]
+        /// Requires --sampling-max-tokens.
+        #[arg(long, requires = "sampling_max_tokens")]
         sampling_max_cost_micros: Option<u64>,
         /// Server command after `--`.
         #[arg(last = true, required = true)]

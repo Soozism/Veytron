@@ -79,5 +79,5 @@ pub use model::{
     ChatMessage, ChatRequest, ChatResponse, InMemorySecretStore, LatencyClass, Locality,
     ModelError, ModelProviderConfig, ModelProviderKind, ModelTrait, ModelUsageRecord,
     RoutingCandidate, RoutingDecision, SecretStore, SecretValue, TokenUsage, ToolCall, ToolSpec,
-    estimate_input_tokens, is_loopback_host, route_chat, url_host,
+    estimate_input_tokens, estimate_text_tokens, is_loopback_host, route_chat, url_host,
 };

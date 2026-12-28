@@ -604,6 +604,21 @@ pub async fn mcp_run(
     sampling_max_requests: Option<u32>,
     sampling_max_cost_micros: Option<u64>,
 ) -> Result<Value, AppError> {
+    // Sampling modifiers without the allowance itself must not be
+    // silently ignored: the user believes a cap/locality applies
+    // while sampling is in fact denied (or, worse, would later be
+    // allowed without them).
+    if sampling_max_tokens.is_none()
+        && (sampling_local_only
+            || sampling_max_requests.is_some()
+            || sampling_max_cost_micros.is_some())
+    {
+        return Err(AppError::InvalidInput(
+            "--sampling-local-only/--sampling-max-requests/--sampling-max-cost-micros \
+             require --sampling-max-tokens"
+                .to_owned(),
+        ));
+    }
     let (store, registry, policy) = open_app(db_path)?;
     let agents = agent_service(&store);
     let registry = Arc::new(Mutex::new(registry));
@@ -641,10 +656,34 @@ pub async fn mcp_run(
                 principal: veytron_core::PrincipalKind::Tool,
                 decision: veytron_runtime::Decision::Allow,
             });
+            let (max_requests, max_cost_micros, locality_pin, classification) =
+                match config.sampling {
+                    veytron_runtime::mcp::SamplingPolicy::AllowViaLlmChat {
+                        max_requests,
+                        max_cost_micros,
+                        locality_pin,
+                        classification,
+                        ..
+                    } => (
+                        max_requests,
+                        max_cost_micros,
+                        locality_pin.as_str(),
+                        format!("{classification:?}").to_lowercase(),
+                    ),
+                    veytron_runtime::mcp::SamplingPolicy::Deny => (0, 0, "any", String::new()),
+                };
             let _ = guard.append_audit(
                 "mcp_sampling_allowed",
                 server_id,
-                &serde_json::json!({"server_id": server_id, "max_tokens": max_tokens}).to_string(),
+                &serde_json::json!({
+                    "server_id": server_id,
+                    "max_tokens": max_tokens,
+                    "max_requests": max_requests,
+                    "max_cost_micros": max_cost_micros,
+                    "locality_pin": locality_pin,
+                    "classification": classification,
+                })
+                .to_string(),
             );
         }
     }
