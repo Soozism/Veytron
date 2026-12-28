@@ -642,17 +642,8 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Doctor => {
             let helper_exe = std::env::current_exe()?;
-            let probe_dir = paths.data_dir.join("sandbox-probe");
-            std::fs::create_dir_all(&probe_dir)?;
-            let report = veytron_cli::host::sandbox_report(&helper_exe, &probe_dir);
-            println!(
-                "{}",
-                json_pretty(&serde_json::json!({
-                    "os": std::env::consts::OS,
-                    "arch": std::env::consts::ARCH,
-                    "sandbox": report,
-                }))?
-            );
+            let report = daemon::doctor_report(&paths, &helper_exe);
+            println!("{}", json_pretty(&report)?);
         }
         Command::Status => {
             let status = daemon::status(&paths)?;
@@ -900,7 +891,7 @@ fn automation(paths: &DaemonPaths) -> anyhow::Result<veytron_cli::automation::Au
 }
 
 async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Result<()> {
-    let automation = automation(paths)?;
+    let mut automation = automation(paths)?;
     let now = veytron_cli::store::now_unix_ms();
     match action {
         ScheduleAction::Create { file, confirm } => {
@@ -948,7 +939,7 @@ async fn run_schedule(paths: &DaemonPaths, action: ScheduleAction) -> anyhow::Re
 
 #[allow(clippy::too_many_lines)] // one arm per CLI action
 async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Result<()> {
-    let automation = automation(paths)?;
+    let mut automation = automation(paths)?;
     match action {
         WorkflowAction::Register { file, confirm } => {
             let definition: veytron_runtime::WorkflowDefinition =
