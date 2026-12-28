@@ -27,7 +27,8 @@ pub struct OccurrenceRecord {
     /// Scheduled instant, unix milliseconds.
     pub scheduled_at_ms: i64,
     /// `fired` | `completed` | `failed` | `skipped` | `overlap_skipped` |
-    /// `queued` | `agent_unavailable` | `queued_agent` | `expired`.
+    /// `queued` | `agent_unavailable` | `queued_agent` (non-terminal:
+    /// waiting in the main-agent queue, not executed) | `expired`.
     pub status: String,
     /// True when this was a catch-up for a missed occurrence.
     pub missed: bool,
@@ -56,7 +57,9 @@ pub struct AgentQueueRecord {
     pub budget_json: String,
     /// Explicit fallback agent, when the user named one.
     pub fallback_agent_id: Option<String>,
-    /// queued | expired | delivered.
+    /// queued | claimed | completed | failed | expired. Only
+    /// `completed` means the request actually executed; `claimed` is
+    /// the atomic exactly-once gate between `queued` and execution.
     pub status: String,
     /// Expiry instant, unix milliseconds.
     pub expires_at_ms: i64,
@@ -384,33 +387,193 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Expires queued agent requests past their TTL; returns the expired
-    /// occurrence ids so each gets an explicit journal record.
+    /// One queued main-agent request by occurrence, when it exists.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn agent_queue_record(
+        &self,
+        occurrence_id: &str,
+    ) -> Result<Option<AgentQueueRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT occurrence_id, schedule_id, task, budget_json, fallback_agent_id,
+                        status, expires_at_ms
+                 FROM agent_queue WHERE occurrence_id = ?1",
+                params![occurrence_id],
+                |row| {
+                    Ok(AgentQueueRecord {
+                        occurrence_id: row.get(0)?,
+                        schedule_id: row.get(1)?,
+                        task: row.get(2)?,
+                        budget_json: row.get(3)?,
+                        fallback_agent_id: row.get(4)?,
+                        status: row.get(5)?,
+                        expires_at_ms: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Queued main-agent requests still inside their TTL at `now_ms`,
+    /// oldest first — the drain candidates for one scheduler tick.
+    /// Past-TTL rows are excluded here and closed by
+    /// [`Self::expire_agent_queue`] instead of executing late.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn queued_agent_requests(&self, now_ms: i64) -> Result<Vec<AgentQueueRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT occurrence_id, schedule_id, task, budget_json, fallback_agent_id,
+                    status, expires_at_ms
+             FROM agent_queue
+             WHERE status = 'queued' AND expires_at_ms > ?1
+             ORDER BY created_at_ms, occurrence_id",
+        )?;
+        let rows = stmt.query_map(params![now_ms], |row| {
+            Ok(AgentQueueRecord {
+                occurrence_id: row.get(0)?,
+                schedule_id: row.get(1)?,
+                task: row.get(2)?,
+                budget_json: row.get(3)?,
+                fallback_agent_id: row.get(4)?,
+                status: row.get(5)?,
+                expires_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    /// Atomically claims one queued main-agent request for execution:
+    /// `queued -> claimed` only while still inside its TTL, with the
+    /// occurrence reopened as `fired` (unfinished) in the same
+    /// transaction. Returns `false` when another tick already claimed
+    /// or expired the request — the caller must not execute it. This
+    /// is the exactly-once gate for queue draining: concurrent ticks
+    /// (or a tick racing expiry) can never both win.
     ///
     /// # Errors
     /// [`StoreError`] on write failure.
-    pub fn expire_agent_queue(&self, now_ms: i64) -> Result<Vec<String>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT occurrence_id FROM agent_queue
-             WHERE status = 'queued' AND expires_at_ms <= ?1",
+    pub fn claim_agent_request(
+        &mut self,
+        occurrence_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE agent_queue SET status = 'claimed'
+             WHERE occurrence_id = ?1 AND status = 'queued' AND expires_at_ms > ?2",
+            params![occurrence_id, now_ms],
         )?;
-        let rows = stmt.query_map(params![now_ms], |row| row.get::<_, String>(0))?;
-        let mut expired = Vec::new();
-        for row in rows {
-            expired.push(row?);
+        if changed == 0 {
+            return Ok(false);
         }
-        drop(stmt);
-        for occurrence_id in &expired {
-            self.conn.execute(
-                "UPDATE agent_queue SET status = 'expired' WHERE occurrence_id = ?1",
-                params![occurrence_id],
+        tx.execute(
+            "UPDATE schedule_occurrences
+             SET status = 'fired', detail = NULL, finished_at_ms = NULL
+             WHERE occurrence_id = ?1 AND status = 'queued_agent'",
+            params![occurrence_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Closes a claimed main-agent request with its real outcome:
+    /// `claimed -> completed|failed` on the queue row and the matching
+    /// terminal status/detail/finish on the occurrence, in one
+    /// transaction. Returns `false` when the request was not claimed
+    /// (already closed), so a late or duplicate finish can never
+    /// overwrite a recorded outcome.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn finish_agent_request(
+        &mut self,
+        occurrence_id: &str,
+        queue_status: &str,
+        occurrence_status: &str,
+        detail: Option<&str>,
+        finished_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE agent_queue SET status = ?2
+             WHERE occurrence_id = ?1 AND status = 'claimed'",
+            params![occurrence_id, queue_status],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE schedule_occurrences
+             SET status = ?2, detail = ?3, finished_at_ms = ?4
+             WHERE occurrence_id = ?1",
+            params![occurrence_id, occurrence_status, detail, finished_at_ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Expires queued agent requests past their TTL; returns the expired
+    /// occurrence ids so each gets an explicit journal record. The
+    /// transition is guarded on `status = 'queued'`, so a request a
+    /// concurrent tick just claimed for execution is never expired
+    /// underneath it, and only requests this call actually expired are
+    /// returned. The occurrence closes as `expired` with the reason —
+    /// an unexecuted request never looks completed.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn expire_agent_queue(&mut self, now_ms: i64) -> Result<Vec<String>, StoreError> {
+        let candidates: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT occurrence_id FROM agent_queue
+                 WHERE status = 'queued' AND expires_at_ms <= ?1
+                 ORDER BY expires_at_ms, occurrence_id",
             )?;
-            self.update_occurrence(
-                occurrence_id,
-                "expired",
-                Some("agent_unavailable: queue TTL expired"),
-                Some(now_ms),
+            let rows = stmt.query_map(params![now_ms], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        let mut expired = Vec::new();
+        for occurrence_id in candidates {
+            let tx = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE agent_queue SET status = 'expired'
+                 WHERE occurrence_id = ?1 AND status = 'queued' AND expires_at_ms <= ?2",
+                params![occurrence_id, now_ms],
             )?;
+            if changed == 0 {
+                continue;
+            }
+            tx.execute(
+                "UPDATE schedule_occurrences
+                 SET status = 'expired', detail = ?2, finished_at_ms = ?3
+                 WHERE occurrence_id = ?1 AND status = 'queued_agent'",
+                params![
+                    occurrence_id,
+                    "agent_unavailable: main agent did not become available \
+                     before the queue TTL expired; request was not executed",
+                    now_ms,
+                ],
+            )?;
+            tx.commit()?;
+            expired.push(occurrence_id);
         }
         Ok(expired)
     }
