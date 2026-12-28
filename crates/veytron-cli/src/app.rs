@@ -209,6 +209,44 @@ impl ProviderHandler for RuntimeHandler {
                     .map_err(ProviderError::from)
             });
         }
+        if let Some(tool_id) = offer
+            .provider_id
+            .as_str()
+            .strip_prefix(crate::native_tool::TOOL_PROVIDER_PREFIX)
+        {
+            let tool_id = tool_id.to_owned();
+            let capability_id = offer.descriptor.id.as_str().to_owned();
+            let store = Arc::clone(&self.store);
+            return Box::pin(async move {
+                let (record_store, data_dir) = {
+                    let guard = store
+                        .lock()
+                        .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?;
+                    let data_dir = guard
+                        .path()
+                        .and_then(|path| path.parent().map(Path::to_path_buf))
+                        .ok_or_else(|| ProviderError::kind_only(ErrorKind::Internal))?;
+                    // Snapshot the record under the lock; execution
+                    // itself runs unlocked in the sandbox.
+                    let record = guard
+                        .native_tool(&tool_id)
+                        .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?;
+                    (record, data_dir)
+                };
+                let Some(record) = record_store else {
+                    return Err(ProviderError::kind_only(ErrorKind::ProviderUnavailable));
+                };
+                crate::native_tool::run_tool(&record, &data_dir, &capability_id, input)
+                    .await
+                    .map_err(|error| match error {
+                        AppError::Execution { kind, message } => ProviderError::new(kind, message),
+                        AppError::InvalidInput(message) => {
+                            ProviderError::new(ErrorKind::InvalidInput, message)
+                        }
+                        AppError::Store(_) => ProviderError::kind_only(ErrorKind::Internal),
+                    })
+            });
+        }
         match &self.host {
             Some(host) => ProviderHandler::invoke(&**host, offer, input, context, cancel),
             None => {
@@ -324,10 +362,16 @@ pub(crate) fn open_app(
         .map(|offer| offer.provider_id.as_str().to_owned())
         .collect();
     store.prune_agent_model_offers(&keep)?;
+    let tool_offers: Vec<ProviderOffer> = store
+        .native_tools()?
+        .iter()
+        .flat_map(crate::native_tool::tool_offers)
+        .collect();
     for offer in builtin_offers()
         .into_iter()
         .chain(crate::providers::local_offers())
         .chain(agent_model_offers)
+        .chain(tool_offers)
     {
         let present = snapshot
             .offers_for(&offer.descriptor.id)

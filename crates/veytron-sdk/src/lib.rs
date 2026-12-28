@@ -10,7 +10,9 @@
 mod framing;
 mod manifest;
 mod protocol;
+mod provider;
 
 pub use framing::{FrameDecoder, FrameError, MAX_FRAME_BYTES, encode_frame};
 pub use manifest::{AgentManifest, BudgetCaps, DelegationRights, ToolManifest};
 pub use protocol::{Envelope, HandshakeError, MessageType, PROTOCOL_VERSIONS, negotiate_version};
+pub use provider::{CapabilityDecl, Provider, ProviderFailure, serve, serve_stdio};

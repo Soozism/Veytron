@@ -85,6 +85,19 @@ pub enum InternalGrant {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        10,
+        "CREATE TABLE native_tools (
+            tool_id TEXT PRIMARY KEY,
+            version TEXT NOT NULL,
+            install_dir TEXT NOT NULL,
+            public_key_hex TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            created_at_unix_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );",
+    ),
+    (
         9,
         "CREATE TABLE mcp_servers (
             server_id TEXT PRIMARY KEY,
@@ -457,6 +470,22 @@ pub struct McpServerRecord {
     pub sampling_max_cost_micros: Option<u64>,
 }
 
+/// One installed native tool package (#82). The public key pinned
+/// at install re-verifies the installed tree on every load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeToolRecord {
+    /// Stable tool id.
+    pub tool_id: String,
+    /// Installed version.
+    pub version: String,
+    /// Read-only install directory.
+    pub install_dir: std::path::PathBuf,
+    /// Pinned Ed25519 public key (hex).
+    pub public_key_hex: String,
+    /// Verified manifest JSON as installed.
+    pub manifest_json: String,
+}
+
 /// The SQLite-backed store. One writer connection; callers serialize
 /// access (writer-actor facade arrives with the executor phase).
 pub struct Store {
@@ -475,6 +504,12 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         Self::from_connection(conn, Some(path.to_path_buf()))
+    }
+
+    /// Database path when file-backed.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Opens an in-memory store (tests).
@@ -1387,6 +1422,117 @@ impl Store {
         Ok(removed > 0)
     }
 
+    /// Registers one installed native tool with its audit record in
+    /// a single transaction.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn register_native_tool_with_audit(
+        &mut self,
+        record: &NativeToolRecord,
+        detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO native_tools(tool_id, version, install_dir, public_key_hex,
+                manifest_json, created_at_unix_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(tool_id) DO UPDATE SET
+                version = excluded.version,
+                install_dir = excluded.install_dir,
+                public_key_hex = excluded.public_key_hex,
+                manifest_json = excluded.manifest_json",
+            params![
+                record.tool_id,
+                record.version,
+                record.install_dir.to_string_lossy(),
+                record.public_key_hex,
+                record.manifest_json,
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        append_audit_tx(&tx, "native_tool_installed", &record.tool_id, detail_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One installed native tool by id.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn native_tool(&self, tool_id: &str) -> Result<Option<NativeToolRecord>, StoreError> {
+        let row = self.conn.query_row(
+            "SELECT version, install_dir, public_key_hex, manifest_json
+             FROM native_tools WHERE tool_id = ?1",
+            params![tool_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        );
+        match row {
+            Ok((version, install_dir, public_key_hex, manifest_json)) => {
+                Ok(Some(NativeToolRecord {
+                    tool_id: tool_id.to_owned(),
+                    version,
+                    install_dir: std::path::PathBuf::from(install_dir),
+                    public_key_hex,
+                    manifest_json,
+                }))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every installed native tool, ordered by id.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn native_tools(&self) -> Result<Vec<NativeToolRecord>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tool_id FROM native_tools ORDER BY tool_id")?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self.native_tool(&id)? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    /// Removes one native tool registration with audit. Returns
+    /// whether one was removed; the caller deletes the install tree.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn remove_native_tool_with_audit(&mut self, tool_id: &str) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM native_tools WHERE tool_id = ?1",
+            params![tool_id],
+        )?;
+        if removed > 0 {
+            append_audit_tx(&tx, "native_tool_removed", tool_id, "{}")?;
+        }
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
     /// Removes one local-provider path grant, bumping the grant
     /// version when a row actually went away. Returns whether a
     /// grant was removed. Tightening needs no re-authentication, so
@@ -2046,7 +2192,7 @@ mod tests {
         .unwrap();
 
         let mut store = Store::from_connection(conn, None).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         // Pre-existing data survived the migration.
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
@@ -2068,7 +2214,7 @@ mod tests {
         assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
         // Reopening/migrating again is a no-op.
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
     }
 
     #[test]
@@ -2211,7 +2357,7 @@ mod tests {
         // Opening migrates through v6 to v7; the legacy rule survives with
         // unknown creation/expiry/scope...
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
         let rule = &policy.rules()[0];

@@ -27,6 +27,7 @@ pub mod ipc;
 pub mod keychain;
 pub mod mcp_host;
 pub mod model_http;
+pub mod native_tool;
 pub mod providers;
 pub mod reauth;
 pub mod secret_input;
