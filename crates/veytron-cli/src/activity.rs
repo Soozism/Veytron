@@ -191,12 +191,219 @@ impl FocusSource for FallbackFocusSource {
     }
 }
 
-/// The focus source for this platform. Currently the explicit fallback
-/// everywhere: no native source is implemented yet, and the label says
-/// so instead of pretending otherwise.
+/// Real per-platform foreground source (#95):
+/// - Windows: `GetForegroundWindow` + process image name.
+/// - macOS: System Events frontmost application via `osascript`.
+/// - Linux X11: `_NET_ACTIVE_WINDOW` via `xprop` (`WM_CLASS` + title).
+/// - Linux Wayland/headless or missing tools: explicitly degraded,
+///   never fabricated.
+#[derive(Debug, Default)]
+pub struct PlatformFocusSource;
+
+impl FocusSource for PlatformFocusSource {
+    fn current_focus(&mut self) -> FocusObservation {
+        platform_focus()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_focus() -> FocusObservation {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return FocusObservation {
+            app: None,
+            title: None,
+            source_label: "linux-wayland",
+            degraded: Some(
+                "Wayland compositors do not expose the foreground app to                  arbitrary clients; activity tracking inactive on this session"
+                    .to_owned(),
+            ),
+        };
+    }
+    if std::env::var_os("DISPLAY").is_none() {
+        return FocusObservation {
+            app: None,
+            title: None,
+            source_label: "linux-headless",
+            degraded: Some(
+                "headless session: no foreground app exists; activity tracking inactive".to_owned(),
+            ),
+        };
+    }
+    let root = run_capture("xprop", &["-root", "_NET_ACTIVE_WINDOW"]);
+    let window = root.as_deref().and_then(|text| {
+        text.split_whitespace()
+            .last()
+            .filter(|id| id.starts_with("0x"))
+            .map(str::to_owned)
+    });
+    let Some(window) = window else {
+        return FocusObservation {
+            app: None,
+            title: None,
+            source_label: "linux-x11",
+            degraded: Some(
+                "xprop unavailable or no active X11 window; activity tracking inactive".to_owned(),
+            ),
+        };
+    };
+    let class = run_capture("xprop", &["-id", &window, "WM_CLASS"]);
+    let app = class
+        .as_deref()
+        .and_then(|text| text.split('"').nth(3).map(str::to_owned));
+    let title = run_capture("xprop", &["-id", &window, "_NET_WM_NAME"]).and_then(|text| {
+        text.split_once("= ")
+            .map(|(_, rest)| rest.trim().trim_matches('"').to_owned())
+    });
+    FocusObservation {
+        degraded: app
+            .is_none()
+            .then(|| "active X11 window has no WM_CLASS; activity tracking inactive".to_owned()),
+        app,
+        title,
+        source_label: "linux-x11",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_focus() -> FocusObservation {
+    let app = run_capture(
+        "osascript",
+        &[
+            "-e",
+            "tell application \"System Events\" to get name of first              application process whose frontmost is true",
+        ],
+    )
+    .map(|text| text.trim().to_owned())
+    .filter(|text| !text.is_empty());
+    FocusObservation {
+        degraded: app.is_none().then(|| {
+            "frontmost application unavailable (osascript/permission);              activity tracking inactive"
+                .to_owned()
+        }),
+        app,
+        title: None,
+        source_label: "macos-system-events",
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // GetForegroundWindow FFI, same class as host_windows
+fn platform_focus() -> FocusObservation {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    // SAFETY: read-only window queries; handles closed below.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return FocusObservation {
+                app: None,
+                title: None,
+                source_label: "windows-foreground",
+                degraded: Some("no foreground window".to_owned()),
+            };
+        }
+        let mut title_buffer = [0_u16; 512];
+        let title_len = GetWindowTextW(window, &mut title_buffer);
+        let title =
+            (title_len > 0).then(|| String::from_utf16_lossy(&title_buffer[..title_len as usize]));
+        let mut pid = 0_u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let mut app = None;
+        if pid != 0
+            && let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+        {
+            let mut path_buffer = [0_u16; 1024];
+            let mut path_len = path_buffer.len() as u32;
+            if QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(path_buffer.as_mut_ptr()),
+                &mut path_len,
+            )
+            .is_ok()
+            {
+                let path = String::from_utf16_lossy(&path_buffer[..path_len as usize]);
+                app = path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .map(|name| name.trim_end_matches(".exe").to_owned());
+            }
+            let _ = CloseHandle(process);
+        }
+        FocusObservation {
+            degraded: app
+                .is_none()
+                .then(|| "foreground process name unavailable".to_owned()),
+            app,
+            title,
+            source_label: "windows-foreground",
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn platform_focus() -> FocusObservation {
+    FallbackFocusSource.current_focus()
+}
+
+fn run_capture(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The focus source for this platform: real where the OS exposes
+/// the foreground app, explicitly degraded where it does not.
 #[must_use]
-pub fn default_focus_source() -> FallbackFocusSource {
-    FallbackFocusSource
+pub fn default_focus_source() -> PlatformFocusSource {
+    PlatformFocusSource
+}
+
+/// Daily activity report over stored sessions: per-app totals for
+/// sessions overlapping `[day_start_ms, day_start_ms + 24h)`.
+#[must_use]
+pub fn daily_report(sessions: &[SessionEnded], day_start_ms: i64) -> serde_json::Value {
+    let day_end_ms = day_start_ms + 24 * 60 * 60 * 1000;
+    let mut per_app: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+    let mut total = 0_i64;
+    let mut count = 0_usize;
+    for session in sessions {
+        let start = session.started_at_ms.max(day_start_ms);
+        let end = session.ended_at_ms.min(day_end_ms);
+        if end > start {
+            *per_app.entry(session.app.as_str()).or_insert(0) += end - start;
+            total += end - start;
+            count += 1;
+        }
+    }
+    let mut apps: Vec<serde_json::Value> = per_app
+        .into_iter()
+        .map(|(app, ms)| {
+            serde_json::json!({
+                "app": app,
+                "duration_ms": ms,
+                "duration_minutes": ms / 60_000,
+            })
+        })
+        .collect();
+    apps.sort_by(|a, b| b["duration_ms"].as_i64().cmp(&a["duration_ms"].as_i64()));
+    serde_json::json!({
+        "day_start_ms": day_start_ms,
+        "total_ms": total,
+        "session_count": count,
+        "apps": apps,
+    })
 }
 
 impl Store {
@@ -306,9 +513,43 @@ mod tests {
 
     #[test]
     fn fallback_source_is_explicitly_degraded() {
-        let mut source = default_focus_source();
+        let mut source = FallbackFocusSource;
         let observation = source.current_focus();
         assert_eq!(observation.app, None);
         assert!(observation.degraded.is_some());
+    }
+
+    #[test]
+    fn platform_source_never_fabricates() {
+        // On this test machine (headless Linux) the source must say
+        // degraded with no app; on a desktop it may report a real
+        // app, but never an app together with a degraded label.
+        let mut source = default_focus_source();
+        let observation = source.current_focus();
+        assert!(observation.app.is_none() || observation.degraded.is_none());
+    }
+
+    #[test]
+    fn daily_report_clips_to_day() {
+        let sessions = vec![
+            SessionEnded {
+                app: "editor".into(),
+                title: None,
+                started_at_ms: 0,
+                ended_at_ms: 3_600_000,
+                duration_ms: 3_600_000,
+            },
+            SessionEnded {
+                app: "browser".into(),
+                title: None,
+                started_at_ms: 3_600_000,
+                ended_at_ms: 5_400_000,
+                duration_ms: 1_800_000,
+            },
+        ];
+        let report = daily_report(&sessions, 0);
+        assert_eq!(report["total_ms"], 5_400_000);
+        assert_eq!(report["apps"][0]["app"], "editor");
+        assert_eq!(report["session_count"], 2);
     }
 }
