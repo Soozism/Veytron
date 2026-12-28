@@ -84,8 +84,13 @@ enum UpdateAction {
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Verify TUF-lite metadata, install side by side, flip the
+    /// Verify TUF-lite metadata against the update public key
+    /// pinned in this binary, install side by side, flip the
     /// pointer and self-test (automatic rollback on failure).
+    /// Requires an interactive terminal, --confirm after reviewing
+    /// the verified metadata, and OS re-authentication (Windows
+    /// Hello or polkit). There is no signer option: the pinned key
+    /// is the only accepted signer.
     Install {
         /// Artifact binary to install.
         #[arg(long)]
@@ -93,19 +98,26 @@ enum UpdateAction {
         /// Update metadata JSON file.
         #[arg(long)]
         metadata: PathBuf,
-        /// Pinned signer identity (repeatable).
-        #[arg(long = "signer")]
-        signers: Vec<String>,
+        /// Confirm installation after reviewing the verified
+        /// metadata printed by a run without --confirm.
+        #[arg(long)]
+        confirm: bool,
         /// Install root (default: <data-dir>/install).
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Flip the pointer back to the previous version.
+    /// Flip the pointer back to the previous version. Requires an
+    /// interactive terminal, --confirm, and OS re-authentication
+    /// (Windows Hello or polkit).
     Rollback {
         /// Accept restoring the pre-migration backup (data written
         /// since a contract migration would be lost).
         #[arg(long)]
         accept_backup_restore: bool,
+        /// Confirm the rollback after reviewing the versions
+        /// printed by a run without --confirm.
+        #[arg(long)]
+        confirm: bool,
         /// Install root (default: <data-dir>/install).
         #[arg(long)]
         root: Option<PathBuf>,
@@ -1177,19 +1189,46 @@ fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> 
         UpdateAction::Install {
             artifact,
             metadata,
-            signers,
+            confirm,
             root,
         } => {
             let metadata: update::UpdateMetadata =
                 serde_json::from_str(&std::fs::read_to_string(metadata)?)?;
-            let pinned: Vec<&str> = signers.iter().map(String::as_str).collect();
+            let root = root_of(root);
             let now_unix = i64::try_from(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs(),
             )?;
-            let report =
-                update::install_update(&root_of(root), artifact, &metadata, &pinned, now_unix)?;
+            // Verify against the pinned key and show the result
+            // before asking for confirmation, so --confirm is given
+            // over authenticated metadata, never over a claim. The
+            // install below re-verifies and then requires OS
+            // re-authentication through the gate.
+            let state = update::read_state(&root)?;
+            for line in update::verify_metadata(&metadata, state.as_ref(), artifact, now_unix)? {
+                println!("{line}");
+            }
+            println!(
+                "update {} (sequence {}, expires {}, floor {}, artifact sha256 {})",
+                metadata.version,
+                metadata.sequence,
+                metadata.expires_at_unix,
+                metadata.floor_version,
+                metadata.artifact_sha256
+            );
+            if !interactive() || !confirm {
+                anyhow::bail!(
+                    "review the verified metadata above, then re-run in an interactive \
+                     terminal with --confirm; OS re-authentication will follow"
+                );
+            }
+            std::fs::create_dir_all(&paths.data_dir)?;
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let reauth =
+                audited_update_reauth(store, &format!("update-install-{}", metadata.version));
+            let gate = update::UpdateGate::new(interactive(), *confirm, &reauth);
+            let report = update::install_update(&root, artifact, &metadata, now_unix, &gate)?;
             for line in &report.log {
                 println!("{line}");
             }
@@ -1197,12 +1236,31 @@ fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> 
         }
         UpdateAction::Rollback {
             accept_backup_restore,
+            confirm,
             root,
         } => {
+            let root = root_of(root);
+            match update::read_state(&root)? {
+                Some(state) => println!(
+                    "rollback {} -> {} (floor {})",
+                    state.current,
+                    state.previous.as_deref().unwrap_or("(no previous version)"),
+                    state.floor_version
+                ),
+                None => println!("no version installed under {}", root.display()),
+            }
+            if !interactive() || !confirm {
+                anyhow::bail!(
+                    "review the versions above, then re-run in an interactive \
+                     terminal with --confirm; OS re-authentication will follow"
+                );
+            }
             std::fs::create_dir_all(&paths.data_dir)?;
             let store = veytron_cli::store::Store::open(&paths.db())?;
             let db_schema = store.schema_version()?;
-            let report = update::rollback(&root_of(root), db_schema, *accept_backup_restore)?;
+            let reauth = audited_update_reauth(store, "update-rollback");
+            let gate = update::UpdateGate::new(interactive(), *confirm, &reauth);
+            let report = update::rollback(&root, db_schema, *accept_backup_restore, &gate)?;
             for line in &report.log {
                 println!("{line}");
             }
@@ -1210,4 +1268,19 @@ fn run_update(paths: &DaemonPaths, action: &UpdateAction) -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+/// Audited OS re-authenticator for update install/rollback: the
+/// platform verifier (Windows Hello or polkit) wrapped so every
+/// attempt and outcome lands in the audit store, refusing the
+/// operation when the audit write fails.
+fn audited_update_reauth(
+    store: veytron_cli::store::Store,
+    correlation_id: &str,
+) -> veytron_cli::reauth::AuditedReauthenticator {
+    veytron_cli::reauth::AuditedReauthenticator::new(
+        std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new()),
+        std::sync::Arc::new(std::sync::Mutex::new(store)),
+        correlation_id,
+    )
 }

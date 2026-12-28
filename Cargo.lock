@@ -1232,6 +1232,7 @@ dependencies = [
  "keyring",
  "landlock",
  "nix",
+ "ring",
  "rlimit",
  "rusqlite",
  "rustls",
