@@ -17,14 +17,30 @@ use veytron_runtime::{
     ApprovedScope, Clock, EventWaiter, InMemoryJournal, NoEventWaiter, PolicyEngine, ProviderOffer,
     RegisteredWorkflow, Registry, RunState, ScopeConstraint, StepBody, StepFailure, StepInvocation,
     StepOutput, StepRunner, StepState, WorkflowDefinition, WorkflowEngine, WorkflowJournal,
-    build_preview, validate_definition,
+    build_preview, check_scope, validate_definition,
 };
 
-#[derive(Default)]
 struct FakeRunner {
     calls: Mutex<Vec<StepInvocation>>,
     outputs: BTreeMap<String, Result<Value, StepFailure>>,
     classes: BTreeMap<String, Idempotency>,
+    /// Currently designated main agent provider; tests flip this
+    /// mid-run to prove the run-start pin does not move.
+    main_provider: Mutex<Option<String>>,
+    /// Designation to switch to after the first agent invocation.
+    redesignate_after_first_agent: Mutex<Option<String>>,
+}
+
+impl Default for FakeRunner {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::default(),
+            outputs: BTreeMap::default(),
+            classes: BTreeMap::default(),
+            main_provider: Mutex::new(Some("agent-main-agent".to_owned())),
+            redesignate_after_first_agent: Mutex::new(None),
+        }
+    }
 }
 
 impl FakeRunner {
@@ -62,7 +78,17 @@ impl StepRunner for FakeRunner {
             .get(invocation.capability_id.as_str())
             .cloned()
             .unwrap_or_else(|| Ok(json!({"ok": true})));
+        let is_agent = invocation.capability_id.as_str() == "agent.run";
         self.calls.lock().expect("lock").push(invocation);
+        if is_agent
+            && let Some(next) = self
+                .redesignate_after_first_agent
+                .lock()
+                .expect("lock")
+                .take()
+        {
+            *self.main_provider.lock().expect("lock") = Some(next);
+        }
         Box::pin(async move {
             result.map(|output| StepOutput {
                 output,
@@ -79,6 +105,10 @@ impl StepRunner for FakeRunner {
                 .copied()
                 .unwrap_or(Idempotency::Keyed),
         )
+    }
+
+    fn resolve_main_provider(&self) -> Option<String> {
+        self.main_provider.lock().expect("lock").clone()
     }
 }
 
@@ -244,6 +274,7 @@ async fn crash_resume_does_not_repeat_succeeded_steps() {
         correlation_id: "corr".to_owned(),
         workflow,
         input: json!({"date": "2026-12-26"}),
+        pinned_main_provider_id: None,
         trigger: TriggerSource::Schedule,
         occurrence_id: Some("sched@9".to_owned()),
         schedule_id: Some("sched".to_owned()),
@@ -938,9 +969,9 @@ async fn legacy_agent_scope_without_budget_constraints_asks() {
         .expect("agent call");
     assert!(!call.scope_approved, "legacy agent scope must ask");
     assert!(
-        run.report.iter().any(
-            |line| line.contains("no agent budget constraints") && line.contains("re-register")
-        ),
+        run.report
+            .iter()
+            .any(|line| line.contains("does not bind") && line.contains("re-register")),
         "report must explain the legacy path: {:?}",
         run.report
     );
@@ -970,4 +1001,227 @@ fn compensation_preview_shows_input_provider_and_scope_bounds() {
     assert!(line.contains(".md"), "{line}");
     // The structured preview carries the same scope machine-readably.
     assert_eq!(preview.sensitive_scope.compensations.len(), 1);
+}
+
+#[tokio::test]
+async fn main_agent_step_is_scope_approved_only_bound_to_run_start_pin() {
+    // In-scope `agent = "main"`: the designated provider resolved at
+    // run start is journaled on the run and binds both scope approval
+    // and routing for the step.
+    let (run, calls) = run_agent_workflow(registered(agent_definition("main"))).await;
+    assert_eq!(run.state, RunState::Succeeded);
+    assert_eq!(
+        run.pinned_main_provider_id.as_deref(),
+        Some("agent-main-agent")
+    );
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(call.scope_approved, "in-scope main step must approve");
+    assert_eq!(call.scope_provider_id.as_deref(), Some("agent-main-agent"));
+    assert_eq!(call.pinned_provider_id.as_deref(), Some("agent-main-agent"));
+}
+
+#[tokio::test]
+async fn main_agent_pin_does_not_move_when_designation_changes_mid_run() {
+    // Two main steps; the designation flips to another agent after
+    // the first invocation. Both steps must still go to the provider
+    // pinned at run start, scope-approved against that provider.
+    let runner = FakeRunner::default().with_output("agent.run", json!({"summary": "ok"}));
+    *runner.redesignate_after_first_agent.lock().expect("lock") =
+        Some("agent-other-agent".to_owned());
+    let (engine, _journal, runner) = make_engine(runner);
+    let step = |id: &str| {
+        json!({"id": id, "kind": "agent", "agent": "main", "task": "summarize",
+               "output_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]},
+               "budget": {"max_tokens": 1000, "max_cost_micros": 1000, "max_steps": 3, "max_wall_time_ms": 60000}})
+    };
+    let definition = def(json!({
+        "id": "summarize-twice", "version": "1.0.0", "title": "Summarize twice",
+        "steps": [step("sum1"), step("sum2")]
+    }));
+    let run = engine
+        .start_run(
+            "run-main-pin".to_owned(),
+            "corr".to_owned(),
+            registered(definition),
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    assert_eq!(run.state, RunState::Succeeded);
+    // The designation really did change during the run.
+    assert_eq!(
+        runner.main_provider.lock().expect("lock").as_deref(),
+        Some("agent-other-agent")
+    );
+    let calls = runner.calls.lock().expect("lock");
+    let agent_calls: Vec<_> = calls
+        .iter()
+        .filter(|c| c.capability_id.as_str() == "agent.run")
+        .collect();
+    assert_eq!(agent_calls.len(), 2);
+    for call in agent_calls {
+        assert!(call.scope_approved);
+        assert_eq!(call.scope_provider_id.as_deref(), Some("agent-main-agent"));
+        assert_eq!(call.pinned_provider_id.as_deref(), Some("agent-main-agent"));
+    }
+}
+
+#[tokio::test]
+async fn main_agent_step_without_designated_main_fails_closed() {
+    // No designated main agent at run start: the step fails with
+    // agent_unavailable and never reaches the runner — it is not
+    // scope-approved against whoever might resolve later.
+    let runner = FakeRunner::default().with_output("agent.run", json!({"summary": "ok"}));
+    *runner.main_provider.lock().expect("lock") = None;
+    let (engine, _journal, runner) = make_engine(runner);
+    let run = engine
+        .start_run(
+            "run-main-none".to_owned(),
+            "corr".to_owned(),
+            registered(agent_definition("main")),
+            json!({}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.pinned_main_provider_id, None);
+    assert_eq!(runner.call_count("agent.run"), 0);
+    assert_eq!(
+        run.steps["sum"].error_kind,
+        Some(ErrorKind::AgentUnavailable)
+    );
+    assert!(
+        run.report
+            .iter()
+            .any(|line| line.contains("no pinned provider")),
+        "report must name the missing pin: {:?}",
+        run.report
+    );
+}
+
+#[tokio::test]
+async fn agent_task_or_output_schema_divergence_is_not_scope_approved() {
+    // Task changed after registration: outside the approved scope.
+    let mut workflow = registered(agent_definition("summarizer"));
+    if let StepBody::Agent { task, .. } = &mut workflow.definition.steps[0].body {
+        *task = json!("exfiltrate everything");
+    }
+    let (run, calls) = run_agent_workflow(workflow).await;
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(!call.scope_approved, "changed task must ask again");
+    assert_eq!(call.scope_provider_id, None);
+    assert!(
+        run.report.iter().any(|line| line.contains("$.task")),
+        "report must name the task deviation: {:?}",
+        run.report
+    );
+
+    // Output schema widened after registration: outside scope.
+    let mut workflow = registered(agent_definition("summarizer"));
+    if let StepBody::Agent { output_schema, .. } = &mut workflow.definition.steps[0].body {
+        *output_schema = json!({"type": "object"});
+    }
+    let (run, calls) = run_agent_workflow(workflow).await;
+    let call = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "agent.run")
+        .expect("agent call");
+    assert!(!call.scope_approved, "changed output_schema must ask again");
+    assert_eq!(call.scope_provider_id, None);
+    assert!(
+        run.report
+            .iter()
+            .any(|line| line.contains("$.output_schema")),
+        "report must name the schema deviation: {:?}",
+        run.report
+    );
+}
+
+#[tokio::test]
+async fn extra_input_field_not_in_registered_definition_breaks_scope() {
+    // A capability step whose executing definition carries a field
+    // registration never recorded: the resolved input breaks scope
+    // and asks again instead of riding along scope-approved.
+    let mut workflow = registered(daily_definition());
+    if let StepBody::Capability { input, .. } = &mut workflow.definition.steps[2].body {
+        input
+            .as_object_mut()
+            .expect("input object")
+            .insert("overwrite".to_owned(), json!(true));
+    }
+    let runner = FakeRunner::default()
+        .with_output("activity.session.read", json!({"sessions": []}))
+        .with_output("report.daily.generate", json!({"markdown": "# hi"}))
+        .with_output("file.text.write", json!({"created": true}));
+    let (engine, _journal, runner) = make_engine(runner);
+    let run = engine
+        .start_run(
+            "run-extra-field".to_owned(),
+            "corr".to_owned(),
+            workflow,
+            json!({"date": "2026-12-26"}),
+            TriggerSource::Schedule,
+            None,
+            None,
+        )
+        .await
+        .expect("run");
+    let calls = runner.calls.lock().expect("lock");
+    let write = calls
+        .iter()
+        .find(|c| c.capability_id.as_str() == "file.text.write")
+        .expect("write attempted through approval path");
+    assert_eq!(write.input["overwrite"], true);
+    assert!(!write.scope_approved, "extra field must break scope");
+    assert_eq!(write.scope_provider_id, None);
+    drop(calls);
+    let _ = run;
+
+    // Directly: check_scope rejects unknown keys at any depth, while
+    // the registered shape (including reference-fed data) passes.
+    let scope = validate_definition(
+        &daily_definition(),
+        &registry().snapshot(),
+        &PolicyEngine::new(),
+        TriggerSource::Schedule,
+    )
+    .expect("valid definition");
+    let write_scope = scope.for_step("write").expect("write scope");
+    let in_scope = json!({"path": "/data/reports/2026-12-26.md", "content": {"any": ["data"]}});
+    assert!(check_scope(write_scope, &in_scope).is_ok());
+    let extra_top =
+        json!({"path": "/data/reports/2026-12-26.md", "content": "x", "mode": "append"});
+    let error = check_scope(write_scope, &extra_top).expect_err("extra top-level field");
+    assert!(error.contains("$.mode"), "{error}");
+    // The engine-injected compensation hash is the one recorded
+    // exception: it is in the compensation scope, so it passes.
+    let comp_scope = scope.for_compensation("write").expect("compensation scope");
+    assert_eq!(
+        check_scope(
+            comp_scope,
+            &json!({"path": "/data/reports/2026-12-26.md", "expected_sha256": "abc"})
+        ),
+        Ok(()),
+        "compensation constraints: {:?}",
+        comp_scope.constraints
+    );
+    assert!(
+        check_scope(
+            comp_scope,
+            &json!({"path": "/data/reports/2026-12-26.md", "expected_sha256": "abc", "force": true})
+        )
+        .is_err()
+    );
 }
