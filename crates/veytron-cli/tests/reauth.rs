@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use veytron_cli::agent_host::AgentService;
-use veytron_cli::app::{policy_change_requires_reauth, policy_set_with_reauth};
+use veytron_cli::app::{PolicySetOptions, policy_change_requires_reauth, policy_set_with_reauth};
 use veytron_cli::automation::{Automation, daily_report_definition};
 use veytron_cli::reauth::{OsReauthenticator, ReauthDenial, ReauthVerifier};
 use veytron_core::{Principal, PrincipalKind};
@@ -269,6 +269,7 @@ fn policy_widening_requires_reauth_tightening_does_not() {
             PrincipalKind::Agent,
             Decision::Allow,
             true,
+            &PolicySetOptions::default(),
             true,
             &reauth,
         );
@@ -310,6 +311,7 @@ fn policy_widening_requires_reauth_tightening_does_not() {
         PrincipalKind::Agent,
         Decision::Deny,
         true,
+        &PolicySetOptions::default(),
         true,
         &reauth,
     )
@@ -453,4 +455,57 @@ fn draft_approval_requires_reauth_and_refusal_leaves_draft_pending() {
         "verified",
         "approve workflow draft draft-1",
     );
+}
+
+#[test]
+fn destructive_allow_registration_requires_expiry_and_double_confirmation() {
+    let dir = temp_dir("policy-destructive-expiry");
+    let db = dir.join("veytron.db");
+    let (reauth, _calls) = reauthenticator(Mode::Allow, true, Duration::from_secs(5));
+
+    // Re-auth alone does not open a destructive capability to
+    // non-manual triggers: no expiry / no second confirmation.
+    let refused = policy_set_with_reauth(
+        &db,
+        "file.text.delete",
+        PrincipalKind::User,
+        Decision::Allow,
+        true,
+        &PolicySetOptions::default(),
+        true,
+        &reauth,
+    );
+    assert!(refused.is_err(), "bare destructive allow must be refused");
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    assert!(
+        !rules
+            .iter()
+            .any(|rule| rule.capability_id.as_str() == "file.text.delete"),
+        "refused rule must not persist: {rules:?}"
+    );
+
+    // With a <=90-day expiry and double confirmation it registers,
+    // and the expiry/scope round-trip through the store.
+    policy_set_with_reauth(
+        &db,
+        "file.text.delete",
+        PrincipalKind::User,
+        Decision::Allow,
+        true,
+        &PolicySetOptions {
+            expires_days: Some(30),
+            triggers: None,
+            double_confirmed: true,
+        },
+        true,
+        &reauth,
+    )
+    .expect("double-confirmed expiring destructive allow registers");
+    let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
+    let rule = rules
+        .iter()
+        .find(|rule| rule.capability_id.as_str() == "file.text.delete")
+        .expect("rule persisted");
+    assert!(rule.expires_at_unix_ms.is_some(), "expiry persisted");
+    assert!(rule.created_at_unix_ms.is_some(), "creation persisted");
 }

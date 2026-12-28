@@ -552,6 +552,7 @@ pub fn validate_definition(
                             trust_tier: offer.trust_tier,
                             principal: PrincipalKind::WorkflowRun,
                             trigger,
+                            now_unix_ms: crate::policy::now_unix_ms(),
                         });
                         if decision == Decision::Deny {
                             issues.push(ValidationIssue::new(
@@ -711,6 +712,7 @@ pub fn validate_definition(
                         trust_tier: offer.trust_tier,
                         principal: PrincipalKind::WorkflowRun,
                         trigger,
+                        now_unix_ms: crate::policy::now_unix_ms(),
                     });
                     if decision == Decision::Deny {
                         issues.push(ValidationIssue::new(

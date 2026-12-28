@@ -377,11 +377,12 @@ impl AgentService {
         if let Ok(capability_id) = CapabilityId::parse(capability_id)
             && let Ok(mut guard) = self.store.lock()
         {
-            let _ = guard.set_policy_rule(&veytron_runtime::PolicyRule {
+            let _ = guard.set_policy_rule(&veytron_runtime::PolicyRule::expiring_allow(
                 capability_id,
                 principal,
-                decision: veytron_runtime::Decision::Allow,
-            });
+                veytron_runtime::now_unix_ms(),
+                veytron_runtime::MAX_NON_MANUAL_ALLOW_MS,
+            ));
         }
     }
 

@@ -357,6 +357,21 @@ pub fn policy_change_requires_reauth(decision: Decision) -> bool {
     decision != Decision::Deny
 }
 
+/// Registration options for [`policy_set`]: expiry, trigger scope and
+/// the second confirmation required to open a destructive/external
+/// capability to non-manual triggers.
+#[derive(Debug, Clone, Default)]
+pub struct PolicySetOptions {
+    /// Rule lifetime in days from now; required (<= 90) for a
+    /// destructive/external `allow` covering non-manual triggers.
+    pub expires_days: Option<u32>,
+    /// Trigger scope; `None` covers every trigger.
+    pub triggers: Option<Vec<TriggerSource>>,
+    /// Second explicit confirmation for the non-manual
+    /// destructive/external case, on top of confirm + re-auth.
+    pub double_confirmed: bool,
+}
+
 /// Sets one policy override. Interactive-only: refuses without a TTY
 /// and requires explicit confirmation; the change is audited.
 /// Widening changes (`allow`/`ask`) additionally require successful
@@ -371,6 +386,7 @@ pub fn policy_set(
     principal: veytron_core::PrincipalKind,
     decision: Decision,
     confirmed: bool,
+    options: &PolicySetOptions,
 ) -> Result<u64, AppError> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     policy_set_with_reauth(
@@ -379,6 +395,7 @@ pub fn policy_set(
         principal,
         decision,
         confirmed,
+        options,
         interactive,
         &(Arc::new(crate::reauth::OsReauthenticator::new())
             as Arc<dyn veytron_runtime::Reauthenticator>),
@@ -392,12 +409,14 @@ pub fn policy_set(
 /// # Errors
 /// [`AppError`] when non-interactive, unconfirmed, re-authentication
 /// is refused, or the store fails.
+#[allow(clippy::too_many_arguments)]
 pub fn policy_set_with_reauth(
     db_path: &Path,
     capability_id: &str,
     principal: veytron_core::PrincipalKind,
     decision: Decision,
     confirmed: bool,
+    options: &PolicySetOptions,
     interactive: bool,
     reauth: &Arc<dyn veytron_runtime::Reauthenticator>,
 ) -> Result<u64, AppError> {
@@ -413,7 +432,29 @@ pub fn policy_set_with_reauth(
     }
     let capability_id =
         CapabilityId::parse(capability_id).map_err(|e| AppError::InvalidInput(e.to_string()))?;
-    let (store, _registry, _policy) = open_app(db_path)?;
+    let (store, registry, _policy) = open_app(db_path)?;
+    // Side-effect class of the strictest known offer; an unknown
+    // capability is treated as external so registration fails closed.
+    let side_effect = registry
+        .snapshot()
+        .offers_for(&capability_id)
+        .iter()
+        .map(|offer| offer.descriptor.side_effect)
+        .max()
+        .unwrap_or(veytron_core::SideEffect::External);
+    let now = veytron_runtime::now_unix_ms();
+    let rule = PolicyRule {
+        capability_id: capability_id.clone(),
+        principal,
+        decision,
+        created_at_unix_ms: Some(now),
+        expires_at_unix_ms: options
+            .expires_days
+            .map(|days| now.saturating_add(i64::from(days) * 24 * 60 * 60 * 1000)),
+        triggers: options.triggers.clone(),
+    };
+    veytron_runtime::validate_rule_registration(&rule, side_effect, options.double_confirmed, now)
+        .map_err(AppError::InvalidInput)?;
     let auth_method = if policy_change_requires_reauth(decision) {
         let audited = crate::reauth::AuditedReauthenticator::new(
             Arc::clone(reauth),
@@ -440,11 +481,7 @@ pub fn policy_set_with_reauth(
     let mut guard = store
         .lock()
         .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
-    let version = guard.set_policy_rule(&PolicyRule {
-        capability_id: capability_id.clone(),
-        principal,
-        decision,
-    })?;
+    let version = guard.set_policy_rule(&rule)?;
     guard.append_audit(
         "policy_rule_changed",
         "cli",
@@ -452,6 +489,11 @@ pub fn policy_set_with_reauth(
             "capability_id": capability_id.as_str(),
             "principal": principal_kind_name(principal),
             "decision": decision.as_str(),
+            "expires_at_unix_ms": rule.expires_at_unix_ms,
+            "triggers": rule.triggers.as_ref().map(|triggers| triggers
+                .iter()
+                .map(|trigger| trigger_name(*trigger))
+                .collect::<Vec<_>>()),
             "policy_version": version,
             "channel": "interactive_cli",
             "auth_method": auth_method,
@@ -616,11 +658,12 @@ pub async fn mcp_run(
         if let Ok(capability_id) = CapabilityId::parse("llm.chat")
             && let Ok(mut guard) = store.lock()
         {
-            let _ = guard.set_policy_rule(&PolicyRule {
+            let _ = guard.set_policy_rule(&PolicyRule::expiring_allow(
                 capability_id,
-                principal: veytron_core::PrincipalKind::Tool,
-                decision: veytron_runtime::Decision::Allow,
-            });
+                veytron_core::PrincipalKind::Tool,
+                veytron_runtime::now_unix_ms(),
+                veytron_runtime::MAX_NON_MANUAL_ALLOW_MS,
+            ));
             let _ = guard.append_audit(
                 "mcp_sampling_allowed",
                 server_id,

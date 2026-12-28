@@ -374,6 +374,18 @@ enum PolicyAction {
         /// Confirm the change explicitly.
         #[arg(long)]
         confirm: bool,
+        /// Rule lifetime in days (required, at most 90, to open a
+        /// destructive/external capability to non-manual triggers).
+        #[arg(long)]
+        expires_days: Option<u32>,
+        /// Trigger scope: manual, schedule or event (repeatable;
+        /// default covers every trigger).
+        #[arg(long = "trigger")]
+        triggers: Vec<String>,
+        /// Second confirmation for opening a destructive/external
+        /// capability to non-manual triggers.
+        #[arg(long)]
+        confirm_again: bool,
     },
 }
 
@@ -534,6 +546,9 @@ async fn run() -> anyhow::Result<()> {
                             "capability_id": r.capability_id.as_str(),
                             "principal": format!("{:?}", r.principal),
                             "decision": r.decision.as_str(),
+                            "created_at_unix_ms": r.created_at_unix_ms,
+                            "expires_at_unix_ms": r.expires_at_unix_ms,
+                            "triggers": r.triggers,
                         })).collect::<Vec<_>>(),
                     }))?
                 );
@@ -543,21 +558,48 @@ async fn run() -> anyhow::Result<()> {
                 principal,
                 decision,
                 confirm,
+                expires_days,
+                triggers,
+                confirm_again,
             } => {
                 let principal = parse_principal(&principal)?;
                 let decision = parse_decision(&decision)?;
+                let triggers = if triggers.is_empty() {
+                    None
+                } else {
+                    Some(
+                        triggers
+                            .iter()
+                            .map(|trigger| parse_trigger(trigger))
+                            .collect::<anyhow::Result<Vec<_>>>()?,
+                    )
+                };
                 let version = veytron_cli::app::policy_set(
                     &paths.db(),
                     &capability_id,
                     principal,
                     decision,
                     confirm,
+                    &veytron_cli::app::PolicySetOptions {
+                        expires_days,
+                        triggers,
+                        double_confirmed: confirm_again,
+                    },
                 )?;
                 println!("policy updated (version {version})");
             }
         },
     }
     Ok(())
+}
+
+fn parse_trigger(raw: &str) -> anyhow::Result<veytron_core::TriggerSource> {
+    match raw {
+        "manual" => Ok(veytron_core::TriggerSource::Manual),
+        "schedule" => Ok(veytron_core::TriggerSource::Schedule),
+        "event" => Ok(veytron_core::TriggerSource::Event),
+        other => anyhow::bail!("unknown trigger: {other} (manual, schedule or event)"),
+    }
 }
 
 fn parse_principal(raw: &str) -> anyhow::Result<veytron_core::PrincipalKind> {

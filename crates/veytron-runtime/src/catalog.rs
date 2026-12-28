@@ -65,6 +65,7 @@ impl Catalog {
                 trust_tier: offer.trust_tier,
                 principal,
                 trigger,
+                now_unix_ms: crate::policy::now_unix_ms(),
             });
             if principal != PrincipalKind::User && decision == Decision::Deny {
                 continue;
@@ -206,6 +207,7 @@ pub fn resolve(
             trust_tier: offer.trust_tier,
             principal,
             trigger,
+            now_unix_ms: crate::policy::now_unix_ms(),
         });
         if decision != Decision::Deny {
             allowed.push((offer, decision));

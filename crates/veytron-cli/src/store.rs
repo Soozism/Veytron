@@ -61,6 +61,12 @@ pub enum StoreError {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        6,
+        "ALTER TABLE policy_rules ADD COLUMN created_at_unix_ms INTEGER;
+        ALTER TABLE policy_rules ADD COLUMN expires_at_unix_ms INTEGER;
+        ALTER TABLE policy_rules ADD COLUMN trigger_scope TEXT;",
+    ),
+    (
         5,
         "ALTER TABLE agent_designation ADD COLUMN auth_method TEXT;
         ALTER TABLE agent_designation ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
@@ -743,15 +749,29 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(capability_id, principal_kind) DO UPDATE SET decision = excluded.decision",
+            "INSERT INTO policy_rules(capability_id, principal_kind, decision, owner_id, device_id,
+                created_at_unix_ms, expires_at_unix_ms, trigger_scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(capability_id, principal_kind) DO UPDATE SET
+                decision = excluded.decision,
+                created_at_unix_ms = excluded.created_at_unix_ms,
+                expires_at_unix_ms = excluded.expires_at_unix_ms,
+                trigger_scope = excluded.trigger_scope",
             params![
                 rule.capability_id.as_str(),
                 principal_kind_name(rule.principal),
                 rule.decision.as_str(),
                 LOCAL_OWNER,
                 LOCAL_DEVICE,
+                rule.created_at_unix_ms,
+                rule.expires_at_unix_ms,
+                rule.triggers.as_ref().map(|triggers| {
+                    triggers
+                        .iter()
+                        .map(|trigger| trigger_name(*trigger))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }),
             ],
         )?;
         tx.execute(
@@ -773,7 +793,8 @@ impl Store {
     /// [`StoreError`] on read failure.
     pub fn load_policy(&self) -> Result<PolicyEngine, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT capability_id, principal_kind, decision FROM policy_rules
+            "SELECT capability_id, principal_kind, decision, created_at_unix_ms,
+                    expires_at_unix_ms, trigger_scope FROM policy_rules
              ORDER BY capability_id, principal_kind",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -781,16 +802,28 @@ impl Store {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         let mut rules = Vec::new();
         for row in rows {
-            let (capability_id, principal, decision) = row?;
+            let (capability_id, principal, decision, created, expires, trigger_scope) = row?;
             rules.push(PolicyRule {
                 capability_id: CapabilityId::parse(&capability_id)
                     .map_err(|e| StoreError::InvalidOutcome(e.to_string()))?,
                 principal: parse_principal_kind(&principal),
                 decision: parse_decision(&decision),
+                created_at_unix_ms: created,
+                expires_at_unix_ms: expires,
+                triggers: trigger_scope.map(|scope| {
+                    scope
+                        .split(',')
+                        .filter(|name| !name.is_empty())
+                        .map(parse_trigger)
+                        .collect()
+                }),
             });
         }
         let (policy_version, grant_version): (i64, i64) = self.conn.query_row(
@@ -803,6 +836,33 @@ impl Store {
             u64::try_from(grant_version).unwrap_or(0),
             &rules,
         ))
+    }
+
+    /// Deletes one persisted policy rule and bumps the policy version.
+    /// Returns whether a rule existed.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn delete_policy_rule(
+        &mut self,
+        capability_id: &CapabilityId,
+        principal: PrincipalKind,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM policy_rules WHERE capability_id = ?1 AND principal_kind = ?2",
+            params![capability_id.as_str(), principal_kind_name(principal)],
+        )?;
+        if removed > 0 {
+            tx.execute(
+                "UPDATE registry_meta SET policy_version = policy_version + 1 WHERE id = 1",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed > 0)
     }
 
     /// Counts journal records in a given state.
@@ -865,6 +925,22 @@ fn parse_principal_kind(raw: &str) -> PrincipalKind {
         "workflow-run" => PrincipalKind::WorkflowRun,
         "tool" => PrincipalKind::Tool,
         _ => PrincipalKind::User,
+    }
+}
+
+fn trigger_name(trigger: veytron_core::TriggerSource) -> &'static str {
+    match trigger {
+        veytron_core::TriggerSource::Manual => "manual",
+        veytron_core::TriggerSource::Schedule => "schedule",
+        veytron_core::TriggerSource::Event => "event",
+    }
+}
+
+fn parse_trigger(raw: &str) -> veytron_core::TriggerSource {
+    match raw {
+        "schedule" => veytron_core::TriggerSource::Schedule,
+        "event" => veytron_core::TriggerSource::Event,
+        _ => veytron_core::TriggerSource::Manual,
     }
 }
 
