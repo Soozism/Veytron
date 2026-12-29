@@ -18,6 +18,66 @@ use veytron_cli::daemon::DaemonPaths;
 use veytron_cli::store::Store;
 use veytron_runtime::{ApprovalRequest, Approver};
 
+// Semantic theme tokens: raw values live only here; feature code
+// references roles (design-system skill).
+mod theme {
+    use gpui::{Rgba, rgb};
+    pub fn canvas() -> Rgba {
+        rgb(0x0a_0a_0b)
+    }
+    pub fn sidebar() -> Rgba {
+        rgb(0x10_10_12)
+    }
+    pub fn surface() -> Rgba {
+        rgb(0x12_12_14)
+    }
+    pub fn raised() -> Rgba {
+        rgb(0x16_16_18)
+    }
+    pub fn selection() -> Rgba {
+        rgb(0x1c_1c_1f)
+    }
+    pub fn hover() -> Rgba {
+        rgb(0x1e_1e_21)
+    }
+    pub fn border() -> Rgba {
+        rgb(0x22_22_26)
+    }
+    pub fn border_strong() -> Rgba {
+        rgb(0x2a_2a_2e)
+    }
+    pub fn text() -> Rgba {
+        rgb(0xec_ec_ec)
+    }
+    pub fn text_strong() -> Rgba {
+        rgb(0xff_ff_ff)
+    }
+    pub fn muted() -> Rgba {
+        rgb(0x8e_8e_93)
+    }
+    pub fn faint() -> Rgba {
+        rgb(0x6b_6b_72)
+    }
+    pub fn secondary() -> Rgba {
+        rgb(0xa1_a1_aa)
+    }
+    pub fn body() -> Rgba {
+        rgb(0xd4_d4_d8)
+    }
+    pub fn accent() -> Rgba {
+        rgb(0xe8_b3_4b)
+    }
+    pub fn on_accent() -> Rgba {
+        rgb(0x1a_14_05)
+    }
+    pub fn accent_border() -> Rgba {
+        rgb(0x5a_4a_22)
+    }
+    pub fn success() -> Rgba {
+        rgb(0x4c_de_80)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Chat,
@@ -34,7 +94,7 @@ enum Page {
 struct Snapshot {
     daemon_line: String,
     daemon_running: bool,
-    agents: Vec<(String, String, bool)>,
+    agents: Vec<(String, String, String, Vec<String>, bool)>,
     workflows: Vec<String>,
     workflow_defs: Vec<veytron_runtime::WorkflowDefinition>,
     activity: Vec<String>,
@@ -97,11 +157,9 @@ fn load_snapshot() -> Snapshot {
                 .map(|agent| {
                     (
                         agent.id.clone(),
-                        format!(
-                            "{} — {}",
-                            agent.display_name,
-                            agent.allowed_capabilities.join(", ")
-                        ),
+                        agent.display_name.clone(),
+                        format!("{:?}", agent.kind),
+                        agent.allowed_capabilities.clone(),
                         main_id.as_deref() == Some(agent.id.as_str()),
                     )
                 })
@@ -394,19 +452,20 @@ impl VeytronUi {
             .py_2()
             .rounded_md()
             .cursor_pointer()
+            .hover(|el| el.bg(theme::hover()))
             .when(active, |el| {
-                el.bg(rgb(0x1c_1c_1f)).text_color(rgb(0xff_ff_ff))
+                el.bg(theme::selection()).text_color(theme::text_strong())
             })
-            .when(!active, |el| el.text_color(rgb(0xa1_a1_aa)))
+            .when(!active, |el| el.text_color(theme::secondary()))
             .child(
                 div()
                     .w(px(18.0))
                     .flex()
                     .justify_center()
                     .text_color(if active {
-                        rgb(0xe8_b3_4b)
+                        theme::accent()
                     } else {
-                        rgb(0x6b_6b_72)
+                        theme::faint()
                     })
                     .child(icon),
             )
@@ -430,8 +489,8 @@ impl VeytronUi {
             .py_2()
             .rounded_md()
             .cursor_pointer()
-            .bg(rgb(0xe8_b3_4b))
-            .text_color(rgb(0x1a_14_05))
+            .bg(theme::accent())
+            .text_color(theme::on_accent())
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
     }
@@ -440,17 +499,17 @@ impl VeytronUi {
         let mut body = div().flex().flex_col().gap_2().child(
             div()
                 .text_xl()
-                .text_color(rgb(0xff_ff_ff))
+                .text_color(theme::text_strong())
                 .child("Workflows"),
         );
         if self.snapshot.workflow_defs.is_empty() {
             body = body.child(
                 div()
-                    .text_color(rgb(0x8e_8e_93))
+                    .text_color(theme::muted())
                     .child("No workflows registered yet. Schedules:"),
             );
             for line in &self.snapshot.workflows {
-                body = body.child(div().text_color(rgb(0xd4_d4_d8)).child(line.clone()));
+                body = body.child(div().text_color(theme::body()).child(line.clone()));
             }
             return body;
         }
@@ -458,7 +517,7 @@ impl VeytronUi {
             body = body.child(
                 div()
                     .text_lg()
-                    .text_color(rgb(0xff_ff_ff))
+                    .text_color(theme::text_strong())
                     .child(format!("{} ({})", definition.title, definition.id)),
             );
             let total = definition.steps.len();
@@ -500,7 +559,7 @@ impl VeytronUi {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(rgb(0xff_ff_ff))
+                                .text_color(theme::text_strong())
                                 .child(format!("{}", index + 1)),
                         )
                         .child(
@@ -510,13 +569,13 @@ impl VeytronUi {
                                 .px_3()
                                 .py_2()
                                 .rounded_md()
-                                .bg(rgb(0x16_16_18))
+                                .bg(theme::raised())
                                 .child(
                                     div()
-                                        .text_color(rgb(0xff_ff_ff))
+                                        .text_color(theme::text_strong())
                                         .child(format!("{} \u{b7} {kind}", step.id)),
                                 )
-                                .child(div().text_color(rgb(0x8e_8e_93)).child(detail)),
+                                .child(div().text_color(theme::muted()).child(detail)),
                         ),
                 );
                 if index + 1 < total {
@@ -525,7 +584,7 @@ impl VeytronUi {
                             .ml(px(16.0))
                             .w(px(2.0))
                             .h(px(22.0))
-                            .bg(rgb(0x2a_2a_2e)),
+                            .bg(theme::border_strong()),
                     );
                 }
             }
@@ -538,16 +597,16 @@ impl VeytronUi {
             .flex()
             .flex_col()
             .rounded_2xl()
-            .bg(rgb(0x12_12_14))
+            .bg(theme::surface())
             .border_1()
-            .border_color(rgb(0x22_22_26))
+            .border_color(theme::border())
             .overflow_hidden();
         if lines.is_empty() {
             card = card.child(
                 div()
                     .px_4()
                     .py_3()
-                    .text_color(rgb(0x8e_8e_93))
+                    .text_color(theme::muted())
                     .child("nothing here yet"),
             );
         }
@@ -556,10 +615,8 @@ impl VeytronUi {
                 div()
                     .px_4()
                     .py_3()
-                    .when(index > 0, |el| {
-                        el.border_t_1().border_color(rgb(0x1e_1e_21))
-                    })
-                    .text_color(rgb(0xd4_d4_d8))
+                    .when(index > 0, |el| el.border_t_1().border_color(theme::hover()))
+                    .text_color(theme::body())
                     .child(line.clone()),
             );
         }
@@ -567,7 +624,12 @@ impl VeytronUi {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child(title))
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(theme::text_strong())
+                    .child(title),
+            )
             .child(card)
     }
 
@@ -580,9 +642,9 @@ impl VeytronUi {
             .cursor_pointer()
             .bg(rgb(0x0014_1416))
             .border_1()
-            .border_color(rgb(0x2a_2a_2e))
+            .border_color(theme::border_strong())
             .text_sm()
-            .text_color(rgb(0xd4_d4_d8))
+            .text_color(theme::body())
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 label.clone_into(&mut this.input);
@@ -604,12 +666,12 @@ impl VeytronUi {
                     .child(
                         div()
                             .text_3xl()
-                            .text_color(rgb(0xff_ff_ff))
+                            .text_color(theme::text_strong())
                             .child("What should the main agent do?"),
                     )
                     .child(
                         div()
-                            .text_color(rgb(0x8e_8e_93))
+                            .text_color(theme::muted())
                             .child("Approvals appear here before anything sensitive runs."),
                     )
                     .child(
@@ -632,11 +694,11 @@ impl VeytronUi {
                         .py_3()
                         .rounded_2xl()
                         .when(*mine, |el| {
-                            el.bg(rgb(0x1c_1c_1f))
+                            el.bg(theme::selection())
                                 .border_1()
-                                .border_color(rgb(0x2a_2a_2e))
+                                .border_color(theme::border_strong())
                         })
-                        .text_color(rgb(0xec_ec_ec))
+                        .text_color(theme::text())
                         .child(text.clone()),
                 ),
             );
@@ -652,9 +714,9 @@ impl VeytronUi {
                             .w(px(8.0))
                             .h(px(8.0))
                             .rounded_full()
-                            .bg(rgb(0xe8_b3_4b)),
+                            .bg(theme::accent()),
                     )
-                    .child(div().text_color(rgb(0x8e_8e_93)).child("working\u{2026}")),
+                    .child(div().text_color(theme::muted()).child("working\u{2026}")),
             );
         }
         div().flex().justify_center().size_full().child(
@@ -672,9 +734,9 @@ impl VeytronUi {
                         .gap_2()
                         .p_3()
                         .rounded_2xl()
-                        .bg(rgb(0x16_16_18))
+                        .bg(theme::raised())
                         .border_1()
-                        .border_color(rgb(0x2a_2a_2e))
+                        .border_color(theme::border_strong())
                         .child(
                             div()
                                 .id("chat-input")
@@ -682,9 +744,9 @@ impl VeytronUi {
                                 .px_2()
                                 .py_1()
                                 .text_color(if self.input.is_empty() {
-                                    rgb(0x6b_6b_72)
+                                    theme::faint()
                                 } else {
-                                    rgb(0xff_ff_ff)
+                                    theme::text_strong()
                                 })
                                 .child(if self.input.is_empty() {
                                     "Ask the main agent\u{2026}".to_owned()
@@ -702,18 +764,18 @@ impl VeytronUi {
                                         .px_2()
                                         .py_1()
                                         .rounded_full()
-                                        .bg(rgb(0x1c_1c_1f))
+                                        .bg(theme::selection())
                                         .border_1()
-                                        .border_color(rgb(0x2a_2a_2e))
+                                        .border_color(theme::border_strong())
                                         .text_xs()
-                                        .text_color(rgb(0xa1_a1_aa))
+                                        .text_color(theme::secondary())
                                         .child("main agent"),
                                 )
                                 .child(div().flex_1())
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(0x6b_6b_72))
+                                        .text_color(theme::faint())
                                         .child("Enter to send"),
                                 )
                                 .child(Self::button("send", "Send", cx, |this, cx| {
@@ -740,6 +802,7 @@ impl VeytronUi {
             div()
                 .absolute()
                 .inset_0()
+                .bg(gpui::rgba(0x0000_0099))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -751,16 +814,16 @@ impl VeytronUi {
                         .w(px(520.0))
                         .p_5()
                         .rounded_lg()
-                        .bg(rgb(0x16_16_18))
+                        .bg(theme::raised())
                         .border_1()
-                        .border_color(rgb(0x26_26_2a))
+                        .border_color(theme::border_strong())
                         .child(
                             div()
                                 .text_xl()
-                                .text_color(rgb(0xff_ff_ff))
+                                .text_color(theme::text_strong())
                                 .child("Approval required"),
                         )
-                        .child(div().text_color(rgb(0xd4_d4_d8)).child(summary))
+                        .child(div().text_color(theme::body()).child(summary))
                         .child(
                             div()
                                 .flex()
@@ -785,106 +848,234 @@ impl Render for VeytronUi {
         let content = match self.page {
             Page::Chat => self.chat_page(cx).into_any_element(),
             Page::Status => {
-                let mut lines = vec![self.snapshot.daemon_line.clone()];
-                if let Some(error) = &self.snapshot.error {
-                    lines.push(error.clone());
-                }
-                lines.push(format!("agents registered: {}", self.snapshot.agents.len()));
-                if let Some(notice) = &self.notice {
-                    lines.push(notice.clone());
-                }
                 let running = self.snapshot.daemon_running;
-                div()
+                let stat = |label: &'static str, value: String| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .p_4()
+                        .rounded_2xl()
+                        .bg(theme::surface())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(div().text_xs().text_color(theme::faint()).child(label))
+                        .child(
+                            div()
+                                .text_2xl()
+                                .text_color(theme::text_strong())
+                                .child(value),
+                        )
+                };
+                let mut body = div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .child(Self::lines("Status", &lines))
-                    .child(if running {
-                        Self::button("daemon-stop", "Stop daemon", cx, |this, cx| {
-                            let paths = DaemonPaths::new(data_dir());
-                            this.notice = Some(match veytron_cli::daemon::stop(&paths) {
-                                Ok(()) => "daemon stopped".into(),
-                                Err(error) => format!("stop failed: {error}"),
-                            });
-                            this.snapshot = load_snapshot();
-                            cx.notify();
-                        })
-                        .into_any_element()
-                    } else {
-                        Self::button("daemon-start", "Start daemon", cx, |this, cx| {
-                            let paths = DaemonPaths::new(data_dir());
-                            this.notice = Some(match veytron_cli::daemon::start(&paths) {
-                                Ok(pid) => format!("daemon started (pid {pid})"),
-                                Err(error) => format!("start failed: {error}"),
-                            });
-                            this.snapshot = load_snapshot();
-                            cx.notify();
-                        })
-                        .into_any_element()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(theme::text_strong())
+                            .child("Status"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(stat(
+                                "DAEMON",
+                                if running { "Running" } else { "Stopped" }.to_owned(),
+                            ))
+                            .child(stat("AGENTS", format!("{}", self.snapshot.agents.len())))
+                            .child(stat(
+                                "WORKFLOWS",
+                                format!("{}", self.snapshot.workflow_defs.len()),
+                            ))
+                            .child(stat(
+                                "AUDIT ENTRIES",
+                                format!("{}", self.snapshot.audit.len()),
+                            )),
+                    )
+                    .child(Self::lines("Details", &{
+                        let mut lines = vec![self.snapshot.daemon_line.clone()];
+                        if let Some(error) = &self.snapshot.error {
+                            lines.push(error.clone());
+                        }
+                        if let Some(notice) = &self.notice {
+                            lines.push(notice.clone());
+                        }
+                        lines
+                    }));
+                body = body.child(div().flex().child(if running {
+                    Self::button("daemon-stop", "Stop daemon", cx, |this, cx| {
+                        let paths = DaemonPaths::new(data_dir());
+                        this.notice = Some(match veytron_cli::daemon::stop(&paths) {
+                            Ok(()) => "daemon stopped".into(),
+                            Err(error) => format!("stop failed: {error}"),
+                        });
+                        this.snapshot = load_snapshot();
+                        cx.notify();
                     })
                     .into_any_element()
+                } else {
+                    Self::button("daemon-start", "Start daemon", cx, |this, cx| {
+                        let paths = DaemonPaths::new(data_dir());
+                        this.notice = Some(match veytron_cli::daemon::start(&paths) {
+                            Ok(pid) => format!("daemon started (pid {pid})"),
+                            Err(error) => format!("start failed: {error}"),
+                        });
+                        this.snapshot = load_snapshot();
+                        cx.notify();
+                    })
+                    .into_any_element()
+                }));
+                body.into_any_element()
             }
             Page::Agents => {
                 let mut body = div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child("Agents"));
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(theme::text_strong())
+                            .child("Agents"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::muted())
+                            .child("Registered agents and the designated main agent."),
+                    );
                 if self.snapshot.agents.is_empty() {
                     body = body.child(
                         div()
-                            .text_color(rgb(0x8e_8e_93))
-                            .child("no agents registered yet"),
+                            .p_5()
+                            .rounded_2xl()
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(theme::border())
+                            .text_color(theme::muted())
+                            .child("No agents registered yet. Register one from the CLI."),
                     );
                 }
-                for (id, label, is_main) in self.snapshot.agents.clone() {
+                for (id, name, kind, caps, is_main) in self.snapshot.agents.clone() {
                     let id_for_click = id.clone();
+                    let initial = name.chars().next().unwrap_or('A').to_string();
+                    let mut caps_row = div().flex().gap_2().flex_wrap();
+                    for cap in &caps {
+                        caps_row = caps_row.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(theme::selection())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .text_xs()
+                                .text_color(theme::secondary())
+                                .child(cap.clone()),
+                        );
+                    }
                     body = body.child(
                         div()
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap_3()
+                            .p_4()
+                            .rounded_2xl()
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(if is_main {
+                                theme::accent_border()
+                            } else {
+                                theme::border()
+                            })
                             .child(
                                 div()
-                                    .text_color(rgb(0xd4_d4_d8))
-                                    .child(format!("{label} ({id})")),
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w(px(40.0))
+                                            .h(px(40.0))
+                                            .rounded_full()
+                                            .bg(if is_main {
+                                                theme::accent()
+                                            } else {
+                                                theme::border_strong()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_lg()
+                                            .text_color(if is_main {
+                                                theme::on_accent()
+                                            } else {
+                                                theme::text()
+                                            })
+                                            .child(initial),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .text_color(theme::text_strong())
+                                                    .child(name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::muted())
+                                                    .child(format!("{id} · {kind}")),
+                                            ),
+                                    )
+                                    .child(div().flex_1())
+                                    .when(is_main, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_full()
+                                                .bg(theme::accent())
+                                                .text_xs()
+                                                .text_color(theme::on_accent())
+                                                .child("main agent"),
+                                        )
+                                    })
+                                    .when(!is_main, |el| {
+                                        el.child(
+                                            div()
+                                                .id(format!("designate-{id}"))
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme::selection())
+                                                .border_1()
+                                                .border_color(theme::border_strong())
+                                                .text_color(theme::body())
+                                                .child("Make main")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.notice = Some(designate(&id_for_click));
+                                                    this.snapshot = load_snapshot();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
                             )
-                            .when(is_main, |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .rounded_md()
-                                        .bg(rgb(0xe8_b3_4b))
-                                        .text_color(rgb(0xff_ff_ff))
-                                        .child("main"),
-                                )
-                            })
-                            .when(!is_main, |el| {
-                                el.child(
-                                    div()
-                                        .id(format!("designate-{id}"))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(0x16_16_18))
-                                        .text_color(rgb(0xd4_d4_d8))
-                                        .child("Make main")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.notice = Some(designate(&id_for_click));
-                                            this.snapshot = load_snapshot();
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .child(caps_row),
                     );
                 }
                 if let Some(notice) = &self.notice {
-                    body = body.child(div().text_color(rgb(0x8e_8e_93)).child(notice.clone()));
+                    body = body.child(div().text_color(theme::muted()).child(notice.clone()));
                 }
                 body.into_any_element()
             }
-
             Page::Workflows => self.workflow_canvas(cx).into_any_element(),
             Page::Activity => {
                 let mut body = div()
@@ -901,7 +1092,7 @@ impl Render for VeytronUi {
                             .child(
                                 div()
                                     .w(px(140.0))
-                                    .text_color(rgb(0xd4_d4_d8))
+                                    .text_color(theme::body())
                                     .child(app.clone()),
                             )
                             .child(
@@ -909,7 +1100,7 @@ impl Render for VeytronUi {
                                     .h(px(12.0))
                                     .w(px(420.0 * fraction))
                                     .rounded_md()
-                                    .bg(rgb(0xe8_b3_4b)),
+                                    .bg(theme::accent()),
                             ),
                     );
                 }
@@ -929,7 +1120,7 @@ impl Render for VeytronUi {
         div()
             .flex()
             .size_full()
-            .bg(rgb(0x0a_0a_0b))
+            .bg(theme::canvas())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.on_key(event, cx);
             }))
@@ -940,9 +1131,9 @@ impl Render for VeytronUi {
                     .gap_1()
                     .w(px(232.0))
                     .p_3()
-                    .bg(rgb(0x10_10_12))
+                    .bg(theme::sidebar())
                     .border_r_1()
-                    .border_color(rgb(0x1e_1e_21))
+                    .border_color(theme::hover())
                     .child(
                         div()
                             .flex()
@@ -956,14 +1147,19 @@ impl Render for VeytronUi {
                                     .w(px(22.0))
                                     .h(px(22.0))
                                     .rounded_md()
-                                    .bg(rgb(0xe8_b3_4b))
+                                    .bg(theme::accent())
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(rgb(0x1a_14_05))
+                                    .text_color(theme::on_accent())
                                     .child("V"),
                             )
-                            .child(div().text_lg().text_color(rgb(0xff_ff_ff)).child("Veytron")),
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .text_color(theme::text_strong())
+                                    .child("Veytron"),
+                            ),
                     )
                     .child(self.nav_item(Page::Chat, "Chat", cx))
                     .child(self.nav_item(Page::Agents, "Agents", cx))
@@ -974,7 +1170,7 @@ impl Render for VeytronUi {
                             .pt_4()
                             .pb_1()
                             .text_xs()
-                            .text_color(rgb(0x6b_6b_72))
+                            .text_color(theme::faint())
                             .child("SYSTEM"),
                     )
                     .child(self.nav_item(Page::Status, "Status", cx))
@@ -992,12 +1188,12 @@ impl Render for VeytronUi {
                             .py_2()
                             .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
                                 if self.snapshot.daemon_running {
-                                    rgb(0x4c_de_80)
+                                    theme::success()
                                 } else {
-                                    rgb(0x6b_6b_72)
+                                    theme::faint()
                                 },
                             ))
-                            .child(div().text_xs().text_color(rgb(0x8e_8e_93)).child(
+                            .child(div().text_xs().text_color(theme::muted()).child(
                                 if self.snapshot.daemon_running {
                                     "daemon running".to_owned()
                                 } else {
@@ -1027,6 +1223,10 @@ fn screenshot(path: &str) {
                     Ok("workflows") => Page::Workflows,
                     Ok("agents") => Page::Agents,
                     Ok("status") => Page::Status,
+                    Ok("activity") => Page::Activity,
+                    Ok("facts") => Page::Facts,
+                    Ok("audit") => Page::Audit,
+                    Ok("settings") => Page::Settings,
                     _ => Page::Chat,
                 },
                 snapshot: load_snapshot(),
