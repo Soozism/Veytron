@@ -26,7 +26,7 @@ use crate::workflow::{
 };
 
 /// Bounded repair loop: at most this many model attempts per draft.
-pub const MAX_REPAIR_ATTEMPTS: usize = 3;
+pub const MAX_REPAIR_ATTEMPTS: usize = 5;
 
 /// One chat request to the injected `llm.chat` interface.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,7 +262,7 @@ pub trait WorkflowStore: Send + Sync {
     fn list_registered(&self) -> Result<Vec<RegisteredWorkflow>, String>;
 }
 
-const SYSTEM_PROMPT: &str = "You draft Veytron workflow definitions. Reply with exactly one JSON object matching the workflow definition schema: {id, version, title, run_input_schema, run_cap_ms, steps:[{id, kind, capability_id, major_version, input, on_failure, optional, compensate}]}. Step kinds: capability, condition, delay, wait_event, agent. Reference run input as {\"ref\":\"run.<field>\"} and earlier step outputs as {\"ref\":\"steps.<id>.output.<field>\"}; string templates as {\"template\":\"...{name}...\",\"vars\":{...}}. Only use capabilities from the catalog. You only propose a draft: you cannot approve, register, execute, or change policy. The user reviews a preview and approves explicitly.";
+const SYSTEM_PROMPT: &str = "You draft Veytron workflow definitions. Reply with exactly one JSON object, no prose, matching: {id, version, title, run_input_schema:{type:object}, run_cap_ms, steps:[...]}. Step fields by kind: capability: {id, kind:\"capability\", capability_id, major_version:1, input:{...}}; condition: {id, kind:\"condition\", reference:\"steps.<earlier-id>.output.<field>\", op:\"gt|lt|eq|ne|exists\", value, skip_to:\"<later-step-id>\"} (reference is required and must be a string; skip_to must name a later step or be omitted to end); delay: {id, kind:\"delay\", delay_ms}; wait_event: {id, kind:\"wait_event\", topic, deadline_ms}; agent: {id, kind:\"agent\", agent, task, output_schema, budget:{max_tokens,max_cost_micros,max_steps,max_wall_time_ms}}. Optional per step: on_failure, optional. Reference run input as {\"ref\":\"run.<field>\"} and earlier outputs as {\"ref\":\"steps.<id>.output.<field>\"}; templates as {\"template\":\"...{name}...\",\"vars\":{...}}. Capability ids end in a verb and must come from the catalog exactly. Example step list: [{\"id\":\"read\",\"kind\":\"capability\",\"capability_id\":\"activity.session.read\",\"major_version\":1,\"input\":{}},{\"id\":\"has-data\",\"kind\":\"condition\",\"reference\":\"steps.read.output.count\",\"op\":\"gt\",\"value\":0,\"skip_to\":\"report\"},{\"id\":\"report\",\"kind\":\"capability\",\"capability_id\":\"report.daily.generate\",\"major_version\":1,\"input\":{}}]. You only propose a draft: you cannot approve, register, execute, or change policy.";
 
 /// Builds the preview for a validated definition.
 #[must_use]
@@ -498,6 +498,7 @@ impl<S: WorkflowStore> AuthoringService<S> {
         let catalog_json = catalog_summary(snapshot);
         let mut cost = AuthoringCost::default();
         let mut feedback: Option<String> = None;
+        let mut previous_draft = String::new();
         let mut last_issues: Vec<ValidationIssue> = Vec::new();
         for attempt in 1..=MAX_REPAIR_ATTEMPTS {
             let user = match &feedback {
@@ -509,7 +510,7 @@ impl<S: WorkflowStore> AuthoringService<S> {
                     None => instruction.to_owned(),
                 },
                 Some(errors) => format!(
-                    "Your previous draft was rejected with structured errors: {errors}\nFix every error and reply with the corrected JSON definition only. Original instruction: {instruction}"
+                    "Your previous draft was rejected with structured errors: {errors}\nPrevious draft: {previous_draft}\nFix every error, keep everything else, and reply with the corrected JSON definition only. Original instruction: {instruction}"
                 ),
             };
             let response = chat
@@ -524,6 +525,7 @@ impl<S: WorkflowStore> AuthoringService<S> {
             cost.output_tokens += response.output_tokens;
             cost.cost_micros += response.cost_micros;
             cost.attempts = attempt;
+            previous_draft.clone_from(&response.text);
             let definition = match extract_definition(&response.text) {
                 Ok(definition) => definition,
                 Err(issues) => {

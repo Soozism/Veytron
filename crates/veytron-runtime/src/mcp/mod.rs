@@ -2352,7 +2352,9 @@ fn map_initialize_error(error: &rmcp::service::ClientInitializeError) -> McpErro
         ),
         other => McpError::retryable(
             ErrorKind::ProviderUnavailable,
-            format!("provider_unavailable: handshake failed: {other}"),
+            format!(
+                "provider_unavailable: handshake failed: {other}. Common causes:                  the server command is wrong or not installed (npx downloads cannot run                  inside the sandbox; install the server first and give its full path),                  the server needs a path grant, or it exited before answering initialize"
+            ),
         ),
     }
 }
