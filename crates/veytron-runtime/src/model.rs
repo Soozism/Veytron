@@ -30,6 +30,10 @@ pub enum ModelProviderKind {
     Ollama,
     /// Google Gemini native `generateContent` API.
     Gemini,
+    /// Anthropic native Messages API.
+    Anthropic,
+    /// Cohere native Chat API v2.
+    Cohere,
 }
 
 /// Where a provider runs. `Local` is only honest for loopback
@@ -777,6 +781,224 @@ pub fn estimate_input_tokens(messages: &[ChatMessage], tools: &[ToolSpec]) -> u6
         .div_ceil(2)
         .saturating_add(64 * u64::try_from(messages.len() + tools.len()).unwrap_or(0))
 }
+
+/// A known provider preset: picking it fills kind and base URL; the
+/// user only adds a key (stored in the OS keychain) and model names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    /// Stable preset id.
+    pub id: &'static str,
+    /// Display name.
+    pub name: &'static str,
+    /// Wire protocol.
+    pub kind: ModelProviderKind,
+    /// Default API base URL.
+    pub base_url: &'static str,
+    /// Whether the endpoint is on this device by default.
+    pub local: bool,
+}
+
+/// All major LLM API providers Veytron can connect to. Families:
+/// OpenAI-compatible (the large majority), Anthropic native, Gemini
+/// native, Cohere native, and local runtimes.
+pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "openai",
+        name: "OpenAI",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.openai.com/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "anthropic",
+        name: "Anthropic Claude",
+        kind: ModelProviderKind::Anthropic,
+        base_url: "https://api.anthropic.com",
+        local: false,
+    },
+    ProviderPreset {
+        id: "gemini",
+        name: "Google Gemini",
+        kind: ModelProviderKind::Gemini,
+        base_url: "https://generativelanguage.googleapis.com",
+        local: false,
+    },
+    ProviderPreset {
+        id: "cohere",
+        name: "Cohere",
+        kind: ModelProviderKind::Cohere,
+        base_url: "https://api.cohere.com",
+        local: false,
+    },
+    ProviderPreset {
+        id: "openrouter",
+        name: "OpenRouter",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://openrouter.ai/api/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "nvidia-nim",
+        name: "NVIDIA NIM",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://integrate.api.nvidia.com/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "groq",
+        name: "Groq",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.groq.com/openai/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "together",
+        name: "Together AI",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.together.xyz/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "fireworks",
+        name: "Fireworks AI",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.fireworks.ai/inference/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "cerebras",
+        name: "Cerebras",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.cerebras.ai/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "sambanova",
+        name: "SambaNova",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.sambanova.ai/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "deepseek",
+        name: "DeepSeek",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.deepseek.com/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "mistral",
+        name: "Mistral AI",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.mistral.ai/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "xai",
+        name: "xAI Grok",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.x.ai/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "perplexity",
+        name: "Perplexity",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.perplexity.ai",
+        local: false,
+    },
+    ProviderPreset {
+        id: "moonshot",
+        name: "Moonshot Kimi",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.moonshot.ai/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "zai",
+        name: "Z.ai GLM",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.z.ai/api/paas/v4",
+        local: false,
+    },
+    ProviderPreset {
+        id: "minimax",
+        name: "MiniMax",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.minimax.io/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "qwen",
+        name: "Alibaba Qwen",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "huggingface",
+        name: "Hugging Face",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://router.huggingface.co/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "deepinfra",
+        name: "DeepInfra",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.deepinfra.com/v1/openai",
+        local: false,
+    },
+    ProviderPreset {
+        id: "novita",
+        name: "Novita AI",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.novita.ai/v3/openai",
+        local: false,
+    },
+    ProviderPreset {
+        id: "nebius",
+        name: "Nebius",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.studio.nebius.com/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "hyperbolic",
+        name: "Hyperbolic",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "https://api.hyperbolic.xyz/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "ollama",
+        name: "Ollama (local)",
+        kind: ModelProviderKind::Ollama,
+        base_url: "http://127.0.0.1:11434",
+        local: true,
+    },
+    ProviderPreset {
+        id: "lmstudio",
+        name: "LM Studio (local)",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "http://127.0.0.1:1234/v1",
+        local: true,
+    },
+    ProviderPreset {
+        id: "llamacpp",
+        name: "llama.cpp (local)",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "http://127.0.0.1:8080/v1",
+        local: true,
+    },
+    ProviderPreset {
+        id: "vllm",
+        name: "vLLM (local)",
+        kind: ModelProviderKind::OpenAiCompatible,
+        base_url: "http://127.0.0.1:8000/v1",
+        local: true,
+    },
+];
 
 #[cfg(test)]
 mod estimate_tests {
