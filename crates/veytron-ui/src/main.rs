@@ -381,6 +381,208 @@ fn designate(agent_id: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormKind {
+    McpRegister,
+    RemoteMcp,
+    ToolInstall,
+    AgentJson,
+    ModelJson,
+    FactAdd,
+    SettingSet,
+}
+
+impl FormKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::McpRegister => "Connect MCP server",
+            Self::RemoteMcp => "Connect remote MCP",
+            Self::ToolInstall => "Install tool package",
+            Self::AgentJson => "Register agent from JSON file",
+            Self::ModelJson => "Register model provider from JSON file",
+            Self::FactAdd => "Add shared fact",
+            Self::SettingSet => "Change setting",
+        }
+    }
+    fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::McpRegister => &["server id", "command (e.g. npx -y @scope/server)"],
+            Self::RemoteMcp => &["server id", "https url"],
+            Self::ToolInstall => &["package directory", "public key (hex)"],
+            Self::AgentJson | Self::ModelJson => &["json file path"],
+            Self::FactAdd => &["subject", "predicate", "object"],
+            Self::SettingSet => &["key", "value"],
+        }
+    }
+}
+
+fn reauth_ok(reason: &str) -> Result<(), String> {
+    use veytron_runtime::Reauthenticator as _;
+    let authenticator = veytron_cli::reauth::OsReauthenticator::new();
+    authenticator
+        .reauthenticate(reason)
+        .map(|_| ())
+        .map_err(|error| format!("OS re-authentication refused: {error}"))
+}
+
+#[allow(clippy::too_many_lines)]
+fn submit_form(kind: FormKind, values: &[String]) -> String {
+    let paths = DaemonPaths::new(data_dir());
+    let mut store = match Store::open(&paths.db()) {
+        Ok(store) => store,
+        Err(error) => return format!("store unavailable: {error}"),
+    };
+    let get = |index: usize| {
+        values
+            .get(index)
+            .map_or("", String::as_str)
+            .trim()
+            .to_owned()
+    };
+    match kind {
+        FormKind::McpRegister => {
+            if let Err(error) = reauth_ok("register MCP server") {
+                return error;
+            }
+            let argv: Vec<String> = get(1).split_whitespace().map(str::to_owned).collect();
+            if get(0).is_empty() || argv.is_empty() {
+                return "server id and command are required".into();
+            }
+            let record = veytron_cli::store::McpServerRecord {
+                server_id: get(0),
+                argv,
+                schemes: Vec::new(),
+                path_grants: Vec::new(),
+                secret_env: Vec::new(),
+                sampling_max_tokens: None,
+                sampling_local_only: false,
+                sampling_max_requests: None,
+                sampling_max_cost_micros: None,
+            };
+            match store.register_mcp_server_with_audit(&record, "{\"source\":\"ui\"}") {
+                Ok(()) => format!("MCP server {} registered", record.server_id),
+                Err(error) => format!("registration failed: {error}"),
+            }
+        }
+        FormKind::RemoteMcp => {
+            if let Err(error) = reauth_ok("register remote MCP server") {
+                return error;
+            }
+            let record = veytron_cli::store::RemoteMcpRecord {
+                server_id: get(0),
+                url: get(1),
+                authorization_endpoint: None,
+                token_endpoint: None,
+                client_id: None,
+            };
+            match store.register_remote_mcp_with_audit(&record, "{\"source\":\"ui\"}") {
+                Ok(()) => format!("remote MCP {} registered", record.server_id),
+                Err(error) => format!("registration failed: {error}"),
+            }
+        }
+        FormKind::ToolInstall => {
+            if let Err(error) = reauth_ok("install tool package") {
+                return error;
+            }
+            match veytron_cli::native_tool::install_package(
+                &mut store,
+                &paths.data_dir,
+                std::path::Path::new(&get(0)),
+                &get(1),
+            ) {
+                Ok(value) => format!("tool installed: {value}"),
+                Err(error) => format!("install failed: {error}"),
+            }
+        }
+        FormKind::AgentJson => {
+            if let Err(error) = reauth_ok("register agent") {
+                return error;
+            }
+            let text = match std::fs::read_to_string(get(0)) {
+                Ok(text) => text,
+                Err(error) => return format!("cannot read file: {error}"),
+            };
+            let manifest: veytron_runtime::AgentManifest =
+                match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+                    Ok(manifest) => manifest,
+                    Err(error) => return format!("invalid agent json: {error}"),
+                };
+            let grants: Vec<_> = manifest
+                .allowed_capabilities
+                .iter()
+                .filter_map(|cap| {
+                    veytron_core::CapabilityId::parse(cap)
+                        .ok()
+                        .map(|id| (id, veytron_core::PrincipalKind::Agent))
+                })
+                .collect();
+            match store.register_agent_with_grants(
+                &manifest,
+                &grants,
+                "agent_registered",
+                "{\"source\":\"ui\"}",
+            ) {
+                Ok(()) => format!("agent {} registered", manifest.id),
+                Err(error) => format!("registration failed: {error}"),
+            }
+        }
+        FormKind::ModelJson => {
+            if let Err(error) = reauth_ok("register model provider") {
+                return error;
+            }
+            let text = match std::fs::read_to_string(get(0)) {
+                Ok(text) => text,
+                Err(error) => return format!("cannot read file: {error}"),
+            };
+            let config: veytron_runtime::ModelProviderConfig =
+                match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+                    Ok(config) => config,
+                    Err(error) => return format!("invalid model json: {error}"),
+                };
+            let grants: Vec<_> = ["llm.chat"]
+                .iter()
+                .filter_map(|cap| {
+                    veytron_core::CapabilityId::parse(cap)
+                        .ok()
+                        .map(|id| (id, veytron_core::PrincipalKind::Agent))
+                })
+                .collect();
+            match store.register_model_with_grants(
+                &config,
+                &grants,
+                "model_registered",
+                "{\"source\":\"ui\"}",
+            ) {
+                Ok(()) => format!("model provider {} registered", config.id),
+                Err(error) => format!("registration failed: {error}"),
+            }
+        }
+        FormKind::FactAdd => match store.record_fact(
+            &get(0),
+            &get(1),
+            &get(2),
+            "ui",
+            "user",
+            None,
+            Some("shared"),
+            false,
+        ) {
+            Ok(_) => "fact added".into(),
+            Err(error) => format!("fact failed: {error}"),
+        },
+        FormKind::SettingSet => {
+            let mut config = match veytron_cli::config::Config::load(&paths.data_dir) {
+                Ok(config) => config,
+                Err(error) => return format!("config unavailable: {error}"),
+            };
+            match config.set(&get(0), &get(1)) {
+                Ok(_) => format!("{} updated", get(0)),
+                Err(error) => format!("setting refused: {error}"),
+            }
+        }
+    }
+}
+
 struct VeytronUi {
     page: Page,
     snapshot: Snapshot,
@@ -390,6 +592,7 @@ struct VeytronUi {
     busy: bool,
     bridge: Arc<ApprovalBridge>,
     notice: Option<String>,
+    form: Option<(FormKind, Vec<String>, usize)>,
 }
 
 impl VeytronUi {
@@ -433,6 +636,34 @@ impl VeytronUi {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if let Some((_, values, focused)) = &mut self.form {
+            match event.keystroke.key.as_str() {
+                "backspace" => {
+                    if let Some(value) = values.get_mut(*focused) {
+                        value.pop();
+                    }
+                }
+                "tab" => {
+                    *focused = (*focused + 1) % values.len().max(1);
+                }
+                "space" => {
+                    if let Some(value) = values.get_mut(*focused) {
+                        value.push(' ');
+                    }
+                }
+                _ => {
+                    if let Some(text) = &event.keystroke.key_char
+                        && !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.platform
+                        && let Some(value) = values.get_mut(*focused)
+                    {
+                        value.push_str(text);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.page != Page::Chat {
             return;
         }
@@ -819,6 +1050,119 @@ impl VeytronUi {
         )
     }
 
+    fn open_form_button(
+        id: &'static str,
+        label: &'static str,
+        kind: FormKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px_3()
+            .py_2()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(theme::selection())
+            .border_1()
+            .border_color(theme::border_strong())
+            .text_sm()
+            .text_color(theme::body())
+            .hover(|el| el.bg(theme::hover()))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.form = Some((kind, vec![String::new(); kind.fields().len()], 0));
+                cx.notify();
+            }))
+    }
+
+    fn form_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (kind, values, focused) = self.form.clone()?;
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(560.0))
+            .p_5()
+            .rounded_2xl()
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border_strong())
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(theme::text_strong())
+                    .child(kind.title()),
+            );
+        for (index, label) in kind.fields().iter().enumerate() {
+            let value = values.get(index).cloned().unwrap_or_default();
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme::faint()).child(*label))
+                    .child(
+                        div()
+                            .id(format!("form-field-{index}"))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(if index == focused {
+                                theme::accent()
+                            } else {
+                                theme::border_strong()
+                            })
+                            .text_color(if value.is_empty() {
+                                theme::faint()
+                            } else {
+                                theme::text_strong()
+                            })
+                            .child(if value.is_empty() {
+                                label.to_string()
+                            } else {
+                                value
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((_, _, focused)) = &mut this.form {
+                                    *focused = index;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .gap_2()
+                .justify_end()
+                .child(Self::button("form-cancel", "Cancel", cx, |this, cx| {
+                    this.form = None;
+                    cx.notify();
+                }))
+                .child(Self::button("form-submit", "Submit", cx, |this, cx| {
+                    if let Some((kind, values, _)) = this.form.take() {
+                        this.notice = Some(submit_form(kind, &values));
+                        this.snapshot = load_snapshot();
+                    }
+                    cx.notify();
+                })),
+        );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(gpui::rgba(0x0000_0099))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(panel),
+        )
+    }
+
     fn approval_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let summary = {
             let guard = self
@@ -971,9 +1315,22 @@ impl Render for VeytronUi {
                     .gap_3()
                     .child(
                         div()
-                            .text_xl()
-                            .text_color(theme::text_strong())
-                            .child("Agents"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .text_color(theme::text_strong())
+                                    .child("Agents"),
+                            )
+                            .child(div().flex_1())
+                            .child(Self::open_form_button(
+                                "add-agent",
+                                "+ Register agent",
+                                FormKind::AgentJson,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -1209,9 +1566,40 @@ impl Render for VeytronUi {
                     .gap_4()
                     .child(
                         div()
-                            .text_xl()
-                            .text_color(theme::text_strong())
-                            .child("Tools"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .text_color(theme::text_strong())
+                                    .child("Tools"),
+                            )
+                            .child(div().flex_1())
+                            .child(Self::open_form_button(
+                                "add-mcp",
+                                "+ MCP server",
+                                FormKind::McpRegister,
+                                cx,
+                            ))
+                            .child(Self::open_form_button(
+                                "add-remote-mcp",
+                                "+ Remote MCP",
+                                FormKind::RemoteMcp,
+                                cx,
+                            ))
+                            .child(Self::open_form_button(
+                                "add-tool",
+                                "+ Tool package",
+                                FormKind::ToolInstall,
+                                cx,
+                            ))
+                            .child(Self::open_form_button(
+                                "add-model",
+                                "+ Model provider",
+                                FormKind::ModelJson,
+                                cx,
+                            )),
                     )
                     .child(div().text_color(theme::muted()).child(format!(
                         "{} capabilities from registered providers. Policy decides what may run.",
@@ -1251,17 +1639,41 @@ impl Render for VeytronUi {
                 }
                 body.into_any_element()
             }
-            Page::Facts => Self::lines("Facts (shared)", &self.snapshot.facts).into_any_element(),
+            Page::Facts => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(Self::lines("Facts (shared)", &self.snapshot.facts))
+                .child(div().flex().child(Self::open_form_button(
+                    "add-fact",
+                    "+ Add fact",
+                    FormKind::FactAdd,
+                    cx,
+                )))
+                .into_any_element(),
             Page::Audit => {
                 Self::lines("Audit journal (latest first)", &self.snapshot.audit).into_any_element()
             }
-            Page::Settings => {
-                Self::lines("Settings (config.toml)", &self.snapshot.settings).into_any_element()
-            }
+            Page::Settings => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(Self::lines(
+                    "Settings (config.toml)",
+                    &self.snapshot.settings,
+                ))
+                .child(div().flex().child(Self::open_form_button(
+                    "set-setting",
+                    "Change setting",
+                    FormKind::SettingSet,
+                    cx,
+                )))
+                .into_any_element(),
         };
         let modal = self
             .approval_modal(cx)
             .map(gpui::IntoElement::into_any_element);
+        let form_panel = self.form_panel(cx).map(gpui::IntoElement::into_any_element);
         div()
             .flex()
             .size_full()
@@ -1350,6 +1762,7 @@ impl Render for VeytronUi {
             )
             .child(div().flex_1().p_8().child(content))
             .children(modal)
+            .children(form_panel)
     }
 }
 
@@ -1383,6 +1796,7 @@ fn screenshot(path: &str) {
                 busy: false,
                 bridge: Arc::new(ApprovalBridge::default()),
                 notice: None,
+                form: None,
             })
         })
         .expect("headless window");
@@ -1420,6 +1834,7 @@ fn main() {
                     busy: false,
                     bridge: Arc::new(ApprovalBridge::default()),
                     notice: None,
+                    form: None,
                 })
             },
         )
