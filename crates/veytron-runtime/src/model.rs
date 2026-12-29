@@ -34,6 +34,10 @@ pub enum ModelProviderKind {
     Anthropic,
     /// Cohere native Chat API v2.
     Cohere,
+    /// AWS Bedrock Converse API (`SigV4`).
+    Bedrock,
+    /// Google Vertex AI generateContent (service-account OAuth).
+    Vertex,
 }
 
 /// Where a provider runs. `Local` is only honest for loopback
@@ -968,6 +972,20 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "Hyperbolic",
         kind: ModelProviderKind::OpenAiCompatible,
         base_url: "https://api.hyperbolic.xyz/v1",
+        local: false,
+    },
+    ProviderPreset {
+        id: "bedrock",
+        name: "AWS Bedrock",
+        kind: ModelProviderKind::Bedrock,
+        base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        local: false,
+    },
+    ProviderPreset {
+        id: "vertex",
+        name: "Google Vertex AI",
+        kind: ModelProviderKind::Vertex,
+        base_url: "https://us-central1-aiplatform.googleapis.com",
         local: false,
     },
     ProviderPreset {

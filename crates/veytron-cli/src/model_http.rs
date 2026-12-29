@@ -213,6 +213,7 @@ pub struct ProviderReply {
 ///
 /// # Errors
 /// Normalized [`ModelError`]; raw provider bodies are never returned.
+#[allow(clippy::too_many_lines)]
 pub async fn chat(
     provider: &ModelProviderConfig,
     model: &ModelTrait,
@@ -256,6 +257,17 @@ pub async fn chat(
             ),
             gemini_payload(request),
         ),
+        ModelProviderKind::Bedrock => (
+            format!("{}/model/{}/converse", endpoint.path_prefix, model.model),
+            bedrock_payload(request),
+        ),
+        // Vertex base_url carries project/location/publisher prefix:
+        // https://{region}-aiplatform.googleapis.com/v1/projects/{p}/
+        // locations/{region}/publishers/google/models
+        ModelProviderKind::Vertex => (
+            format!("{}/{}:generateContent", endpoint.path_prefix, model.model),
+            gemini_payload(request),
+        ),
         ModelProviderKind::Ollama => {
             let mut payload = json!({
                 "model": model.model,
@@ -270,8 +282,18 @@ pub async fn chat(
         }
     };
     let body = serde_json::to_vec(&payload).unwrap_or_default();
+    let extra_headers: Vec<(String, String)> = match (provider.kind, secret) {
+        (ModelProviderKind::Bedrock, Some(secret)) => {
+            bedrock_headers(&endpoint.host, &path, &body, secret)?
+        }
+        (ModelProviderKind::Vertex, Some(secret)) => {
+            let token = vertex_access_token(secret, deadline, cancel.clone()).await?;
+            vec![("Authorization".to_owned(), format!("Bearer {token}"))]
+        }
+        _ => Vec::new(),
+    };
     let raw = tokio::select! {
-        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret, provider.kind)) => {
+        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret, provider.kind, &extra_headers)) => {
             result.map_err(|_| ModelError::Provider {
                 kind: ErrorKind::Timeout,
                 message: "model provider call timed out".into(),
@@ -312,9 +334,10 @@ pub async fn chat(
                 parse_openai_reply(&text)
             }
         }
-        ModelProviderKind::Gemini => parse_gemini_reply(&text),
+        ModelProviderKind::Gemini | ModelProviderKind::Vertex => parse_gemini_reply(&text),
         ModelProviderKind::Anthropic => parse_anthropic_reply(&text),
         ModelProviderKind::Cohere => parse_cohere_reply(&text),
+        ModelProviderKind::Bedrock => parse_bedrock_reply(&text),
         ModelProviderKind::Ollama => {
             if request.stream {
                 parse_ollama_stream(&text)
@@ -331,6 +354,7 @@ async fn http_post(
     body: &[u8],
     secret: Option<&SecretValue>,
     kind: ModelProviderKind,
+    extra_headers: &[(String, String)],
 ) -> Result<(u16, Vec<u8>), ModelError> {
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
@@ -339,7 +363,15 @@ async fn http_post(
         endpoint.host,
         body.len()
     );
-    if let Some(secret) = secret {
+    {
+        use std::fmt::Write as _;
+        for (name, value) in extra_headers {
+            let _ = write!(request, "{name}: {value}\r\n");
+        }
+    }
+    if let Some(secret) = secret
+        && !matches!(kind, ModelProviderKind::Bedrock | ModelProviderKind::Vertex)
+    {
         use std::fmt::Write as _;
         if kind == ModelProviderKind::Gemini {
             let _ = write!(request, "x-goog-api-key: {}\r\n", secret.expose());
@@ -725,7 +757,7 @@ async fn post_json(
     let path = format!("{}{path_suffix}", endpoint.path_prefix);
     let body = serde_json::to_vec(payload).unwrap_or_default();
     let raw = tokio::select! {
-        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret, provider.kind)) => {
+        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret, provider.kind, &[])) => {
             result.map_err(|_| ModelError::Provider {
                 kind: ErrorKind::Timeout,
                 message: "model provider call timed out".into(),
@@ -781,9 +813,10 @@ pub async fn embed(
             ("/embeddings", json!({"model": model.model, "input": texts}))
         }
         ModelProviderKind::Ollama => ("/api/embed", json!({"model": model.model, "input": texts})),
-        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => {
-            ("/embed", json!({"model": model.model, "input": texts}))
-        }
+        ModelProviderKind::Anthropic
+        | ModelProviderKind::Cohere
+        | ModelProviderKind::Bedrock
+        | ModelProviderKind::Vertex => ("/embed", json!({"model": model.model, "input": texts})),
         ModelProviderKind::Gemini => (
             // Path is rebuilt below; batchEmbedContents is model-scoped.
             "/v1beta/models",
@@ -807,7 +840,10 @@ pub async fn embed(
             .map(|rows| rows.iter().map(|row| row["embedding"].clone()).collect())
             .unwrap_or_default(),
         ModelProviderKind::Ollama => reply["embeddings"].as_array().cloned().unwrap_or_default(),
-        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => Vec::new(),
+        ModelProviderKind::Anthropic
+        | ModelProviderKind::Cohere
+        | ModelProviderKind::Bedrock
+        | ModelProviderKind::Vertex => Vec::new(),
         ModelProviderKind::Gemini => reply["embeddings"]
             .as_array()
             .map(|rows| rows.iter().map(|row| row["values"].clone()).collect())
@@ -861,7 +897,10 @@ pub async fn vision(
                 }],
             }),
         ),
-        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => (
+        ModelProviderKind::Anthropic
+        | ModelProviderKind::Cohere
+        | ModelProviderKind::Bedrock
+        | ModelProviderKind::Vertex => (
             "/chat/completions",
             json!({"model": model.model, "messages": []}),
         ),
@@ -907,7 +946,10 @@ pub async fn vision(
     let text = match provider.kind {
         ModelProviderKind::OpenAiCompatible => reply["choices"][0]["message"]["content"].as_str(),
         ModelProviderKind::Ollama => reply["message"]["content"].as_str(),
-        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => None,
+        ModelProviderKind::Anthropic
+        | ModelProviderKind::Cohere
+        | ModelProviderKind::Bedrock
+        | ModelProviderKind::Vertex => None,
         ModelProviderKind::Gemini => {
             gemini_text = reply["candidates"][0]["content"]["parts"]
                 .as_array()
@@ -1436,4 +1478,323 @@ fn parse_cohere_reply(text: &str) -> Result<ProviderReply, ModelError> {
             .map(str::to_owned),
         streamed_chunks: 0,
     })
+}
+
+/// AWS `SigV4` signing for Bedrock. Secret format:
+/// `access_key:secret_key` or `access_key:secret_key:session_token`,
+/// stored only in the OS keychain.
+fn bedrock_headers(
+    host: &str,
+    path: &str,
+    body: &[u8],
+    secret: &SecretValue,
+) -> Result<Vec<(String, String)>, ModelError> {
+    use sha2::{Digest, Sha256};
+    let parts: Vec<&str> = secret.expose().splitn(3, ':').collect();
+    if parts.len() < 2 {
+        return Err(ModelError::InvalidConfig(
+            "bedrock secret must be access_key:secret_key[:session_token]".into(),
+        ));
+    }
+    let region = host
+        .strip_prefix("bedrock-runtime.")
+        .and_then(|rest| rest.split('.').next())
+        .unwrap_or("us-east-1");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (date, datetime) = civil_from_unix(now);
+    let payload_hash = hex::encode(Sha256::digest(body));
+    let canonical_headers =
+        format!("content-type:application/json\nhost:{host}\nx-amz-date:{datetime}\n");
+    let signed_headers = "content-type;host;x-amz-date";
+    let canonical_request =
+        format!("POST\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/{region}/bedrock/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{datetime}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+    let hmac = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data)
+            .as_ref()
+            .to_vec()
+    };
+    let k_date = hmac(format!("AWS4{}", parts[1]).as_bytes(), date.as_bytes());
+    let k_region = hmac(&k_date, region.as_bytes());
+    let k_service = hmac(&k_region, b"bedrock");
+    let k_signing = hmac(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac(&k_signing, string_to_sign.as_bytes()));
+    let mut headers = vec![
+        ("x-amz-date".to_owned(), datetime),
+        (
+            "Authorization".to_owned(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+                parts[0]
+            ),
+        ),
+    ];
+    if let Some(token) = parts.get(2) {
+        headers.push(("x-amz-security-token".to_owned(), (*token).to_owned()));
+    }
+    Ok(headers)
+}
+
+/// (yyyymmdd, yyyymmddThhmmssZ) in UTC from unix seconds.
+fn civil_from_unix(seconds: u64) -> (String, String) {
+    let days = (seconds / 86_400).cast_signed();
+    let secs_of_day = seconds % 86_400;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let date = format!("{year:04}{m:02}{d:02}");
+    let datetime = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+        secs_of_day % 60
+    );
+    (date, datetime)
+}
+
+fn bedrock_payload(request: &ChatRequest) -> Value {
+    let mut messages = Vec::new();
+    let mut system = Vec::new();
+    for message in &request.messages {
+        match message.role.as_str() {
+            "system" => system.push(json!({"text": message.content})),
+            "tool" => messages.push(json!({
+                "role": "user",
+                "content": [{"toolResult": {
+                    "toolUseId": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": [{"text": message.content}],
+                }}],
+            })),
+            "assistant" if !message.tool_calls.is_empty() => {
+                let mut content = Vec::new();
+                if !message.content.is_empty() {
+                    content.push(json!({"text": message.content}));
+                }
+                for call in &message.tool_calls {
+                    content.push(json!({"toolUse": {
+                        "toolUseId": call.id,
+                        "name": encode_tool_name(&call.name),
+                        "input": call.arguments,
+                    }}));
+                }
+                messages.push(json!({"role": "assistant", "content": content}));
+            }
+            "assistant" => messages.push(json!({
+                "role": "assistant",
+                "content": [{"text": message.content}],
+            })),
+            _ => messages.push(json!({
+                "role": "user",
+                "content": [{"text": message.content}],
+            })),
+        }
+    }
+    let mut payload = json!({
+        "messages": messages,
+        "inferenceConfig": {"maxTokens": request.max_output_tokens},
+    });
+    if !system.is_empty() {
+        payload["system"] = Value::Array(system);
+    }
+    if !request.tools.is_empty() {
+        payload["toolConfig"] = json!({"tools": request.tools.iter().map(|tool| json!({
+            "toolSpec": {
+                "name": encode_tool_name(&tool.name),
+                "description": tool.description,
+                "inputSchema": {"json": tool.input_schema},
+            }
+        })).collect::<Vec<_>>()});
+    }
+    payload
+}
+
+fn parse_bedrock_reply(text: &str) -> Result<ProviderReply, ModelError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| ModelError::Unavailable("bedrock reply was not JSON".into()))?;
+    let mut reply_text = String::new();
+    let mut tool_calls = Vec::new();
+    for block in value
+        .pointer("/output/message/content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        if let Some(text) = block.get("text").and_then(Value::as_str) {
+            reply_text.push_str(text);
+        }
+        if let Some(call) = block.get("toolUse") {
+            tool_calls.push(ToolCall {
+                id: call
+                    .get("toolUseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                name: decode_tool_name(
+                    call.get("name").and_then(Value::as_str).unwrap_or_default(),
+                ),
+                arguments: call.get("input").cloned().unwrap_or_else(|| json!({})),
+            });
+        }
+    }
+    let usage = value.get("usage").cloned().unwrap_or(Value::Null);
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+    Ok(ProviderReply {
+        text: reply_text,
+        tool_calls,
+        usage: TokenUsage {
+            input_tokens: count("inputTokens"),
+            output_tokens: count("outputTokens"),
+        },
+        finish_reason: value
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        streamed_chunks: 0,
+    })
+}
+
+/// Vertex AI: secret is a service-account JSON (stored only in the OS
+/// keychain). Exchanges a signed JWT for an OAuth access token.
+async fn vertex_access_token(
+    secret: &SecretValue,
+    deadline: Duration,
+    cancel: CancellationToken,
+) -> Result<String, ModelError> {
+    use base64::Engine as _;
+    let account: Value = serde_json::from_str(secret.expose()).map_err(|_| {
+        ModelError::InvalidConfig("vertex secret must be service-account JSON".into())
+    })?;
+    let email = account["client_email"].as_str().unwrap_or_default();
+    let key_pem = account["private_key"].as_str().unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let header = b64(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = b64(json!({
+        "iss": email,
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "aud": "https://oauth2.googleapis.com/token",
+        "iat": now,
+        "exp": now + 3600,
+    })
+    .to_string()
+    .as_bytes());
+    let signing_input = format!("{header}.{claims}");
+    let signature = rsa_sign_rs256(key_pem, signing_input.as_bytes())?;
+    let jwt = format!("{signing_input}.{}", b64(&signature));
+    let endpoint = parse_endpoint("https://oauth2.googleapis.com")?;
+    let body =
+        format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}");
+    let raw = tokio::select! {
+        result = tokio::time::timeout(deadline, http_post_form(&endpoint, "/token", body.as_bytes())) => {
+            result.map_err(|_| ModelError::Provider {
+                kind: ErrorKind::Timeout,
+                message: "vertex token exchange timed out".into(),
+            })?
+        }
+        () = cancel.cancelled() => {
+            return Err(ModelError::Provider {
+                kind: ErrorKind::Cancelled,
+                message: "vertex token exchange cancelled".into(),
+            });
+        }
+    }?;
+    let (status, response) = raw;
+    if !(200..300).contains(&status) {
+        return Err(ModelError::Provider {
+            kind: ErrorKind::PermissionDenied,
+            message: format!("vertex token exchange returned HTTP {status}"),
+        });
+    }
+    let value: Value = serde_json::from_slice(&response).unwrap_or(Value::Null);
+    value["access_token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ModelError::Unavailable("vertex token response had no access_token".into()))
+}
+
+fn rsa_sign_rs256(key_pem: &str, data: &[u8]) -> Result<Vec<u8>, ModelError> {
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::pkcs8::DecodePrivateKey;
+    use rsa::signature::{SignatureEncoding, Signer};
+    let key = rsa::RsaPrivateKey::from_pkcs8_pem(key_pem)
+        .map_err(|_| ModelError::InvalidConfig("vertex private_key is not PKCS#8 PEM".into()))?;
+    let signing_key = SigningKey::<rsa::sha2::Sha256>::new(key);
+    Ok(signing_key.sign(data).to_bytes().into_vec())
+}
+
+async fn http_post_form(
+    endpoint: &Endpoint,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), ModelError> {
+    http_post(
+        endpoint,
+        path,
+        body,
+        None,
+        ModelProviderKind::Vertex,
+        &[(
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        )],
+    )
+    .await
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    use super::{bedrock_headers, civil_from_unix, parse_bedrock_reply};
+    use veytron_runtime::SecretValue;
+
+    #[test]
+    fn civil_time_is_correct() {
+        assert_eq!(civil_from_unix(0).1, "19700101T000000Z");
+        assert_eq!(civil_from_unix(1_798_541_311).0.len(), 8);
+    }
+
+    #[test]
+    fn bedrock_signing_produces_authorization() {
+        let secret =
+            SecretValue::new("AKIDEXAMPLE:wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into());
+        let headers = bedrock_headers(
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            "/model/anthropic.claude/converse",
+            b"{}",
+            &secret,
+        )
+        .expect("sign");
+        let auth = &headers[1].1;
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"));
+        assert!(auth.contains("/us-east-1/bedrock/aws4_request"));
+        assert!(auth.contains("Signature="));
+    }
+
+    #[test]
+    fn bedrock_reply_parses_tool_use() {
+        let reply = parse_bedrock_reply(
+            r#"{"output":{"message":{"content":[{"text":"hi"},{"toolUse":{"toolUseId":"t1","name":"agent_drun","input":{"agent":"glm","task":"x"}}}]}},"usage":{"inputTokens":10,"outputTokens":5},"stopReason":"tool_use"}"#,
+        )
+        .expect("parse");
+        assert_eq!(reply.text, "hi");
+        assert_eq!(reply.tool_calls[0].name, "agent.run");
+        assert_eq!(reply.usage.input_tokens, 10);
+    }
 }
