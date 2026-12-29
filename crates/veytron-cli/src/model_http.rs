@@ -334,11 +334,10 @@ pub async fn chat(
                 parse_openai_reply(&text)
             }
         }
-        ModelProviderKind::Gemini => parse_gemini_reply(&text),
+        ModelProviderKind::Gemini | ModelProviderKind::Vertex => parse_gemini_reply(&text),
         ModelProviderKind::Anthropic => parse_anthropic_reply(&text),
         ModelProviderKind::Cohere => parse_cohere_reply(&text),
         ModelProviderKind::Bedrock => parse_bedrock_reply(&text),
-        ModelProviderKind::Vertex => parse_gemini_reply(&text),
         ModelProviderKind::Ollama => {
             if request.stream {
                 parse_ollama_stream(&text)
@@ -1481,7 +1480,7 @@ fn parse_cohere_reply(text: &str) -> Result<ProviderReply, ModelError> {
     })
 }
 
-/// AWS SigV4 signing for Bedrock. Secret format:
+/// AWS `SigV4` signing for Bedrock. Secret format:
 /// `access_key:secret_key` or `access_key:secret_key:session_token`,
 /// stored only in the OS keychain.
 fn bedrock_headers(
@@ -1545,7 +1544,7 @@ fn bedrock_headers(
 
 /// (yyyymmdd, yyyymmddThhmmssZ) in UTC from unix seconds.
 fn civil_from_unix(seconds: u64) -> (String, String) {
-    let days = (seconds / 86_400) as i64;
+    let days = (seconds / 86_400).cast_signed();
     let secs_of_day = seconds % 86_400;
     // Howard Hinnant's civil-from-days algorithm.
     let z = days + 719_468;
