@@ -81,6 +81,7 @@ mod theme {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Chat,
+    Tools,
     Status,
     Agents,
     Workflows,
@@ -102,6 +103,8 @@ struct Snapshot {
     facts: Vec<String>,
     audit: Vec<String>,
     settings: Vec<String>,
+    tools: Vec<(String, String, String, String, String)>,
+    mcp: Vec<String>,
     error: Option<String>,
 }
 
@@ -236,6 +239,35 @@ fn load_snapshot() -> Snapshot {
                 .collect()
         })
         .unwrap_or_default();
+    if let Ok(registry) = store.load_registry() {
+        snapshot.tools = registry
+            .snapshot()
+            .all_offers()
+            .map(|offer| {
+                (
+                    offer.descriptor.id.as_str().to_owned(),
+                    offer.descriptor.title.clone(),
+                    offer.provider_id.as_str().to_owned(),
+                    format!("{:?}", offer.trust_tier),
+                    format!("{:?}", offer.health),
+                )
+            })
+            .collect();
+    }
+    if let Ok(servers) = store.mcp_servers() {
+        for server in servers {
+            snapshot
+                .mcp
+                .push(format!("{} — {}", server.server_id, server.argv.join(" ")));
+        }
+    }
+    if let Ok(servers) = store.remote_mcp_servers() {
+        for server in servers {
+            snapshot
+                .mcp
+                .push(format!("{} — {} (remote)", server.server_id, server.url));
+        }
+    }
     if let Ok(config) = veytron_cli::config::Config::load(&paths.data_dir) {
         snapshot.settings = veytron_cli::config::CONFIG_KEYS
             .iter()
@@ -435,6 +467,7 @@ impl VeytronUi {
         let active = self.page == page;
         let icon = match page {
             Page::Chat => "\u{25d0}",
+            Page::Tools => "\u{2692}",
             Page::Agents => "\u{25ce}",
             Page::Workflows => "\u{29c9}",
             Page::Status => "\u{25c9}",
@@ -1076,6 +1109,118 @@ impl Render for VeytronUi {
                 }
                 body.into_any_element()
             }
+            Page::Tools => {
+                let header = div()
+                    .flex()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(theme::faint())
+                    .child(div().w(px(220.0)).child("CAPABILITY"))
+                    .child(div().flex_1().child("TITLE"))
+                    .child(div().w(px(160.0)).child("PROVIDER"))
+                    .child(div().w(px(90.0)).child("TRUST"))
+                    .child(div().w(px(90.0)).child("HEALTH"));
+                let mut table = div()
+                    .flex()
+                    .flex_col()
+                    .rounded_2xl()
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .overflow_hidden()
+                    .child(header);
+                if self.snapshot.tools.is_empty() {
+                    table = table.child(
+                        div()
+                            .px_4()
+                            .py_4()
+                            .border_t_1()
+                            .border_color(theme::hover())
+                            .text_color(theme::muted())
+                            .child("No tools registered yet. Install a tool package or register an MCP server from the CLI."),
+                    );
+                }
+                for (capability, title, provider, trust, health) in &self.snapshot.tools {
+                    let healthy = health == "Healthy";
+                    table = table.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_4()
+                            .py_3()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(theme::hover())
+                            .child(
+                                div()
+                                    .w(px(220.0))
+                                    .text_sm()
+                                    .text_color(theme::text_strong())
+                                    .child(capability.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(theme::muted())
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(160.0))
+                                    .text_sm()
+                                    .text_color(theme::body())
+                                    .child(provider.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .text_xs()
+                                    .text_color(theme::secondary())
+                                    .child(trust.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
+                                        if healthy {
+                                            theme::success()
+                                        } else {
+                                            theme::accent()
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::secondary())
+                                            .child(health.clone()),
+                                    ),
+                            ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(theme::text_strong())
+                            .child("Tools"),
+                    )
+                    .child(div().text_color(theme::muted()).child(format!(
+                        "{} capabilities from registered providers. Policy decides what may run.",
+                        self.snapshot.tools.len()
+                    )))
+                    .child(table)
+                    .child(Self::lines("MCP servers", &self.snapshot.mcp))
+                    .into_any_element()
+            }
             Page::Workflows => self.workflow_canvas(cx).into_any_element(),
             Page::Activity => {
                 let mut body = div()
@@ -1163,6 +1308,7 @@ impl Render for VeytronUi {
                     )
                     .child(self.nav_item(Page::Chat, "Chat", cx))
                     .child(self.nav_item(Page::Agents, "Agents", cx))
+                    .child(self.nav_item(Page::Tools, "Tools", cx))
                     .child(self.nav_item(Page::Workflows, "Workflows", cx))
                     .child(
                         div()
@@ -1202,7 +1348,7 @@ impl Render for VeytronUi {
                             )),
                     ),
             )
-            .child(div().flex_1().p_5().child(content))
+            .child(div().flex_1().p_8().child(content))
             .children(modal)
     }
 }
@@ -1222,6 +1368,7 @@ fn screenshot(path: &str) {
                 page: match std::env::var("VEYTRON_UI_PAGE").as_deref() {
                     Ok("workflows") => Page::Workflows,
                     Ok("agents") => Page::Agents,
+                    Ok("tools") => Page::Tools,
                     Ok("status") => Page::Status,
                     Ok("activity") => Page::Activity,
                     Ok("facts") => Page::Facts,
