@@ -28,6 +28,8 @@ pub enum ModelProviderKind {
     OpenAiCompatible,
     /// Local Ollama `/api/chat` endpoint.
     Ollama,
+    /// Google Gemini native `generateContent` API.
+    Gemini,
 }
 
 /// Where a provider runs. `Local` is only honest for loopback
