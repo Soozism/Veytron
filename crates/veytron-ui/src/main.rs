@@ -382,9 +382,9 @@ impl VeytronUi {
             .rounded_md()
             .cursor_pointer()
             .when(active, |el| {
-                el.bg(rgb(0x2d_4a_7a)).text_color(rgb(0xff_ff_ff))
+                el.bg(rgb(0x1c_1c_1f)).text_color(rgb(0xff_ff_ff))
             })
-            .when(!active, |el| el.text_color(rgb(0xc8_d2_e0)))
+            .when(!active, |el| el.text_color(rgb(0xa1_a1_aa)))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
@@ -405,8 +405,8 @@ impl VeytronUi {
             .py_2()
             .rounded_md()
             .cursor_pointer()
-            .bg(rgb(0x2d_4a_7a))
-            .text_color(rgb(0xff_ff_ff))
+            .bg(rgb(0xe8_b3_4b))
+            .text_color(rgb(0x1a_14_05))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
     }
@@ -421,11 +421,11 @@ impl VeytronUi {
         if self.snapshot.workflow_defs.is_empty() {
             body = body.child(
                 div()
-                    .text_color(rgb(0x8a_94_a6))
+                    .text_color(rgb(0x8e_8e_93))
                     .child("No workflows registered yet. Schedules:"),
             );
             for line in &self.snapshot.workflows {
-                body = body.child(div().text_color(rgb(0xd6_de_ea)).child(line.clone()));
+                body = body.child(div().text_color(rgb(0xd4_d4_d8)).child(line.clone()));
             }
             return body;
         }
@@ -442,23 +442,23 @@ impl VeytronUi {
                     veytron_runtime::StepBody::Capability { capability_id, .. } => (
                         "capability",
                         capability_id.as_str().to_owned(),
-                        0x2d_4a_7a_u32,
+                        0xe8_b3_4b_u32,
                     ),
                     veytron_runtime::StepBody::Condition {
                         reference, skip_to, ..
                     } => (
                         "condition",
                         format!("{reference} -> {}", skip_to.as_deref().unwrap_or("end")),
-                        0x7a_5a_2d,
+                        0x8a_6d_3b,
                     ),
                     veytron_runtime::StepBody::Delay { delay_ms } => {
-                        ("delay", format!("{delay_ms} ms"), 0x3a_3f_4a)
+                        ("delay", format!("{delay_ms} ms"), 0x2e_2e_33)
                     }
                     veytron_runtime::StepBody::WaitEvent { topic, .. } => {
-                        ("wait event", topic.clone(), 0x3a_3f_4a)
+                        ("wait event", topic.clone(), 0x2e_2e_33)
                     }
                     veytron_runtime::StepBody::Agent { agent, .. } => {
-                        ("agent", agent.clone(), 0x4a_2d_7a)
+                        ("agent", agent.clone(), 0x5b_4a_8a)
                     }
                 };
                 body = body.child(
@@ -485,13 +485,13 @@ impl VeytronUi {
                                 .px_3()
                                 .py_2()
                                 .rounded_md()
-                                .bg(rgb(0x1e_26_38))
+                                .bg(rgb(0x16_16_18))
                                 .child(
                                     div()
                                         .text_color(rgb(0xff_ff_ff))
                                         .child(format!("{} \u{b7} {kind}", step.id)),
                                 )
-                                .child(div().text_color(rgb(0x8a_94_a6)).child(detail)),
+                                .child(div().text_color(rgb(0x8e_8e_93)).child(detail)),
                         ),
                 );
                 if index + 1 < total {
@@ -500,7 +500,7 @@ impl VeytronUi {
                             .ml(px(16.0))
                             .w(px(2.0))
                             .h(px(22.0))
-                            .bg(rgb(0x3a_44_5c)),
+                            .bg(rgb(0x2a_2a_2e)),
                     );
                 }
             }
@@ -515,74 +515,137 @@ impl VeytronUi {
             .gap_1()
             .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child(title));
         if lines.is_empty() {
-            body = body.child(div().text_color(rgb(0x8a_94_a6)).child("nothing here yet"));
+            body = body.child(div().text_color(rgb(0x8e_8e_93)).child("nothing here yet"));
         }
         for line in lines {
-            body = body.child(div().text_color(rgb(0xd6_de_ea)).child(line.clone()));
+            body = body.child(div().text_color(rgb(0xd4_d4_d8)).child(line.clone()));
         }
         body
     }
 
+    #[allow(clippy::too_many_lines)]
     fn chat_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut messages = div().flex().flex_col().gap_2().flex_1();
+        let mut messages = div().flex().flex_col().gap_4().flex_1();
         if self.chat.is_empty() {
             messages = messages.child(
                 div()
-                    .text_color(rgb(0x8a_94_a6))
-                    .child("Ask the main agent to do something. Approvals appear here."),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .pt_24()
+                    .child(
+                        div()
+                            .text_3xl()
+                            .text_color(rgb(0xff_ff_ff))
+                            .child("What should the main agent do?"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(0x8e_8e_93))
+                            .child("Approvals appear here before anything sensitive runs."),
+                    ),
             );
         }
         for (mine, text) in &self.chat {
             messages = messages.child(
                 div().flex().when(*mine, gpui::Styled::justify_end).child(
                     div()
-                        .max_w(px(640.0))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .when(*mine, |el| el.bg(rgb(0x2d_4a_7a)))
-                        .when(!*mine, |el| el.bg(rgb(0x22_2a_3a)))
-                        .text_color(rgb(0xff_ff_ff))
+                        .max_w(px(620.0))
+                        .px_4()
+                        .py_3()
+                        .rounded_2xl()
+                        .when(*mine, |el| {
+                            el.bg(rgb(0x1c_1c_1f))
+                                .border_1()
+                                .border_color(rgb(0x2a_2a_2e))
+                        })
+                        .text_color(rgb(0xec_ec_ec))
                         .child(text.clone()),
                 ),
             );
         }
         if self.busy {
-            messages = messages.child(div().text_color(rgb(0x8a_94_a6)).child("working…"));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .gap_3()
-            .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child("Chat"))
-            .child(messages)
-            .child(
+            messages = messages.child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_2()
                     .child(
                         div()
-                            .id("chat-input")
-                            .track_focus(&self.focus)
-                            .flex_1()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0x22_2a_3a))
-                            .border_1()
-                            .border_color(rgb(0x3a_46_5e))
-                            .text_color(rgb(0xff_ff_ff))
-                            .child(if self.input.is_empty() {
-                                "Type a task and press Enter".to_owned()
-                            } else {
-                                self.input.clone()
-                            }),
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(0xe8_b3_4b)),
                     )
-                    .child(Self::button("send", "Send", cx, |this, cx| {
-                        this.send_chat(cx);
-                    })),
-            )
+                    .child(div().text_color(rgb(0x8e_8e_93)).child("working\u{2026}")),
+            );
+        }
+        div().flex().justify_center().size_full().child(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(700.0))
+                .size_full()
+                .gap_3()
+                .child(messages)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_2xl()
+                        .bg(rgb(0x16_16_18))
+                        .border_1()
+                        .border_color(rgb(0x2a_2a_2e))
+                        .child(
+                            div()
+                                .id("chat-input")
+                                .track_focus(&self.focus)
+                                .px_2()
+                                .py_1()
+                                .text_color(if self.input.is_empty() {
+                                    rgb(0x6b_6b_72)
+                                } else {
+                                    rgb(0xff_ff_ff)
+                                })
+                                .child(if self.input.is_empty() {
+                                    "Ask the main agent\u{2026}".to_owned()
+                                } else {
+                                    self.input.clone()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(rgb(0x1c_1c_1f))
+                                        .border_1()
+                                        .border_color(rgb(0x2a_2a_2e))
+                                        .text_xs()
+                                        .text_color(rgb(0xa1_a1_aa))
+                                        .child("main agent"),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x6b_6b_72))
+                                        .child("Enter to send"),
+                                )
+                                .child(Self::button("send", "Send", cx, |this, cx| {
+                                    this.send_chat(cx);
+                                })),
+                        ),
+                ),
+        )
     }
 
     fn approval_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -612,16 +675,16 @@ impl VeytronUi {
                         .w(px(520.0))
                         .p_5()
                         .rounded_lg()
-                        .bg(rgb(0x1e_26_38))
+                        .bg(rgb(0x16_16_18))
                         .border_1()
-                        .border_color(rgb(0x3a_46_5e))
+                        .border_color(rgb(0x26_26_2a))
                         .child(
                             div()
                                 .text_xl()
                                 .text_color(rgb(0xff_ff_ff))
                                 .child("Approval required"),
                         )
-                        .child(div().text_color(rgb(0xd6_de_ea)).child(summary))
+                        .child(div().text_color(rgb(0xd4_d4_d8)).child(summary))
                         .child(
                             div()
                                 .flex()
@@ -694,7 +757,7 @@ impl Render for VeytronUi {
                 if self.snapshot.agents.is_empty() {
                     body = body.child(
                         div()
-                            .text_color(rgb(0x8a_94_a6))
+                            .text_color(rgb(0x8e_8e_93))
                             .child("no agents registered yet"),
                     );
                 }
@@ -707,7 +770,7 @@ impl Render for VeytronUi {
                             .gap_3()
                             .child(
                                 div()
-                                    .text_color(rgb(0xd6_de_ea))
+                                    .text_color(rgb(0xd4_d4_d8))
                                     .child(format!("{label} ({id})")),
                             )
                             .when(is_main, |el| {
@@ -715,7 +778,7 @@ impl Render for VeytronUi {
                                     div()
                                         .px_2()
                                         .rounded_md()
-                                        .bg(rgb(0x2d_4a_7a))
+                                        .bg(rgb(0xe8_b3_4b))
                                         .text_color(rgb(0xff_ff_ff))
                                         .child("main"),
                                 )
@@ -728,8 +791,8 @@ impl Render for VeytronUi {
                                         .py_1()
                                         .rounded_md()
                                         .cursor_pointer()
-                                        .bg(rgb(0x22_2a_3a))
-                                        .text_color(rgb(0xd6_de_ea))
+                                        .bg(rgb(0x16_16_18))
+                                        .text_color(rgb(0xd4_d4_d8))
                                         .child("Make main")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.notice = Some(designate(&id_for_click));
@@ -741,7 +804,7 @@ impl Render for VeytronUi {
                     );
                 }
                 if let Some(notice) = &self.notice {
-                    body = body.child(div().text_color(rgb(0x8a_94_a6)).child(notice.clone()));
+                    body = body.child(div().text_color(rgb(0x8e_8e_93)).child(notice.clone()));
                 }
                 body.into_any_element()
             }
@@ -762,7 +825,7 @@ impl Render for VeytronUi {
                             .child(
                                 div()
                                     .w(px(140.0))
-                                    .text_color(rgb(0xd6_de_ea))
+                                    .text_color(rgb(0xd4_d4_d8))
                                     .child(app.clone()),
                             )
                             .child(
@@ -770,7 +833,7 @@ impl Render for VeytronUi {
                                     .h(px(12.0))
                                     .w(px(420.0 * fraction))
                                     .rounded_md()
-                                    .bg(rgb(0x2d_4a_7a)),
+                                    .bg(rgb(0xe8_b3_4b)),
                             ),
                     );
                 }
@@ -790,7 +853,7 @@ impl Render for VeytronUi {
         div()
             .flex()
             .size_full()
-            .bg(rgb(0x14_18_22))
+            .bg(rgb(0x0a_0a_0b))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.on_key(event, cx);
             }))
@@ -799,24 +862,73 @@ impl Render for VeytronUi {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .w(px(210.0))
+                    .w(px(232.0))
                     .p_3()
-                    .bg(rgb(0x1a_20_2e))
+                    .bg(rgb(0x10_10_12))
+                    .border_r_1()
+                    .border_color(rgb(0x1e_1e_21))
                     .child(
                         div()
-                            .text_2xl()
-                            .text_color(rgb(0xff_ff_ff))
-                            .pb_3()
-                            .child("Veytron"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .pt_1()
+                            .pb_4()
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded_md()
+                                    .bg(rgb(0xe8_b3_4b))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(0x1a_14_05))
+                                    .child("V"),
+                            )
+                            .child(div().text_lg().text_color(rgb(0xff_ff_ff)).child("Veytron")),
                     )
                     .child(self.nav_item(Page::Chat, "Chat", cx))
-                    .child(self.nav_item(Page::Status, "Status", cx))
                     .child(self.nav_item(Page::Agents, "Agents", cx))
                     .child(self.nav_item(Page::Workflows, "Workflows", cx))
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_4()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(rgb(0x6b_6b_72))
+                            .child("SYSTEM"),
+                    )
+                    .child(self.nav_item(Page::Status, "Status", cx))
                     .child(self.nav_item(Page::Activity, "Activity", cx))
                     .child(self.nav_item(Page::Facts, "Facts", cx))
                     .child(self.nav_item(Page::Audit, "Audit", cx))
-                    .child(self.nav_item(Page::Settings, "Settings", cx)),
+                    .child(self.nav_item(Page::Settings, "Settings", cx))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
+                                if self.snapshot.daemon_running {
+                                    rgb(0x4c_de_80)
+                                } else {
+                                    rgb(0x6b_6b_72)
+                                },
+                            ))
+                            .child(div().text_xs().text_color(rgb(0x8e_8e_93)).child(
+                                if self.snapshot.daemon_running {
+                                    "daemon running".to_owned()
+                                } else {
+                                    "daemon stopped".to_owned()
+                                },
+                            )),
+                    ),
             )
             .child(div().flex_1().p_5().child(content))
             .children(modal)
