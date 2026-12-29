@@ -60,8 +60,8 @@ pub use workflow::{
     MAX_RUN_CAP_MS, MAX_STEPS, NoEventWaiter, OnFailure, RegisteredWorkflow, RunRecord, RunState,
     ScopeConstraint, Step, StepBody, StepFailure, StepInvocation, StepOutput, StepRecord,
     StepRunner, StepScope, StepState, SystemClock, ValidationIssue, WorkflowDefinition,
-    WorkflowEngine, WorkflowError, WorkflowJournal, check_scope, resolve_value,
-    validate_definition,
+    WorkflowEngine, WorkflowError, WorkflowInstance, WorkflowJournal, WorkflowTrigger, check_scope,
+    resolve_value, validate_definition,
 };
 
 pub use agent::{

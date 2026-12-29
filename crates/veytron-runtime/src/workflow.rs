@@ -2571,3 +2571,77 @@ enum StepFlow {
     JumpTo(String),
     EndRun,
 }
+
+/// What signals a workflow instance to run. Triggers only signal;
+/// they never execute steps themselves. Time is one trigger among
+/// others: one-shot, scheduled, event-driven, loop and streaming
+/// workflows are one architecture with different triggers (#132).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowTrigger {
+    /// Run only when the user asks.
+    Manual,
+    /// Run every `interval_ms` (clock trigger).
+    Interval {
+        /// Milliseconds between runs (minimum 1000).
+        interval_ms: u64,
+    },
+    /// Run when an event on `topic` arrives.
+    Event {
+        /// Event topic to listen on.
+        topic: String,
+    },
+    /// Continuous loop: rerun after `pause_ms` until stopped or
+    /// `max_iterations` reached (0 = until stopped).
+    Loop {
+        /// Pause between iterations in milliseconds.
+        pause_ms: u64,
+        /// Iteration cap; 0 means until stopped.
+        max_iterations: u64,
+    },
+}
+
+impl WorkflowTrigger {
+    /// Validates trigger parameters.
+    ///
+    /// # Errors
+    /// Message naming the invalid parameter.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Manual | Self::Loop { .. } => Ok(()),
+            Self::Interval { interval_ms } if *interval_ms >= 1000 => Ok(()),
+            Self::Interval { .. } => Err("interval_ms must be at least 1000".into()),
+            Self::Event { topic } if !topic.trim().is_empty() => Ok(()),
+            Self::Event { .. } => Err("event topic must not be empty".into()),
+        }
+    }
+}
+
+/// One live instance of a workflow template. The template is shared;
+/// variables, state, trigger and grants belong to the instance, so
+/// e.g. a git-pull template can have one instance per repo/branch
+/// with its own repo name, local path and branch (#132).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowInstance {
+    /// Stable instance id.
+    pub instance_id: String,
+    /// Template workflow id.
+    pub workflow_id: String,
+    /// Template version.
+    pub version: String,
+    /// Per-instance variables (fixed at creation). Secrets are never
+    /// variables; they reference keychain names only.
+    pub variables: Value,
+    /// Persistent state kept between runs.
+    pub state: Value,
+    /// What signals this instance.
+    pub trigger: WorkflowTrigger,
+    /// `active` or `stopped`.
+    pub status: String,
+    /// Resource cap: maximum runs per hour (0 = no cap beyond trigger).
+    pub max_runs_per_hour: u64,
+    /// Runs completed so far.
+    pub run_count: u64,
+    /// Last run start, unix ms.
+    pub last_run_at_ms: Option<i64>,
+}

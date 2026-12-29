@@ -85,6 +85,20 @@ pub enum InternalGrant {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        13,
+        "CREATE TABLE workflow_instances (
+            instance_id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            instance_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );
+        CREATE INDEX idx_instances_status ON workflow_instances(status);",
+    ),
+    (
         12,
         "CREATE TABLE remote_mcp_servers (
             server_id TEXT PRIMARY KEY,

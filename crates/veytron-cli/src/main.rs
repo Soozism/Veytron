@@ -636,6 +636,36 @@ enum WorkflowAction {
     },
     /// List recent runs.
     Runs,
+    /// Create a live instance of a registered workflow template with
+    /// per-instance variables and a trigger (#132).
+    InstanceCreate {
+        /// Instance id.
+        instance_id: String,
+        /// Template workflow id.
+        workflow_id: String,
+        /// JSON variables file for this instance.
+        #[arg(long)]
+        variables_file: Option<PathBuf>,
+        /// Trigger: manual, interval:<ms>, event:<topic>,
+        /// loop form with pause and max iterations.
+        #[arg(long, default_value = "manual")]
+        trigger: String,
+        /// Resource cap: maximum runs per hour (0 = no cap).
+        #[arg(long, default_value_t = 0)]
+        max_runs_per_hour: u64,
+    },
+    /// List live workflow instances.
+    InstanceList,
+    /// Run one instance now.
+    InstanceRun {
+        /// Instance id.
+        instance_id: String,
+    },
+    /// Stop a live instance (state and history remain).
+    InstanceStop {
+        /// Instance id.
+        instance_id: String,
+    },
     /// Register the daily-report workflow and its workday schedule
     /// (interactive terminal + explicit confirmation + OS
     /// re-authentication).
@@ -2124,6 +2154,45 @@ async fn run_workflow(paths: &DaemonPaths, action: WorkflowAction) -> anyhow::Re
                 .collect();
             println!("{}", json_pretty(&summaries)?);
         }
+        WorkflowAction::InstanceCreate {
+            instance_id,
+            workflow_id,
+            variables_file,
+            trigger,
+            max_runs_per_hour,
+        } => {
+            let variables = match &variables_file {
+                Some(file) => read_json_file::<serde_json::Value>(file)?,
+                None => serde_json::json!({}),
+            };
+            let trigger = parse_workflow_trigger(&trigger)?;
+            let instance = automation.create_instance(
+                &instance_id,
+                &workflow_id,
+                variables,
+                trigger,
+                max_runs_per_hour,
+            )?;
+            println!("{}", json_pretty(&instance)?);
+        }
+        WorkflowAction::InstanceList => {
+            let store = automation.store();
+            let guard = store.lock().map_err(|_| anyhow::anyhow!("store lock"))?;
+            println!("{}", json_pretty(&guard.list_instances()?)?);
+        }
+        WorkflowAction::InstanceRun { instance_id } => {
+            let run = automation
+                .run_instance(&instance_id, serde_json::json!({"manual": true}))
+                .await?;
+            println!(
+                "{}",
+                json_pretty(&veytron_cli::automation::summarize_run(&run))?
+            );
+        }
+        WorkflowAction::InstanceStop { instance_id } => {
+            automation.stop_instance(&instance_id)?;
+            println!("stopped {}", sanitize_text(&instance_id));
+        }
         WorkflowAction::DailyReportSetup {
             report_dir,
             timezone,
@@ -2671,4 +2740,25 @@ fn audited_update_reauth(
         std::sync::Arc::new(std::sync::Mutex::new(store)),
         correlation_id,
     )
+}
+
+fn parse_workflow_trigger(raw: &str) -> anyhow::Result<veytron_runtime::WorkflowTrigger> {
+    use veytron_runtime::WorkflowTrigger;
+    let parts: Vec<&str> = raw.split(':').collect();
+    match parts.as_slice() {
+        ["manual"] => Ok(WorkflowTrigger::Manual),
+        ["interval", ms] => Ok(WorkflowTrigger::Interval {
+            interval_ms: ms.parse()?,
+        }),
+        ["event", topic] => Ok(WorkflowTrigger::Event {
+            topic: (*topic).to_owned(),
+        }),
+        ["loop", pause, max] => Ok(WorkflowTrigger::Loop {
+            pause_ms: pause.parse()?,
+            max_iterations: max.parse()?,
+        }),
+        _ => anyhow::bail!(
+            "trigger must be manual, interval:<ms>, event:<topic> or loop:<pause_ms>:<max>"
+        ),
+    }
 }
