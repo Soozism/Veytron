@@ -1,0 +1,67 @@
+[package]
+name = "veytron-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Veytron daemon and command line interface"
+
+[[bin]]
+name = "veytron"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+# Exposes the key-injecting update layer (`*_with_key_for_test`) to
+# this crate's integration tests only. Production builds must never
+# enable it: the public API accepts only the pinned update key.
+test-support = []
+
+[dev-dependencies]
+veytron-cli = { path = ".", features = ["test-support"] }
+
+[dependencies]
+veytron-core.workspace = true
+veytron-runtime.workspace = true
+veytron-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+directories.workspace = true
+sha2.workspace = true
+ring.workspace = true
+hex.workspace = true
+jiff.workspace = true
+semver.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+keyring.workspace = true
+flate2.workspace = true
+blake2.workspace = true
+base64.workspace = true
+rsa.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+rlimit.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-future.workspace = true
