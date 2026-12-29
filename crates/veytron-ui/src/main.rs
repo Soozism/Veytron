@@ -578,14 +578,14 @@ impl VeytronUi {
             .py_2()
             .rounded_full()
             .cursor_pointer()
-            .bg(rgb(0x14_14_16))
+            .bg(rgb(0x141416))
             .border_1()
             .border_color(rgb(0x2a_2a_2e))
             .text_sm()
             .text_color(rgb(0xd4_d4_d8))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.input = label.to_owned();
+                label.clone_into(&mut this.input);
                 cx.notify();
             }))
     }
