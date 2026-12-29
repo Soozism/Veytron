@@ -578,7 +578,7 @@ impl VeytronUi {
             .py_2()
             .rounded_full()
             .cursor_pointer()
-            .bg(rgb(0x141416))
+            .bg(rgb(0x0014_1416))
             .border_1()
             .border_color(rgb(0x2a_2a_2e))
             .text_sm()
