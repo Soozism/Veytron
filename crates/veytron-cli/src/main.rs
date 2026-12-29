@@ -769,6 +769,37 @@ enum PolicyAction {
 
 #[derive(Debug, Subcommand)]
 enum McpAction {
+    /// Register a remote MCP server (streamable HTTP); with OAuth
+    /// endpoints, runs the authorization-code + PKCE flow and
+    /// stores tokens in the OS keychain only.
+    RemoteRegister {
+        /// Stable server id.
+        #[arg(long)]
+        server_id: String,
+        /// Remote MCP endpoint URL (https; loopback http allowed).
+        #[arg(long)]
+        url: String,
+        /// OAuth authorization endpoint.
+        #[arg(long)]
+        authorization_endpoint: Option<String>,
+        /// OAuth token endpoint.
+        #[arg(long)]
+        token_endpoint: Option<String>,
+        /// OAuth client id (public client, PKCE).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Confirm registering this remote endpoint.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// List registered remote MCP servers.
+    RemoteList,
+    /// Initialize a registered remote MCP server and list its tools.
+    RemoteDiscover {
+        /// Stable server id.
+        #[arg(long)]
+        server_id: String,
+    },
     /// Confirm the command, discover tools/resources, print the catalog.
     Discover {
         /// Stable server install id.
@@ -1726,8 +1757,107 @@ async fn run_tool(paths: &DaemonPaths, action: ToolAction) -> anyhow::Result<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
     match action {
+        McpAction::RemoteRegister {
+            server_id,
+            url,
+            authorization_endpoint,
+            token_endpoint,
+            client_id,
+            confirm,
+        } => {
+            if !confirm {
+                anyhow::bail!("remote registration requires --confirm");
+            }
+            veytron_cli::remote_mcp::validate_remote_url(&url)?;
+            let record = veytron_cli::store::RemoteMcpRecord {
+                server_id: server_id.clone(),
+                url: url.clone(),
+                authorization_endpoint: authorization_endpoint.clone(),
+                token_endpoint: token_endpoint.clone(),
+                client_id: client_id.clone(),
+            };
+            if let (Some(auth), Some(token), Some(client)) =
+                (&authorization_endpoint, &token_endpoint, &client_id)
+            {
+                let (listener, redirect_uri) = veytron_cli::remote_mcp::bind_callback().await?;
+                let pkce = veytron_cli::remote_mcp::pkce();
+                let state = veytron_cli::remote_mcp::oauth_state();
+                let auth_url = veytron_cli::remote_mcp::authorization_url(
+                    auth,
+                    client,
+                    &redirect_uri,
+                    &state,
+                    &pkce.challenge,
+                    &url,
+                );
+                eprintln!("open this URL to authorize:\n{auth_url}");
+                let code = veytron_cli::remote_mcp::wait_callback(listener, &state).await?;
+                let tokens = veytron_cli::remote_mcp::exchange_code(
+                    token,
+                    client,
+                    &code,
+                    &redirect_uri,
+                    &pkce.verifier,
+                    &url,
+                )
+                .await?;
+                let secrets = veytron_cli::keychain::KeychainSecretStore;
+                veytron_runtime::SecretStore::set(
+                    &secrets,
+                    &format!("mcp-remote:{server_id}:access"),
+                    &veytron_runtime::SecretValue::new(tokens.access_token.into_bytes()),
+                )?;
+                if let Some(refresh) = tokens.refresh_token {
+                    veytron_runtime::SecretStore::set(
+                        &secrets,
+                        &format!("mcp-remote:{server_id}:refresh"),
+                        &veytron_runtime::SecretValue::new(refresh.into_bytes()),
+                    )?;
+                }
+            }
+            let mut store = veytron_cli::store::Store::open(&paths.db())?;
+            store.register_remote_mcp_with_audit(
+                &record,
+                &serde_json::json!({"url": url}).to_string(),
+            )?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({"registered": server_id, "url": url}))?
+            );
+        }
+        McpAction::RemoteList => {
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::to_value(store.remote_mcp_servers()?)?)?
+            );
+        }
+        McpAction::RemoteDiscover { server_id } => {
+            let store = veytron_cli::store::Store::open(&paths.db())?;
+            let record = store
+                .remote_mcp_servers()?
+                .into_iter()
+                .find(|record| record.server_id == server_id)
+                .ok_or_else(|| anyhow::anyhow!("no remote MCP server {server_id}"))?;
+            let secrets = veytron_cli::keychain::KeychainSecretStore;
+            let bearer = veytron_runtime::SecretStore::get(
+                &secrets,
+                &format!("mcp-remote:{server_id}:access"),
+            )
+            .ok()
+            .map(|secret| secret.expose().to_owned());
+            let mut client =
+                veytron_cli::remote_mcp::RemoteMcpClient::new(record.url.clone(), bearer);
+            let server = client.initialize().await?;
+            let tools = client.list_tools().await?;
+            println!(
+                "{}",
+                json_pretty(&serde_json::json!({"server": server, "tools": tools}))?
+            );
+        }
         McpAction::Register {
             server_id,
             schemes,

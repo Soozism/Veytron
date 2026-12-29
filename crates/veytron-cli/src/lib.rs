@@ -33,6 +33,7 @@ pub mod model_http;
 pub mod native_tool;
 pub mod providers;
 pub mod reauth;
+pub mod remote_mcp;
 pub mod secret_input;
 pub mod store;
 pub mod surface;

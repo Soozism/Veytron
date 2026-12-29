@@ -85,6 +85,19 @@ pub enum InternalGrant {
 /// Ordered schema migrations. Append-only: never edit a shipped migration.
 const MIGRATIONS: &[(i64, &str)] = &[
     (
+        12,
+        "CREATE TABLE remote_mcp_servers (
+            server_id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            authorization_endpoint TEXT,
+            token_endpoint TEXT,
+            client_id TEXT,
+            created_at_unix_ms INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            device_id TEXT NOT NULL
+        );",
+    ),
+    (
         11,
         "CREATE TABLE facts (
             id TEXT PRIMARY KEY,
@@ -488,6 +501,23 @@ pub struct McpServerRecord {
     pub sampling_max_requests: Option<u32>,
     /// Sampling cost cap in micro-units.
     pub sampling_max_cost_micros: Option<u64>,
+}
+
+/// One registered remote MCP server (#109). Tokens are never in
+/// this record: they live in the OS keychain under
+/// `mcp-remote:<server_id>:access` / `:refresh`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteMcpRecord {
+    /// Stable server id.
+    pub server_id: String,
+    /// Streamable-HTTP endpoint URL (https, loopback http allowed).
+    pub url: String,
+    /// OAuth authorization endpoint, when OAuth is used.
+    pub authorization_endpoint: Option<String>,
+    /// OAuth token endpoint, when OAuth is used.
+    pub token_endpoint: Option<String>,
+    /// OAuth client id (public client, PKCE).
+    pub client_id: Option<String>,
 }
 
 /// One installed native tool package (#82). The public key pinned
@@ -1477,6 +1507,69 @@ impl Store {
         Ok(records)
     }
 
+    /// Registers one remote MCP server with its audit record in a
+    /// single transaction (#109).
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn register_remote_mcp_with_audit(
+        &mut self,
+        record: &RemoteMcpRecord,
+        detail_json: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO remote_mcp_servers(server_id, url, authorization_endpoint,
+                token_endpoint, client_id, created_at_unix_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(server_id) DO UPDATE SET
+                url = excluded.url,
+                authorization_endpoint = excluded.authorization_endpoint,
+                token_endpoint = excluded.token_endpoint,
+                client_id = excluded.client_id",
+            params![
+                record.server_id,
+                record.url,
+                record.authorization_endpoint,
+                record.token_endpoint,
+                record.client_id,
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        append_audit_tx(&tx, "remote_mcp_registered", &record.server_id, detail_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every registered remote MCP server, ordered by id.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read failure.
+    pub fn remote_mcp_servers(&self) -> Result<Vec<RemoteMcpRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT server_id, url, authorization_endpoint, token_endpoint, client_id
+             FROM remote_mcp_servers ORDER BY server_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RemoteMcpRecord {
+                server_id: row.get(0)?,
+                url: row.get(1)?,
+                authorization_endpoint: row.get(2)?,
+                token_endpoint: row.get(3)?,
+                client_id: row.get(4)?,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
     /// Removes one MCP registration with its audit record. Returns
     /// whether a registration was removed. Tightening needs no
     /// re-authentication.
@@ -2268,7 +2361,7 @@ mod tests {
         .unwrap();
 
         let mut store = Store::from_connection(conn, None).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 11);
+        assert_eq!(store.schema_version().unwrap(), 12);
         // Pre-existing data survived the migration.
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
@@ -2290,7 +2383,7 @@ mod tests {
         assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
         // Reopening/migrating again is a no-op.
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 11);
+        assert_eq!(store.schema_version().unwrap(), 12);
     }
 
     #[test]
@@ -2433,7 +2526,7 @@ mod tests {
         // Opening migrates through v6 to v7; the legacy rule survives with
         // unknown creation/expiry/scope...
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 11);
+        assert_eq!(store.schema_version().unwrap(), 12);
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
         let rule = &policy.rules()[0];
