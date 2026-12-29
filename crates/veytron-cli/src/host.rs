@@ -279,7 +279,10 @@ fn default_cpu_rate_percent_of_core() -> u32 {
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
-            address_space_bytes: 1024 * 1024 * 1024,
+            // 4 GiB: Node/V8 (most MCP servers) reserves more than
+            // 1 GiB of virtual address space at startup and dies
+            // under a 1 GiB cap before answering initialize (#130).
+            address_space_bytes: 4 * 1024 * 1024 * 1024,
             cpu_seconds: 120,
             open_files: 256,
             max_processes: default_max_processes(),
