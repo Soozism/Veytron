@@ -250,6 +250,37 @@ impl ProviderHandler for RuntimeHandler {
                     })
             });
         }
+        if let Some(server_id) = offer.provider_id.as_str().strip_prefix("mcp-remote-") {
+            // Remote MCP tools run through the same executor path
+            // as local MCP (#134): policy, approval, journal and
+            // audit already applied before dispatch.
+            let server_id = server_id.to_owned();
+            let offer = offer.clone();
+            let store = Arc::clone(&self.store);
+            return Box::pin(async move {
+                let record = {
+                    let guard = store
+                        .lock()
+                        .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?;
+                    guard
+                        .remote_mcp_servers()
+                        .map_err(|_| ProviderError::kind_only(ErrorKind::Internal))?
+                        .into_iter()
+                        .find(|record| record.server_id == server_id)
+                }
+                .ok_or_else(|| ProviderError::kind_only(ErrorKind::ProviderUnavailable))?;
+                let keychain = crate::keychain::KeychainSecretStore;
+                let bearer = veytron_runtime::SecretStore::get(
+                    &keychain,
+                    &format!("mcp-remote:{server_id}:access"),
+                )
+                .ok()
+                .map(|secret| secret.expose().to_owned());
+                let provider =
+                    crate::remote_mcp::RemoteMcpProvider::new(server_id, record.url, bearer);
+                provider.invoke(&offer, input, context, cancel).await
+            });
+        }
         match &self.host {
             Some(host) => ProviderHandler::invoke(&**host, offer, input, context, cancel),
             None => {
@@ -1583,6 +1614,99 @@ async fn mcp_run_session(
     host.shutdown().await;
     let _ = report;
     result
+}
+
+/// Discovers a registered remote MCP server, registers its tools
+/// as offers, then runs one capability through the full executor
+/// pipeline (policy, approval, journal, audit) — the same path as
+/// local MCP (#134). Agent runs reach remote tools through the
+/// runtime handler once offers are registered.
+///
+/// # Errors
+/// [`AppError`] with the normalized kind on failure.
+pub async fn remote_mcp_run(
+    db_path: &Path,
+    server_id: &str,
+    capability_id: &str,
+    input: Value,
+) -> Result<Value, AppError> {
+    let (store, _registry, policy) = open_app(db_path)?;
+    let record = {
+        let guard = store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+        guard
+            .remote_mcp_servers()?
+            .into_iter()
+            .find(|record| record.server_id == server_id)
+    }
+    .ok_or_else(|| AppError::InvalidInput(format!("no remote MCP server {server_id}")))?;
+    let keychain = crate::keychain::KeychainSecretStore;
+    let bearer =
+        veytron_runtime::SecretStore::get(&keychain, &format!("mcp-remote:{server_id}:access"))
+            .ok()
+            .map(|secret| secret.expose().to_owned());
+    let provider =
+        crate::remote_mcp::RemoteMcpProvider::new(server_id.to_owned(), record.url, bearer);
+    let offers = provider
+        .discover()
+        .await
+        .map_err(|error| AppError::Execution {
+            kind: match error {
+                crate::remote_mcp::RemoteMcpError::Auth(_) => ErrorKind::PermissionDenied,
+                crate::remote_mcp::RemoteMcpError::Invalid(_) => ErrorKind::InvalidInput,
+                crate::remote_mcp::RemoteMcpError::Transport(_) => ErrorKind::ProviderUnavailable,
+            },
+            message: error.to_string(),
+        })?;
+    {
+        let mut guard = store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+        for offer in &offers {
+            guard.upsert_offer(offer)?;
+        }
+    }
+    let registry = {
+        let guard = store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".into()))?;
+        guard.load_registry()?
+    };
+    let snapshot = registry.snapshot();
+    let agents = agent_service(&store);
+    let approver: Arc<dyn Approver> = if std::io::stdin().is_terminal() {
+        Arc::new(TtyApprover)
+    } else {
+        Arc::new(DenyApprover)
+    };
+    let executor = make_executor(
+        &store,
+        None,
+        Some(agents),
+        approver,
+        snapshot.clone(),
+        policy.clone(),
+    );
+    let capability_id =
+        CapabilityId::parse(capability_id).map_err(|e| AppError::InvalidInput(e.to_string()))?;
+    let request = ExecutionRequest::new(
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        capability_id,
+        input,
+        Principal::user(),
+        PrincipalChain::root(),
+        TriggerSource::Manual,
+    );
+    executor
+        .execute(&snapshot, &policy, request, CancellationToken::new())
+        .await
+        .map(|result| result.output)
+        .map_err(|e| AppError::Execution {
+            kind: e.kind,
+            message: e.message,
+        })
 }
 
 #[cfg(test)]

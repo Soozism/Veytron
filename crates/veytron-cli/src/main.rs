@@ -824,6 +824,21 @@ enum McpAction {
     },
     /// List registered remote MCP servers.
     RemoteList,
+    /// Discover a remote MCP server and run one tool through
+    /// policy and approval.
+    RemoteRun {
+        /// Capability id, e.g. mcp.remote1.echo.
+        capability_id: String,
+        /// Stable server id.
+        #[arg(long)]
+        server_id: String,
+        /// JSON input file (never argv).
+        #[arg(long)]
+        input_file: Option<PathBuf>,
+        /// Read JSON input from stdin.
+        #[arg(long)]
+        input_stdin: bool,
+    },
     /// Initialize a registered remote MCP server and list its tools.
     RemoteDiscover {
         /// Stable server id.
@@ -1887,6 +1902,20 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 "{}",
                 json_pretty(&serde_json::json!({"server": server, "tools": tools}))?
             );
+        }
+        McpAction::RemoteRun {
+            capability_id,
+            server_id,
+            input_file,
+            input_stdin,
+        } => {
+            let input =
+                veytron_cli::secret_input::read_sensitive_json(input_file.as_deref(), input_stdin)
+                    .map_err(anyhow::Error::msg)?;
+            let output =
+                veytron_cli::app::remote_mcp_run(&paths.db(), &server_id, &capability_id, input)
+                    .await?;
+            println!("{}", json_pretty(&output)?);
         }
         McpAction::Register {
             server_id,

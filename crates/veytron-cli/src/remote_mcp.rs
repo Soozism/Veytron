@@ -576,3 +576,128 @@ fn parse_rpc(response: &[u8]) -> Result<Value, RemoteMcpError> {
     }
     Ok(value["result"].clone())
 }
+
+/// Executor provider for one remote MCP server (#134): discovered
+/// tools become `mcp.<server>.<tool>` offers at trust tier T3 and
+/// run through the same executor/policy/journal path as local MCP.
+pub struct RemoteMcpProvider {
+    server_id: String,
+    client: tokio::sync::Mutex<RemoteMcpClient>,
+}
+
+impl RemoteMcpProvider {
+    /// New provider; call [`Self::discover`] before registering.
+    #[must_use]
+    pub fn new(server_id: String, url: String, bearer: Option<String>) -> Self {
+        Self {
+            server_id,
+            client: tokio::sync::Mutex::new(RemoteMcpClient::new(url, bearer)),
+        }
+    }
+
+    /// Initializes and builds offers from tools/list. Annotations
+    /// are never security input: every remote tool is destructive
+    /// side-effect, T3, ask-by-default through policy.
+    ///
+    /// # Errors
+    /// Transport/auth failures normalized.
+    pub async fn discover(&self) -> Result<Vec<veytron_runtime::ProviderOffer>, RemoteMcpError> {
+        use veytron_core::{
+            CapabilityDescriptor, CapabilityId, DataClassification, ErrorKind, Health, Idempotency,
+            Lifecycle, ProviderId, SideEffect, Streaming, TrustTier,
+        };
+        let mut client = self.client.lock().await;
+        client.initialize().await?;
+        let tools = client.list_tools().await?;
+        let mut offers = Vec::new();
+        for tool in tools["tools"].as_array().cloned().unwrap_or_default() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let capability_id = CapabilityId::parse(&format!("mcp.{}.{}", self.server_id, name))
+                .map_err(|e| RemoteMcpError::Invalid(e.to_string()))?;
+            offers.push(veytron_runtime::ProviderOffer {
+                provider_id: ProviderId::new(format!("mcp-remote-{}", self.server_id))
+                    .map_err(|e| RemoteMcpError::Invalid(e.to_string()))?,
+                descriptor: CapabilityDescriptor {
+                    id: capability_id,
+                    version: semver::Version::new(1, 0, 0),
+                    title: tool["title"]
+                        .as_str()
+                        .unwrap_or(name)
+                        .chars()
+                        .take(200)
+                        .collect(),
+                    description: format!(
+                        "[untrusted remote MCP tool description] {}",
+                        tool["description"].as_str().unwrap_or_default()
+                    )
+                    .chars()
+                    .take(2000)
+                    .collect(),
+                    input_schema: tool["inputSchema"].clone(),
+                    output_schema: json!({"type": "object"}),
+                    side_effect: SideEffect::Destructive,
+                    idempotency: Idempotency::NonIdempotent,
+                    streaming: Streaming::None,
+                    errors: vec![
+                        ErrorKind::ToolError,
+                        ErrorKind::ProviderUnavailable,
+                        ErrorKind::PermissionDenied,
+                        ErrorKind::Cancelled,
+                    ],
+                    timeout_ms: 120_000,
+                    data_classification: DataClassification::Personal,
+                    deprecated: false,
+                    replaced_by: None,
+                },
+                trust_tier: TrustTier::T3,
+                lifecycle: Lifecycle::Ready,
+                health: Health::Healthy,
+            });
+        }
+        Ok(offers)
+    }
+}
+
+impl veytron_runtime::ProviderHandler for RemoteMcpProvider {
+    fn invoke<'a>(
+        &'a self,
+        offer: &'a veytron_runtime::ProviderOffer,
+        input: Value,
+        _context: veytron_runtime::InvokeContext,
+        _cancel: veytron_runtime::CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Value, veytron_runtime::ProviderError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let tool = offer
+                .descriptor
+                .id
+                .as_str()
+                .strip_prefix(&format!("mcp.{}.", self.server_id))
+                .unwrap_or_default()
+                .to_owned();
+            let mut client = self.client.lock().await;
+            let result = client.call_tool(&tool, input).await.map_err(|error| {
+                veytron_runtime::ProviderError {
+                    retry_after_ms: None,
+                    kind: match error {
+                        RemoteMcpError::Auth(_) => veytron_core::ErrorKind::PermissionDenied,
+                        RemoteMcpError::Invalid(_) => veytron_core::ErrorKind::InvalidInput,
+                        RemoteMcpError::Transport(_) => {
+                            veytron_core::ErrorKind::ProviderUnavailable
+                        }
+                    },
+                    message: error.to_string(),
+                }
+            })?;
+            Ok(json!({"content": result["content"], "untrusted": true}))
+        })
+    }
+}
