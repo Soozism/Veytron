@@ -375,8 +375,21 @@ impl VeytronUi {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.page == page;
+        let icon = match page {
+            Page::Chat => "\u{25d0}",
+            Page::Agents => "\u{25ce}",
+            Page::Workflows => "\u{29c9}",
+            Page::Status => "\u{25c9}",
+            Page::Activity => "\u{25a6}",
+            Page::Facts => "\u{2726}",
+            Page::Audit => "\u{2630}",
+            Page::Settings => "\u{2699}",
+        };
         div()
             .id(label)
+            .flex()
+            .items_center()
+            .gap_3()
             .px_3()
             .py_2()
             .rounded_md()
@@ -385,6 +398,18 @@ impl VeytronUi {
                 el.bg(rgb(0x1c_1c_1f)).text_color(rgb(0xff_ff_ff))
             })
             .when(!active, |el| el.text_color(rgb(0xa1_a1_aa)))
+            .child(
+                div()
+                    .w(px(18.0))
+                    .flex()
+                    .justify_center()
+                    .text_color(if active {
+                        rgb(0xe8_b3_4b)
+                    } else {
+                        rgb(0x6b_6b_72)
+                    })
+                    .child(icon),
+            )
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
@@ -509,18 +534,60 @@ impl VeytronUi {
     }
 
     fn lines(title: &'static str, lines: &[String]) -> impl IntoElement {
-        let mut body = div()
+        let mut card = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child(title));
+            .rounded_2xl()
+            .bg(rgb(0x12_12_14))
+            .border_1()
+            .border_color(rgb(0x22_22_26))
+            .overflow_hidden();
         if lines.is_empty() {
-            body = body.child(div().text_color(rgb(0x8e_8e_93)).child("nothing here yet"));
+            card = card.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_color(rgb(0x8e_8e_93))
+                    .child("nothing here yet"),
+            );
         }
-        for line in lines {
-            body = body.child(div().text_color(rgb(0xd4_d4_d8)).child(line.clone()));
+        for (index, line) in lines.iter().enumerate() {
+            card = card.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .when(index > 0, |el| {
+                        el.border_t_1().border_color(rgb(0x1e_1e_21))
+                    })
+                    .text_color(rgb(0xd4_d4_d8))
+                    .child(line.clone()),
+            );
         }
-        body
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xl().text_color(rgb(0xff_ff_ff)).child(title))
+            .child(card)
+    }
+
+    fn chip(id: &'static str, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(id)
+            .px_3()
+            .py_2()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(rgb(0x0014_1416))
+            .border_1()
+            .border_color(rgb(0x2a_2a_2e))
+            .text_sm()
+            .text_color(rgb(0xd4_d4_d8))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                label.clone_into(&mut this.input);
+                cx.notify();
+            }))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -544,6 +611,15 @@ impl VeytronUi {
                         div()
                             .text_color(rgb(0x8e_8e_93))
                             .child("Approvals appear here before anything sensitive runs."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .pt_4()
+                            .child(Self::chip("chip-1", "Summarize my day", cx))
+                            .child(Self::chip("chip-2", "What is running?", cx))
+                            .child(Self::chip("chip-3", "Plan tomorrow", cx)),
                     ),
             );
         }
