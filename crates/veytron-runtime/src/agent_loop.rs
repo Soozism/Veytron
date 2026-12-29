@@ -352,7 +352,7 @@ pub async fn run_agent_loop(
                 request.trigger,
             )
             .await;
-        let chat: ChatResponse = match chat_result {
+        let mut chat: ChatResponse = match chat_result {
             Ok(output) => {
                 if let Ok(chat) = serde_json::from_value(output) {
                     chat
@@ -415,6 +415,15 @@ pub async fn run_agent_loop(
                 actions,
                 Some(ErrorKind::BudgetExceeded),
             ));
+        }
+
+        // Some hosted models emit tool calls as plain text instead
+        // of native tool calls. Recognize calls naming capabilities
+        // in the filtered view and execute them through the same
+        // validated path; anything else stays prose.
+        if chat.tool_calls.is_empty() {
+            let allowed: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+            chat.tool_calls = parse_text_tool_calls(&chat.text, &allowed);
         }
 
         if chat.tool_calls.is_empty() {
@@ -646,6 +655,7 @@ fn prepare_call(
     let target_id = call
         .arguments
         .get("agent")
+        .or_else(|| call.arguments.get("agent_id"))
         .and_then(Value::as_str)
         .ok_or_else(|| {
             ProviderError::new(ErrorKind::InvalidInput, "agent.run needs an agent id")
@@ -655,22 +665,32 @@ fn prepare_call(
         .get("task")
         .and_then(Value::as_str)
         .ok_or_else(|| ProviderError::new(ErrorKind::InvalidInput, "agent.run needs a task"))?;
-    let sub_budget: Budget = call
+    let remaining = ledger
+        .remaining(&request.account_id)
+        .unwrap_or(request.budget);
+    let requested: Option<Budget> = call
         .arguments
         .get("budget")
         .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_else(|| {
-            let remaining = ledger
-                .remaining(&request.account_id)
-                .unwrap_or(request.budget);
-            Budget {
-                max_tokens: remaining.max_tokens / 2,
-                max_cost_micros: remaining.max_cost_micros / 2,
-                max_steps: remaining.max_steps / 2,
-                max_time_ms: remaining.max_time_ms / 2,
-            }
-        });
+        .and_then(|value| serde_json::from_value(value).ok());
+    // A model-supplied sub-budget below a usable floor would starve
+    // the delegatee before it can answer; raise each field to the
+    // floor, never above half of what remains.
+    let floor = Budget {
+        max_tokens: (remaining.max_tokens / 2).min(8_000),
+        max_cost_micros: (remaining.max_cost_micros / 2).min(1_000_000),
+        max_steps: (remaining.max_steps / 2).min(5),
+        max_time_ms: (remaining.max_time_ms / 2).min(180_000),
+    };
+    let sub_budget = match requested {
+        Some(budget) => Budget {
+            max_tokens: budget.max_tokens.max(floor.max_tokens),
+            max_cost_micros: budget.max_cost_micros.max(floor.max_cost_micros),
+            max_steps: budget.max_steps.max(floor.max_steps),
+            max_time_ms: budget.max_time_ms.max(floor.max_time_ms),
+        },
+        None => floor,
+    };
     // The target manifest must be known to validate caps; the host
     // registers each agent as provider `agent-<id>` and the loop
     // receives target manifests through the snapshot-independent
@@ -807,4 +827,151 @@ fn _validate_delegation_contract(
     budget: Budget,
 ) -> Result<(), AgentError> {
     validate_delegation(chain, caller, target, budget)
+}
+
+/// Parses tool calls a model emitted as plain text instead of native
+/// tool calls (some hosted models do this). Only capability names in
+/// the agent's filtered tool view are recognized, so invented or
+/// ungranted capabilities in text are never executed. Supports
+/// `name({"key":"value"})` and `name(key="value", other="...")`.
+fn parse_text_tool_calls(text: &str, allowed: &[String]) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    for name in allowed {
+        let mut search_from = 0;
+        while let Some(found) = text[search_from..].find(name.as_str()) {
+            let start = search_from + found;
+            let after = start + name.len();
+            search_from = after;
+            let rest = text[after..].trim_start();
+            if !rest.starts_with('(') {
+                continue;
+            }
+            let Some(close) = matching_paren(rest) else {
+                continue;
+            };
+            let inner = rest[1..close].trim();
+            let arguments = if inner.starts_with('{') {
+                serde_json::from_str::<Value>(inner).ok()
+            } else {
+                parse_kwargs(inner)
+            };
+            if let Some(arguments) = arguments {
+                calls.push((
+                    start,
+                    ToolCall {
+                        id: format!("text-{}", calls.len()),
+                        name: name.clone(),
+                        arguments,
+                    },
+                ));
+            }
+        }
+    }
+    calls.sort_by_key(|(start, _)| *start);
+    calls.into_iter().map(|(_, call)| call).collect()
+}
+
+/// Index of the closing paren matching the opening paren at byte 0,
+/// honoring double-quoted strings and escapes.
+fn matching_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses `key="value", other="..."` into a JSON object.
+fn parse_kwargs(inner: &str) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let eq = rest.find('=')?;
+        let key = rest[..eq].trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        rest = rest[eq + 1..].trim_start();
+        if !rest.starts_with('"') {
+            return None;
+        }
+        let mut end = 1;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'\\' {
+                end += 2;
+                continue;
+            }
+            if bytes[end] == b'"' {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return None;
+        }
+        let value: String = serde_json::from_str(&rest[..=end]).ok()?;
+        map.insert(key.to_owned(), Value::String(value));
+        rest = rest[end + 1..].trim_start();
+        if let Some(stripped) = rest.strip_prefix(',') {
+            rest = stripped;
+        } else if !rest.is_empty() {
+            return None;
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
+}
+
+#[cfg(test)]
+mod text_tool_call_tests {
+    use super::parse_text_tool_calls;
+
+    #[test]
+    fn parses_kwargs_and_json_forms_in_order() {
+        let allowed = vec!["agent.run".to_owned()];
+        let text = "calling:\nagent.run(agent_id=\"glm\", task=\"write hero\")\n\
+                    agent.run({\"agent_id\":\"gemma\",\"task\":\"features\"})";
+        let calls = parse_text_tool_calls(text, &allowed);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments["agent_id"], "glm");
+        assert_eq!(calls[1].arguments["task"], "features");
+    }
+
+    #[test]
+    fn ignores_ungranted_capabilities_and_prose() {
+        let allowed = vec!["agent.run".to_owned()];
+        let text = "I will use file.text.delete(path=\"/etc/passwd\") and \
+                    mention agent.run without calling it.";
+        assert_eq!(parse_text_tool_calls(text, &allowed).len(), 0);
+    }
 }
