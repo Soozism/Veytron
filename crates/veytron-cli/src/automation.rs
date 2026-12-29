@@ -20,8 +20,8 @@ use veytron_runtime::{
     DraftState, EventWaiter, Executor, LlmChat, Occurrence, OnUnavailable, OverlapDecision,
     PolicyEngine, Reauthenticator, RegisteredWorkflow, RegistrySnapshot, RunRecord, RunState,
     Schedule, ScheduleKind, ScheduleState, ScheduleTarget, StepFailure, StepInvocation, StepOutput,
-    StepRunner, SystemClock, WorkflowDefinition, WorkflowEngine, WorkflowError, local_date,
-    overlap_decision, plan_missed, validate_definition,
+    StepRunner, SystemClock, WorkflowDefinition, WorkflowEngine, WorkflowError, WorkflowInstance,
+    WorkflowTrigger, local_date, overlap_decision, plan_missed, validate_definition,
 };
 
 use crate::app::{
@@ -773,6 +773,171 @@ impl Automation {
             .map_err(workflow_error)
     }
 
+    /// Creates a live instance of a registered workflow template
+    /// (#132). Variables belong to the instance; the template is
+    /// shared. Fails closed when the template is not registered.
+    ///
+    /// # Errors
+    /// [`AppError`] on unknown template or invalid trigger.
+    pub fn create_instance(
+        &self,
+        instance_id: &str,
+        workflow_id: &str,
+        variables: Value,
+        trigger: WorkflowTrigger,
+        max_runs_per_hour: u64,
+    ) -> Result<WorkflowInstance, AppError> {
+        trigger.validate().map_err(AppError::InvalidInput)?;
+        let workflow = self.load_workflow(workflow_id, None)?;
+        let instance = WorkflowInstance {
+            instance_id: instance_id.to_owned(),
+            workflow_id: workflow_id.to_owned(),
+            version: workflow.definition.version.to_string(),
+            variables,
+            state: json!({}),
+            trigger,
+            status: "active".into(),
+            max_runs_per_hour,
+            run_count: 0,
+            last_run_at_ms: None,
+        };
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        guard.create_instance(&instance)?;
+        Ok(instance)
+    }
+
+    /// Runs one instance now with trigger input. Run input exposed
+    /// to steps as `run.variables`, `run.state`, `run.trigger`.
+    /// Persistent state is updated from the run outcome and saved,
+    /// so the instance resumes after restart instead of restarting.
+    ///
+    /// # Errors
+    /// [`AppError`] on unknown/stopped instance or run failure.
+    pub async fn run_instance(
+        &mut self,
+        instance_id: &str,
+        trigger_input: Value,
+    ) -> Result<RunRecord, AppError> {
+        let mut instance = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+            guard.load_instance(instance_id)?.ok_or_else(|| {
+                AppError::InvalidInput(format!("instance {instance_id} not found"))
+            })?
+        };
+        if instance.status != "active" {
+            return Err(AppError::InvalidInput(format!(
+                "instance {instance_id} is {}",
+                instance.status
+            )));
+        }
+        let now = now_unix_ms();
+        if instance.max_runs_per_hour > 0
+            && let Some(last) = instance.last_run_at_ms
+            && now - last < 3_600_000 / i64::try_from(instance.max_runs_per_hour).unwrap_or(1)
+        {
+            return Err(AppError::InvalidInput(format!(
+                "instance {instance_id} hit its runs-per-hour cap"
+            )));
+        }
+        let input = json!({
+            "variables": instance.variables,
+            "state": instance.state,
+            "trigger": trigger_input,
+        });
+        let record = self
+            .run_workflow(&instance.workflow_id, Some(&instance.version), input)
+            .await?;
+        instance.run_count += 1;
+        instance.last_run_at_ms = Some(now);
+        instance.state = json!({
+            "last_run_id": record.run_id,
+            "last_state": format!("{:?}", record.state),
+            "run_count": instance.run_count,
+        });
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        guard.save_instance(&instance)?;
+        Ok(record)
+    }
+
+    /// Stops a live instance; state and history remain.
+    ///
+    /// # Errors
+    /// [`AppError`] on unknown instance.
+    pub fn stop_instance(&self, instance_id: &str) -> Result<(), AppError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| AppError::InvalidInput("store lock poisoned".to_owned()))?;
+        let mut instance = guard
+            .load_instance(instance_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("instance {instance_id} not found")))?;
+        instance.status = "stopped".into();
+        guard.save_instance(&instance)?;
+        Ok(())
+    }
+
+    /// Fires due interval/loop instances during a scheduler tick.
+    /// Event instances fire from the event path; manual instances
+    /// never fire here. One instance never runs concurrently with
+    /// itself because ticks are sequential.
+    async fn tick_instances(&mut self, now_ms: i64, report: &mut TickReport) {
+        let instances = {
+            let loaded = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_owned())
+                .and_then(|guard| guard.list_instances().map_err(|error| error.to_string()));
+            match loaded {
+                Ok(instances) => instances,
+                Err(message) => {
+                    report.error =
+                        Some(self.record_scheduler_failure(now_ms, "list_instances", &message));
+                    return;
+                }
+            }
+        };
+        for instance in instances {
+            if instance.status != "active" {
+                continue;
+            }
+            let due = match &instance.trigger {
+                WorkflowTrigger::Interval { interval_ms } => {
+                    instance.last_run_at_ms.is_none_or(|last| {
+                        now_ms - last >= i64::try_from(*interval_ms).unwrap_or(i64::MAX)
+                    })
+                }
+                WorkflowTrigger::Loop {
+                    pause_ms,
+                    max_iterations,
+                } => {
+                    (*max_iterations == 0 || instance.run_count < *max_iterations)
+                        && instance.last_run_at_ms.is_none_or(|last| {
+                            now_ms - last >= i64::try_from(*pause_ms).unwrap_or(i64::MAX)
+                        })
+                }
+                WorkflowTrigger::Manual | WorkflowTrigger::Event { .. } => false,
+            };
+            if due
+                && let Err(error) = self
+                    .run_instance(&instance.instance_id, json!({"fired_at_ms": now_ms}))
+                    .await
+            {
+                report
+                    .failed
+                    .push(format!("instance {}: {error}", instance.instance_id));
+            }
+        }
+    }
+
     /// Resumes an incomplete run (crash recovery). Registry/policy
     /// are refreshed first; a failed refresh fails closed.
     ///
@@ -1070,6 +1235,7 @@ impl Automation {
             }
             self.tick_schedule(&schedule, now_ms, &mut report).await;
         }
+        self.tick_instances(now_ms, &mut report).await;
         if report.error.is_none() && !report.failed.is_empty() {
             let message = format!("failed occurrences: {}", report.failed.join(", "));
             report.error = Some(self.record_scheduler_failure(now_ms, "execution", &message));

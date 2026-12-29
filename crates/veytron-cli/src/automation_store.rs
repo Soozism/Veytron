@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use veytron_runtime::{
     DraftState, MAX_JOURNAL_OUTPUT_BYTES, RegisteredWorkflow, RunRecord, RunState, Schedule,
-    ScheduleState, StepRecord, WorkflowDraft, WorkflowJournal, WorkflowStore,
+    ScheduleState, StepRecord, WorkflowDraft, WorkflowInstance, WorkflowJournal, WorkflowStore,
 };
 
 use crate::app::SharedStore;
@@ -654,6 +654,81 @@ impl Store {
             }
         }
         Ok(workflows)
+    }
+
+    /// Creates a live workflow instance (migration 13, #132).
+    ///
+    /// # Errors
+    /// [`StoreError`] on duplicate id or write failure.
+    pub fn create_instance(&self, instance: &WorkflowInstance) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO workflow_instances(instance_id, workflow_id, version, instance_json,
+                status, created_at_ms, owner_id, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                instance.instance_id,
+                instance.workflow_id,
+                instance.version,
+                serde_json::to_string(instance).map_err(|e| json_error(&e))?,
+                instance.status,
+                now_unix_ms(),
+                LOCAL_OWNER,
+                LOCAL_DEVICE,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads one instance by id.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read/parse failure.
+    pub fn load_instance(&self, instance_id: &str) -> Result<Option<WorkflowInstance>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT instance_json FROM workflow_instances WHERE instance_id = ?1",
+                params![instance_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        row.map(|json| serde_json::from_str(&json).map_err(|e| json_error(&e)))
+            .transpose()
+    }
+
+    /// All instances, id order.
+    ///
+    /// # Errors
+    /// [`StoreError`] on read/parse failure.
+    pub fn list_instances(&self) -> Result<Vec<WorkflowInstance>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT instance_json FROM workflow_instances ORDER BY instance_id")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut instances = Vec::new();
+        for row in rows {
+            instances.push(serde_json::from_str(&row?).map_err(|e| json_error(&e))?);
+        }
+        Ok(instances)
+    }
+
+    /// Persists instance state/status/run bookkeeping after a run or
+    /// a stop/start. State survives restart, so a continuous instance
+    /// resumes instead of restarting from zero.
+    ///
+    /// # Errors
+    /// [`StoreError`] on write failure.
+    pub fn save_instance(&self, instance: &WorkflowInstance) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE workflow_instances SET instance_json = ?2, status = ?3
+             WHERE instance_id = ?1",
+            params![
+                instance.instance_id,
+                serde_json::to_string(instance).map_err(|e| json_error(&e))?,
+                instance.status,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Stores a draft.
