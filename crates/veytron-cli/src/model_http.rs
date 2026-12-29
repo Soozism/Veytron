@@ -241,6 +241,13 @@ pub async fn chat(
                 payload,
             )
         }
+        ModelProviderKind::Gemini => (
+            format!(
+                "{}/v1beta/models/{}:generateContent",
+                endpoint.path_prefix, model.model
+            ),
+            gemini_payload(request),
+        ),
         ModelProviderKind::Ollama => {
             let mut payload = json!({
                 "model": model.model,
@@ -256,7 +263,7 @@ pub async fn chat(
     };
     let body = serde_json::to_vec(&payload).unwrap_or_default();
     let raw = tokio::select! {
-        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret)) => {
+        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret, provider.kind)) => {
             result.map_err(|_| ModelError::Provider {
                 kind: ErrorKind::Timeout,
                 message: "model provider call timed out".into(),
@@ -297,6 +304,7 @@ pub async fn chat(
                 parse_openai_reply(&text)
             }
         }
+        ModelProviderKind::Gemini => parse_gemini_reply(&text),
         ModelProviderKind::Ollama => {
             if request.stream {
                 parse_ollama_stream(&text)
@@ -312,6 +320,7 @@ async fn http_post(
     path: &str,
     body: &[u8],
     secret: Option<&SecretValue>,
+    kind: ModelProviderKind,
 ) -> Result<(u16, Vec<u8>), ModelError> {
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
@@ -322,7 +331,11 @@ async fn http_post(
     );
     if let Some(secret) = secret {
         use std::fmt::Write as _;
-        let _ = write!(request, "Authorization: Bearer {}\r\n", secret.expose());
+        if kind == ModelProviderKind::Gemini {
+            let _ = write!(request, "x-goog-api-key: {}\r\n", secret.expose());
+        } else {
+            let _ = write!(request, "Authorization: Bearer {}\r\n", secret.expose());
+        }
     }
     request.push_str("\r\n");
     let mut bytes = request.into_bytes();
@@ -696,7 +709,7 @@ async fn post_json(
     let path = format!("{}{path_suffix}", endpoint.path_prefix);
     let body = serde_json::to_vec(payload).unwrap_or_default();
     let raw = tokio::select! {
-        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret)) => {
+        result = tokio::time::timeout(deadline, http_post(&endpoint, &path, &body, secret, provider.kind)) => {
             result.map_err(|_| ModelError::Provider {
                 kind: ErrorKind::Timeout,
                 message: "model provider call timed out".into(),
@@ -752,6 +765,21 @@ pub async fn embed(
             ("/embeddings", json!({"model": model.model, "input": texts}))
         }
         ModelProviderKind::Ollama => ("/api/embed", json!({"model": model.model, "input": texts})),
+        ModelProviderKind::Gemini => (
+            // Path is rebuilt below; batchEmbedContents is model-scoped.
+            "/v1beta/models",
+            json!({"requests": texts.iter().map(|text| json!({
+                "model": format!("models/{}", model.model),
+                "content": {"parts": [{"text": text}]},
+            })).collect::<Vec<_>>()}),
+        ),
+    };
+    let path_owned;
+    let path = if provider.kind == ModelProviderKind::Gemini {
+        path_owned = format!("/v1beta/models/{}:batchEmbedContents", model.model);
+        path_owned.as_str()
+    } else {
+        path
     };
     let reply = post_json(provider, path, &payload, secret, deadline, cancel).await?;
     let embeddings: Vec<Value> = match provider.kind {
@@ -760,6 +788,10 @@ pub async fn embed(
             .map(|rows| rows.iter().map(|row| row["embedding"].clone()).collect())
             .unwrap_or_default(),
         ModelProviderKind::Ollama => reply["embeddings"].as_array().cloned().unwrap_or_default(),
+        ModelProviderKind::Gemini => reply["embeddings"]
+            .as_array()
+            .map(|rows| rows.iter().map(|row| row["values"].clone()).collect())
+            .unwrap_or_default(),
     };
     if embeddings.len() != texts.len() || embeddings.iter().any(|e| !e.is_array()) {
         return Err(ModelError::Provider {
@@ -809,6 +841,20 @@ pub async fn vision(
                 }],
             }),
         ),
+        ModelProviderKind::Gemini => {
+            let (mime, base64) = image
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(";base64,"))
+                .unwrap_or(("image/png", image));
+            (
+                // Model-scoped path rebuilt by caller convention below.
+                "/v1beta/models",
+                json!({"contents": [{"role": "user", "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": mime, "data": base64}},
+                ]}]}),
+            )
+        }
         ModelProviderKind::Ollama => {
             let base64 = image.split_once("base64,").map_or(image, |(_, rest)| rest);
             (
@@ -825,10 +871,34 @@ pub async fn vision(
             )
         }
     };
+    let path_owned;
+    let path = if provider.kind == ModelProviderKind::Gemini {
+        path_owned = format!("/v1beta/models/{}:generateContent", model.model);
+        path_owned.as_str()
+    } else {
+        path
+    };
     let reply = post_json(provider, path, &payload, secret, deadline, cancel).await?;
+    let gemini_text;
     let text = match provider.kind {
         ModelProviderKind::OpenAiCompatible => reply["choices"][0]["message"]["content"].as_str(),
         ModelProviderKind::Ollama => reply["message"]["content"].as_str(),
+        ModelProviderKind::Gemini => {
+            gemini_text = reply["candidates"][0]["content"]["parts"]
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if gemini_text.is_empty() {
+                None
+            } else {
+                Some(gemini_text.as_str())
+            }
+        }
     }
     .ok_or_else(|| ModelError::Provider {
         kind: ErrorKind::InvalidOutput,
@@ -858,7 +928,7 @@ pub async fn transcribe(
     deadline: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, ModelError> {
-    if provider.kind == ModelProviderKind::Ollama {
+    if provider.kind == ModelProviderKind::Ollama || provider.kind == ModelProviderKind::Gemini {
         return Err(ModelError::Provider {
             kind: ErrorKind::ModelUnavailable,
             message: "Ollama has no transcription endpoint".into(),
@@ -1011,4 +1081,119 @@ async fn send_raw(endpoint: &Endpoint, bytes: Vec<u8>) -> Result<(u16, Vec<u8>),
         Box::pin(read_response(&mut stream)).await?
     };
     parse_http_response(&raw)
+}
+
+fn gemini_payload(request: &ChatRequest) -> Value {
+    let mut contents = Vec::new();
+    let mut system = Vec::new();
+    for message in &request.messages {
+        match message.role.as_str() {
+            "system" => system.push(message.content.clone()),
+            "tool" => contents.push(json!({
+                "role": "user",
+                "parts": [{"functionResponse": {
+                    "name": "tool",
+                    "response": {"result": message.content},
+                }}],
+            })),
+            "assistant" if !message.tool_calls.is_empty() => {
+                let parts: Vec<Value> = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        let mut part = json!({"functionCall": {
+                            "name": encode_tool_name(&call.name),
+                            "args": call.arguments,
+                        }});
+                        if let Some((_, signature)) = call.id.split_once("::") {
+                            part["thoughtSignature"] = Value::String(signature.to_owned());
+                        }
+                        part
+                    })
+                    .collect();
+                contents.push(json!({"role": "model", "parts": parts}));
+            }
+            "assistant" => contents.push(json!({
+                "role": "model",
+                "parts": [{"text": message.content}],
+            })),
+            _ => contents.push(json!({
+                "role": "user",
+                "parts": [{"text": message.content}],
+            })),
+        }
+    }
+    let mut payload = json!({
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": request.max_output_tokens},
+    });
+    if !system.is_empty() {
+        payload["systemInstruction"] = json!({"parts": [{"text": system.join("\n")}]});
+    }
+    if !request.tools.is_empty() {
+        let declarations: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": encode_tool_name(&tool.name),
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                })
+            })
+            .collect();
+        payload["tools"] = json!([{"functionDeclarations": declarations}]);
+    }
+    payload
+}
+
+fn parse_gemini_reply(text: &str) -> Result<ProviderReply, ModelError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| ModelError::Unavailable("gemini reply was not JSON".into()))?;
+    let candidate = value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|candidates| candidates.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let parts = candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut reply_text = String::new();
+    let mut tool_calls = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            reply_text.push_str(text);
+        }
+        if let Some(call) = part.get("functionCall") {
+            let signature = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            tool_calls.push(ToolCall {
+                id: format!("call-{index}::{signature}"),
+                name: decode_tool_name(
+                    call.get("name").and_then(Value::as_str).unwrap_or_default(),
+                ),
+                arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
+            });
+        }
+    }
+    let usage = value.get("usageMetadata").cloned().unwrap_or(Value::Null);
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+    Ok(ProviderReply {
+        text: reply_text,
+        tool_calls,
+        usage: TokenUsage {
+            input_tokens: count("promptTokenCount"),
+            output_tokens: count("candidatesTokenCount"),
+        },
+        finish_reason: candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        streamed_chunks: 0,
+    })
 }
