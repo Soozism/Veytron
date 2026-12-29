@@ -1171,3 +1171,34 @@ fn reserve(account: &mut Account, usage: Usage) -> Result<(), AgentError> {
     account.reserved.steps += usage.steps;
     Ok(())
 }
+
+/// Id of the ready built-in internal agent shipped with Veytron.
+/// The user may designate it as lead, or designate an external
+/// agent instead (#131).
+pub const BUILTIN_AGENT_ID: &str = "veytron";
+
+/// Manifest of the built-in internal agent: internal loop, model
+/// routed from registered providers, delegation allowed to agents
+/// the user adds to `allowed_delegatees`.
+#[must_use]
+pub fn builtin_agent_manifest() -> AgentManifest {
+    AgentManifest {
+        id: BUILTIN_AGENT_ID.into(),
+        display_name: "Veytron".into(),
+        kind: AgentKind::BuiltinLoop,
+        model_binding: ModelBinding::default(),
+        system_prompt_ref: "default".into(),
+        system_prompt_hash: None,
+        allowed_capabilities: vec!["llm.chat".into(), "agent.run".into()],
+        allowed_delegatees: Vec::new(),
+        budget: Budget::default(),
+        delegation: DelegationRights {
+            can_delegate: true,
+            max_depth: 2,
+            max_parallel: 3,
+        },
+        locality_pin: LocalityPin::default(),
+        enabled: true,
+        entrypoint: None,
+    }
+}
