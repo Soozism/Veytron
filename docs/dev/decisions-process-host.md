@@ -87,7 +87,7 @@ and the `doctor` report. Design sources:
   number; that is a real limitation of the primitive, recorded here
   rather than papered over. The grant allowlist itself is enforced
   by the egress proxy.
-- rlimits: `RLIMIT_AS` (1 GiB default; an address-space cap, not an
+- rlimits: `RLIMIT_AS` (4 GiB default; 1 GiB killed Node/V8 MCP servers at startup, #130; an address-space cap, not an
   RSS cap), `RLIMIT_CPU` (120 s), `RLIMIT_NOFILE` (256),
   `RLIMIT_CORE` (0). No cgroup or namespace confinement is claimed:
   CPU-rate and memory-RSS ceilings need cgroups v2 delegation, which
