@@ -241,6 +241,14 @@ pub async fn chat(
                 payload,
             )
         }
+        ModelProviderKind::Anthropic => (
+            format!("{}/v1/messages", endpoint.path_prefix),
+            anthropic_payload(request, &model.model),
+        ),
+        ModelProviderKind::Cohere => (
+            format!("{}/v2/chat", endpoint.path_prefix),
+            cohere_payload(request, &model.model),
+        ),
         ModelProviderKind::Gemini => (
             format!(
                 "{}/v1beta/models/{}:generateContent",
@@ -305,6 +313,8 @@ pub async fn chat(
             }
         }
         ModelProviderKind::Gemini => parse_gemini_reply(&text),
+        ModelProviderKind::Anthropic => parse_anthropic_reply(&text),
+        ModelProviderKind::Cohere => parse_cohere_reply(&text),
         ModelProviderKind::Ollama => {
             if request.stream {
                 parse_ollama_stream(&text)
@@ -333,6 +343,12 @@ async fn http_post(
         use std::fmt::Write as _;
         if kind == ModelProviderKind::Gemini {
             let _ = write!(request, "x-goog-api-key: {}\r\n", secret.expose());
+        } else if kind == ModelProviderKind::Anthropic {
+            let _ = write!(
+                request,
+                "x-api-key: {}\r\nanthropic-version: 2023-06-01\r\n",
+                secret.expose()
+            );
         } else {
             let _ = write!(request, "Authorization: Bearer {}\r\n", secret.expose());
         }
@@ -765,6 +781,9 @@ pub async fn embed(
             ("/embeddings", json!({"model": model.model, "input": texts}))
         }
         ModelProviderKind::Ollama => ("/api/embed", json!({"model": model.model, "input": texts})),
+        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => {
+            ("/embed", json!({"model": model.model, "input": texts}))
+        }
         ModelProviderKind::Gemini => (
             // Path is rebuilt below; batchEmbedContents is model-scoped.
             "/v1beta/models",
@@ -788,6 +807,7 @@ pub async fn embed(
             .map(|rows| rows.iter().map(|row| row["embedding"].clone()).collect())
             .unwrap_or_default(),
         ModelProviderKind::Ollama => reply["embeddings"].as_array().cloned().unwrap_or_default(),
+        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => Vec::new(),
         ModelProviderKind::Gemini => reply["embeddings"]
             .as_array()
             .map(|rows| rows.iter().map(|row| row["values"].clone()).collect())
@@ -841,6 +861,10 @@ pub async fn vision(
                 }],
             }),
         ),
+        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => (
+            "/chat/completions",
+            json!({"model": model.model, "messages": []}),
+        ),
         ModelProviderKind::Gemini => {
             let (mime, base64) = image
                 .strip_prefix("data:")
@@ -883,6 +907,7 @@ pub async fn vision(
     let text = match provider.kind {
         ModelProviderKind::OpenAiCompatible => reply["choices"][0]["message"]["content"].as_str(),
         ModelProviderKind::Ollama => reply["message"]["content"].as_str(),
+        ModelProviderKind::Anthropic | ModelProviderKind::Cohere => None,
         ModelProviderKind::Gemini => {
             gemini_text = reply["candidates"][0]["content"]["parts"]
                 .as_array()
@@ -928,7 +953,7 @@ pub async fn transcribe(
     deadline: Duration,
     cancel: CancellationToken,
 ) -> Result<Value, ModelError> {
-    if provider.kind == ModelProviderKind::Ollama || provider.kind == ModelProviderKind::Gemini {
+    if provider.kind != ModelProviderKind::OpenAiCompatible {
         return Err(ModelError::Provider {
             kind: ErrorKind::ModelUnavailable,
             message: "Ollama has no transcription endpoint".into(),
@@ -1192,6 +1217,221 @@ fn parse_gemini_reply(text: &str) -> Result<ProviderReply, ModelError> {
         },
         finish_reason: candidate
             .get("finishReason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        streamed_chunks: 0,
+    })
+}
+
+fn anthropic_payload(request: &ChatRequest, model: &str) -> Value {
+    let mut messages = Vec::new();
+    let mut system = Vec::new();
+    for message in &request.messages {
+        match message.role.as_str() {
+            "system" => system.push(message.content.clone()),
+            "tool" => messages.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": message.content,
+                }],
+            })),
+            "assistant" if !message.tool_calls.is_empty() => {
+                let mut content = Vec::new();
+                if !message.content.is_empty() {
+                    content.push(json!({"type": "text", "text": message.content}));
+                }
+                for call in &message.tool_calls {
+                    content.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": encode_tool_name(&call.name),
+                        "input": call.arguments,
+                    }));
+                }
+                messages.push(json!({"role": "assistant", "content": content}));
+            }
+            "assistant" => messages.push(json!({
+                "role": "assistant",
+                "content": message.content,
+            })),
+            _ => messages.push(json!({
+                "role": "user",
+                "content": message.content,
+            })),
+        }
+    }
+    let mut payload = json!({
+        "model": model,
+        "max_tokens": request.max_output_tokens,
+        "messages": messages,
+    });
+    if !system.is_empty() {
+        payload["system"] = Value::String(system.join("\n"));
+    }
+    if !request.tools.is_empty() {
+        payload["tools"] = Value::Array(
+            request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": encode_tool_name(&tool.name),
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    })
+                })
+                .collect(),
+        );
+    }
+    payload
+}
+
+fn parse_anthropic_reply(text: &str) -> Result<ProviderReply, ModelError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| ModelError::Unavailable("anthropic reply was not JSON".into()))?;
+    let mut reply_text = String::new();
+    let mut tool_calls = Vec::new();
+    for block in value
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                reply_text.push_str(
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+            }
+            Some("tool_use") => tool_calls.push(ToolCall {
+                id: block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                name: decode_tool_name(
+                    block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
+                arguments: block.get("input").cloned().unwrap_or_else(|| json!({})),
+            }),
+            _ => {}
+        }
+    }
+    let usage = value.get("usage").cloned().unwrap_or(Value::Null);
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+    Ok(ProviderReply {
+        text: reply_text,
+        tool_calls,
+        usage: TokenUsage {
+            input_tokens: count("input_tokens"),
+            output_tokens: count("output_tokens"),
+        },
+        finish_reason: value
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        streamed_chunks: 0,
+    })
+}
+
+fn cohere_payload(request: &ChatRequest, model: &str) -> Value {
+    let messages: Vec<Value> = request
+        .messages
+        .iter()
+        .map(|message| {
+            if message.role == "tool" {
+                json!({
+                    "role": "tool",
+                    "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": message.content,
+                })
+            } else if message.role == "assistant" && !message.tool_calls.is_empty() {
+                json!({
+                    "role": "assistant",
+                    "content": message.content,
+                    "tool_calls": message.tool_calls.iter().map(|call| json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": encode_tool_name(&call.name),
+                            "arguments": call.arguments.to_string(),
+                        },
+                    })).collect::<Vec<_>>(),
+                })
+            } else {
+                json!({"role": message.role, "content": message.content})
+            }
+        })
+        .collect();
+    let mut payload = json!({"model": model, "messages": messages});
+    if !request.tools.is_empty() {
+        payload["tools"] = Value::Array(tools_json(request));
+    }
+    payload
+}
+
+fn parse_cohere_reply(text: &str) -> Result<ProviderReply, ModelError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| ModelError::Unavailable("cohere reply was not JSON".into()))?;
+    let message = value.pointer("/message").cloned().unwrap_or(Value::Null);
+    let reply_text = message
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|call| ToolCall {
+                    id: call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    name: decode_tool_name(
+                        call.pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                    arguments: call
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|args| serde_json::from_str(args).ok())
+                        .unwrap_or_else(|| json!({})),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let usage = value
+        .pointer("/usage/tokens")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+    Ok(ProviderReply {
+        text: reply_text,
+        tool_calls,
+        usage: TokenUsage {
+            input_tokens: count("input_tokens"),
+            output_tokens: count("output_tokens"),
+        },
+        finish_reason: value
+            .get("finish_reason")
             .and_then(Value::as_str)
             .map(str::to_owned),
         streamed_chunks: 0,
