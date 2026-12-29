@@ -13,8 +13,8 @@ directories.workspace = true
 tokio.workspace = true
 veytron-runtime = { path = "../veytron-runtime" }
 veytron-core = { path = "../veytron-core" }
-gpui = "0.3"
-gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+gpui = { version = "0.3", features = ["test-support"] }
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11", "bench-support"] }
 
 [lints]
 workspace = true

@@ -36,6 +36,7 @@ struct Snapshot {
     daemon_running: bool,
     agents: Vec<(String, String, bool)>,
     workflows: Vec<String>,
+    workflow_defs: Vec<veytron_runtime::WorkflowDefinition>,
     activity: Vec<String>,
     activity_bars: Vec<(String, f32)>,
     facts: Vec<String>,
@@ -45,7 +46,10 @@ struct Snapshot {
 }
 
 fn data_dir() -> PathBuf {
-    if let Some(arg) = std::env::args().nth(1) {
+    if let Ok(dir) = std::env::var("VEYTRON_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(arg) = std::env::args().nth(1).filter(|arg| !arg.starts_with("--")) {
         return PathBuf::from(arg);
     }
     directories::ProjectDirs::from("dev", "veytron", "veytron").map_or_else(
@@ -104,15 +108,13 @@ fn load_snapshot() -> Snapshot {
                 .collect()
         })
         .unwrap_or_default();
-    snapshot.workflows = store
-        .list_workflows()
-        .map(|workflows| {
-            workflows
-                .iter()
-                .map(|w| format!("workflow {}", w.definition.id))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    if let Ok(workflows) = store.list_workflows() {
+        snapshot.workflow_defs = workflows.iter().map(|w| w.definition.clone()).collect();
+        snapshot.workflows = workflows
+            .iter()
+            .map(|w| format!("workflow {}", w.definition.id))
+            .collect();
+    }
     if let Ok(schedules) = store.list_schedules() {
         for schedule in schedules {
             snapshot
@@ -409,6 +411,103 @@ impl VeytronUi {
             .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
     }
 
+    fn workflow_canvas(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = div().flex().flex_col().gap_2().child(
+            div()
+                .text_xl()
+                .text_color(rgb(0xff_ff_ff))
+                .child("Workflows"),
+        );
+        if self.snapshot.workflow_defs.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(rgb(0x8a_94_a6))
+                    .child("No workflows registered yet. Schedules:"),
+            );
+            for line in &self.snapshot.workflows {
+                body = body.child(div().text_color(rgb(0xd6_de_ea)).child(line.clone()));
+            }
+            return body;
+        }
+        for definition in &self.snapshot.workflow_defs {
+            body = body.child(
+                div()
+                    .text_lg()
+                    .text_color(rgb(0xff_ff_ff))
+                    .child(format!("{} ({})", definition.title, definition.id)),
+            );
+            let total = definition.steps.len();
+            for (index, step) in definition.steps.iter().enumerate() {
+                let (kind, detail, color) = match &step.body {
+                    veytron_runtime::StepBody::Capability { capability_id, .. } => (
+                        "capability",
+                        capability_id.as_str().to_owned(),
+                        0x2d_4a_7a_u32,
+                    ),
+                    veytron_runtime::StepBody::Condition {
+                        reference, skip_to, ..
+                    } => (
+                        "condition",
+                        format!("{reference} -> {}", skip_to.as_deref().unwrap_or("end")),
+                        0x7a_5a_2d,
+                    ),
+                    veytron_runtime::StepBody::Delay { delay_ms } => {
+                        ("delay", format!("{delay_ms} ms"), 0x3a_3f_4a)
+                    }
+                    veytron_runtime::StepBody::WaitEvent { topic, .. } => {
+                        ("wait event", topic.clone(), 0x3a_3f_4a)
+                    }
+                    veytron_runtime::StepBody::Agent { agent, .. } => {
+                        ("agent", agent.clone(), 0x4a_2d_7a)
+                    }
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded_full()
+                                .bg(rgb(color))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(0xff_ff_ff))
+                                .child(format!("{}", index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgb(0x1e_26_38))
+                                .child(
+                                    div()
+                                        .text_color(rgb(0xff_ff_ff))
+                                        .child(format!("{} \u{b7} {kind}", step.id)),
+                                )
+                                .child(div().text_color(rgb(0x8a_94_a6)).child(detail)),
+                        ),
+                );
+                if index + 1 < total {
+                    body = body.child(
+                        div()
+                            .ml(px(16.0))
+                            .w(px(2.0))
+                            .h(px(22.0))
+                            .bg(rgb(0x3a_44_5c)),
+                    );
+                }
+            }
+        }
+        body
+    }
+
     fn lines(title: &'static str, lines: &[String]) -> impl IntoElement {
         let mut body = div()
             .flex()
@@ -646,9 +745,8 @@ impl Render for VeytronUi {
                 }
                 body.into_any_element()
             }
-            Page::Workflows => {
-                Self::lines("Workflows & schedules", &self.snapshot.workflows).into_any_element()
-            }
+
+            Page::Workflows => self.workflow_canvas(cx).into_any_element(),
             Page::Activity => {
                 let mut body = div()
                     .flex()
@@ -725,7 +823,49 @@ impl Render for VeytronUi {
     }
 }
 
+#[allow(clippy::expect_used)]
+fn screenshot(path: &str) {
+    let mut cx = gpui::HeadlessAppContext::with_platform(
+        gpui_platform::bench_text_system(),
+        std::sync::Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx
+        .open_window(size(px(1180.0), px(760.0)), |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            cx.new(|_| VeytronUi {
+                page: match std::env::var("VEYTRON_UI_PAGE").as_deref() {
+                    Ok("workflows") => Page::Workflows,
+                    Ok("agents") => Page::Agents,
+                    Ok("status") => Page::Status,
+                    _ => Page::Chat,
+                },
+                snapshot: load_snapshot(),
+                focus,
+                input: String::new(),
+                chat: Vec::new(),
+                busy: false,
+                bridge: Arc::new(ApprovalBridge::default()),
+                notice: None,
+            })
+        })
+        .expect("headless window");
+    cx.run_until_parked();
+    let image = cx
+        .capture_screenshot(window.into())
+        .expect("screenshot capture");
+    image.save(path).expect("save screenshot");
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(position) = args.iter().position(|arg| arg == "--screenshot")
+        && let Some(path) = args.get(position + 1)
+    {
+        screenshot(path);
+        return;
+    }
     application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         cx.open_window(
