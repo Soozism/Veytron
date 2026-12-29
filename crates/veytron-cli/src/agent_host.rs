@@ -416,6 +416,27 @@ impl AgentService {
     /// # Errors
     /// [`AppError`] on store failure or invalid persisted state.
     pub fn registry(&self) -> Result<AgentRegistry, AppError> {
+        {
+            let mut guard = self.lock_store()?;
+            let agents = guard.list_agents()?;
+            if !agents
+                .iter()
+                .any(|agent| agent.id == veytron_runtime::BUILTIN_AGENT_ID)
+            {
+                // Ship a ready built-in internal agent (#131). It is
+                // registered but never designated automatically:
+                // choosing it (or an external agent) as lead stays
+                // the user's act behind OS re-authentication.
+                let manifest = veytron_runtime::builtin_agent_manifest();
+                let grants = agent_internal_grants(&manifest);
+                guard.register_agent_with_grants(
+                    &manifest,
+                    &grants,
+                    "builtin_agent_registered",
+                    "{\"source\":\"builtin\"}",
+                )?;
+            }
+        }
         let guard = self.lock_store()?;
         let agents = guard.list_agents()?;
         let designation = guard.load_designation()?;

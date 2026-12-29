@@ -65,11 +65,12 @@ pub use workflow::{
 };
 
 pub use agent::{
-    AgentError, AgentKind, AgentManifest, AgentRegistry, AgentToolView, Budget, BudgetLedger,
-    DEFAULT_MAX_PARALLEL, DEFAULT_TOKEN_BUDGET, DelegationRights, Designation,
+    AgentError, AgentKind, AgentManifest, AgentRegistry, AgentToolView, BUILTIN_AGENT_ID, Budget,
+    BudgetLedger, DEFAULT_MAX_PARALLEL, DEFAULT_TOKEN_BUDGET, DelegationRights, Designation,
     ForbiddenAgentAction, LocalityPin, MAX_AGENT_STEPS, MAX_AGENT_TIME_MS, MAX_DELEGATION_DEPTH,
     ModelBinding, ReauthProof, Reauthenticator, UnavailableReauthenticator, Usage, agent_tool_view,
-    guard_user_only, parse_agent_manifest, valid_agent_id, validate_delegation,
+    builtin_agent_manifest, guard_user_only, parse_agent_manifest, valid_agent_id,
+    validate_delegation,
 };
 pub use agent_loop::{
     AgentAction, AgentRunReport, AgentRunRequest, AgentRunStatus, CapabilityInvoker,
