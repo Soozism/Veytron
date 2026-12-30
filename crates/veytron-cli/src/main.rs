@@ -497,6 +497,20 @@ enum AgentAction {
 enum ModelAction {
     /// List model providers and models (never keys).
     List,
+    /// List ready provider presets (all major LLM APIs).
+    Presets,
+    /// Register a provider from a preset: pick provider, give model
+    /// name, enter key in terminal (keychain only).
+    AddPreset {
+        /// Preset id from `model presets`, e.g. openai.
+        preset: String,
+        /// Model name, e.g. gpt-5.
+        #[arg(long)]
+        model: String,
+        /// Confirm registration.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Register a model provider from a config JSON file; the API key
     /// is read from the terminal and stored only in the OS keychain.
     Add {
@@ -2588,6 +2602,7 @@ async fn run_agent(paths: &DaemonPaths, action: AgentAction) -> anyhow::Result<(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
     let (agents, _snapshot, _policy, _store) = open_agents(paths)?;
     match action {
@@ -2608,6 +2623,76 @@ fn run_model(paths: &DaemonPaths, action: ModelAction) -> anyhow::Result<()> {
                 })
                 .collect();
             println!("{}", json_pretty(&providers)?);
+        }
+        ModelAction::Presets => {
+            let presets: Vec<_> = veytron_runtime::PROVIDER_PRESETS
+                .iter()
+                .map(|preset| {
+                    serde_json::json!({
+                        "id": preset.id,
+                        "name": preset.name,
+                        "kind": format!("{:?}", preset.kind),
+                        "base_url": preset.base_url,
+                        "local": preset.local,
+                    })
+                })
+                .collect();
+            println!("{}", json_pretty(&presets)?);
+        }
+        ModelAction::AddPreset {
+            preset,
+            model,
+            confirm,
+        } => {
+            let preset = veytron_runtime::PROVIDER_PRESETS
+                .iter()
+                .find(|candidate| candidate.id == preset)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unknown provider preset {preset}; see model presets")
+                })?;
+            let config = veytron_runtime::ModelProviderConfig {
+                id: preset.id.to_owned(),
+                kind: preset.kind,
+                base_url: preset.base_url.to_owned(),
+                locality: if preset.local {
+                    veytron_runtime::Locality::Local
+                } else {
+                    veytron_runtime::Locality::Cloud
+                },
+                secret_name: None,
+                models: vec![veytron_runtime::ModelTrait {
+                    model,
+                    context_window_tokens: 128_000,
+                    modalities: vec!["text".into()],
+                    input_cost_micros_per_1k: 0,
+                    output_cost_micros_per_1k: 0,
+                    latency_class: veytron_runtime::LatencyClass::Medium,
+                    tool_calling: true,
+                    streaming: false,
+                }],
+                enabled: true,
+            };
+            let key = if preset.local {
+                None
+            } else {
+                if !interactive() {
+                    anyhow::bail!("API key entry requires an interactive terminal");
+                }
+                let line = veytron_cli::secret_input::read_secret_line(&format!(
+                    "API key for {} (stored only in {}, input hidden): ",
+                    preset.name,
+                    sanitize_text(agents.secret_backend())
+                ))?;
+                let trimmed = line.as_str().trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("empty API key");
+                }
+                Some(veytron_runtime::SecretValue::new(
+                    trimmed.as_bytes().to_vec(),
+                ))
+            };
+            agents.add_model_provider(&config, key.as_ref(), interactive(), confirm)?;
+            println!("registered {} from preset", preset.name);
         }
         ModelAction::Add {
             file,
