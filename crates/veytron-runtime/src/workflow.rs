@@ -2599,6 +2599,13 @@ pub enum WorkflowTrigger {
         /// Iteration cap; 0 means until stopped.
         max_iterations: u64,
     },
+    /// Streaming data on `topic`: fires with the latest unseen
+    /// item only; older queued items are dropped (backpressure
+    /// policy for live data such as frames or sensor readings).
+    Stream {
+        /// Stream topic to consume.
+        topic: String,
+    },
 }
 
 impl WorkflowTrigger {
@@ -2611,8 +2618,8 @@ impl WorkflowTrigger {
             Self::Manual | Self::Loop { .. } => Ok(()),
             Self::Interval { interval_ms } if *interval_ms >= 1000 => Ok(()),
             Self::Interval { .. } => Err("interval_ms must be at least 1000".into()),
-            Self::Event { topic } if !topic.trim().is_empty() => Ok(()),
-            Self::Event { .. } => Err("event topic must not be empty".into()),
+            Self::Event { topic } | Self::Stream { topic } if !topic.trim().is_empty() => Ok(()),
+            Self::Event { .. } | Self::Stream { .. } => Err("event topic must not be empty".into()),
         }
     }
 }

@@ -2782,6 +2782,9 @@ fn parse_workflow_trigger(raw: &str) -> anyhow::Result<veytron_runtime::Workflow
         ["event", topic] => Ok(WorkflowTrigger::Event {
             topic: (*topic).to_owned(),
         }),
+        ["stream", topic] => Ok(WorkflowTrigger::Stream {
+            topic: (*topic).to_owned(),
+        }),
         ["loop", pause, max] => Ok(WorkflowTrigger::Loop {
             pause_ms: pause.parse()?,
             max_iterations: max.parse()?,

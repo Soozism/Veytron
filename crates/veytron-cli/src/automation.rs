@@ -924,7 +924,10 @@ impl Automation {
                             now_ms - last >= i64::try_from(*pause_ms).unwrap_or(i64::MAX)
                         })
                 }
-                WorkflowTrigger::Manual | WorkflowTrigger::Event { .. } => false,
+                // Event instances fire below from the journal.
+                WorkflowTrigger::Manual
+                | WorkflowTrigger::Event { .. }
+                | WorkflowTrigger::Stream { .. } => false,
             };
             if due
                 && let Err(error) = self
@@ -934,6 +937,65 @@ impl Automation {
                 report
                     .failed
                     .push(format!("instance {}: {error}", instance.instance_id));
+            }
+            let stream_topic = match &instance.trigger {
+                WorkflowTrigger::Event { topic } => Some((topic, false)),
+                WorkflowTrigger::Stream { topic } => Some((topic, true)),
+                _ => None,
+            };
+            if let Some((topic, latest_only)) = stream_topic {
+                // Fire once per unseen journal event on the topic;
+                // instance state records the last event id so a
+                // restart never refires it.
+                let events = {
+                    let loaded = self
+                        .store
+                        .lock()
+                        .map_err(|_| "store lock".to_owned())
+                        .and_then(|guard| {
+                            guard.events_for_topic(topic, 50).map_err(|e| e.to_string())
+                        });
+                    loaded.unwrap_or_default()
+                };
+                let seen = instance.state["last_event_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut after_seen = seen.is_empty();
+                let events: Vec<_> = if latest_only {
+                    events.into_iter().rev().take(1).collect()
+                } else {
+                    events
+                };
+                for event in events {
+                    if !after_seen {
+                        after_seen = event.event_id == seen;
+                        continue;
+                    }
+                    let input = json!({
+                        "event_id": event.event_id,
+                        "topic": event.topic,
+                        "payload": event.payload,
+                        "occurred_at_ms": event.occurred_at_ms,
+                    });
+                    match self.run_instance(&instance.instance_id, input).await {
+                        Ok(_) => {
+                            if let Ok(guard) = self.store.lock()
+                                && let Ok(Some(mut fresh)) =
+                                    guard.load_instance(&instance.instance_id)
+                            {
+                                fresh.state["last_event_id"] = json!(event.event_id);
+                                let _ = guard.save_instance(&fresh);
+                            }
+                        }
+                        Err(error) => {
+                            report
+                                .failed
+                                .push(format!("instance {}: {error}", instance.instance_id));
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
