@@ -659,7 +659,7 @@ async fn zero_main_authoring_unavailable_and_designation_refused_without_reauth(
 }
 
 #[tokio::test]
-async fn sub_budget_exceeded_reported_to_main() {
+async fn sub_budget_floor_lets_sub_run() {
     let cloud = mock_server(vec![
         openai_reply(
             "",
@@ -683,7 +683,8 @@ async fn sub_budget_exceeded_reported_to_main() {
             100,
             50,
         ),
-        openai_reply("sub could not run: budget exceeded", &json!([]), 120, 30),
+        openai_reply("sub done", &json!([]), 120, 30),
+        openai_reply("lead final", &json!([]), 120, 30),
     ])
     .await;
     let mut setup = setup("sub-budget");
@@ -706,9 +707,10 @@ async fn sub_budget_exceeded_reported_to_main() {
         .run_agent_as_user("lead", "delegate", None, DataClassification::Personal)
         .await
         .unwrap();
-    assert_eq!(output["text"], "sub could not run: budget exceeded");
-    // Only main's two model calls happened; sub never reached a model.
-    assert_eq!(cloud.requests.lock().unwrap().len(), 2);
+    // The delegation budget floor raises the model's tiny budget,
+    // so the sub-agent runs instead of failing on 10 tokens.
+    assert_eq!(output["text"], "lead final");
+    assert_eq!(cloud.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

@@ -262,7 +262,7 @@ async fn unrepairable_draft_rejected_with_structured_errors() {
     })
     .to_string();
     let store = Arc::new(MemoryStore::default());
-    let chat = Arc::new(ScriptedChat::new(vec![bad.clone(), bad.clone(), bad]));
+    let chat = Arc::new(ScriptedChat::new(vec![bad.clone(), bad.clone(), bad.clone(), bad.clone(), bad.clone(), bad]));
     let service = AuthoringService::new(Some(chat), Arc::clone(&store));
     let error = service
         .create_draft(

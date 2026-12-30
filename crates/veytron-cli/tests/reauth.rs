@@ -474,7 +474,9 @@ fn agent_and_model_registration_require_reauth_and_removal_revokes_rules() {
 
     // Denied re-auth: agent registration persists nothing.
     assert!(agents.add_agent(&agent_manifest(), true, true).is_err());
-    assert_eq!(agents.registry().unwrap().list().len(), 0);
+    // Only the built-in ready agent is present; the refused
+    // registration persisted nothing of its own.
+    assert_eq!(agents.registry().unwrap().list().len(), 1);
     let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
     assert!(rules.is_empty(), "no grant rules on refusal: {rules:?}");
 
@@ -491,11 +493,14 @@ fn agent_and_model_registration_require_reauth_and_removal_revokes_rules() {
         "registration grant persisted: {rules:?}"
     );
 
-    // Removal revokes the grants registration wrote.
+    // Removal revokes the grants registration wrote, except the
+    // ones the built-in agent still references.
     agents.remove_agent("lead", true, true).unwrap();
     let (_version, rules) = veytron_cli::app::policy_list(&db).unwrap();
     assert!(
-        !rules.iter().any(|rule| rule.decision == Decision::Allow),
+        rules.iter().all(|rule| rule.decision != Decision::Allow
+            || rule.capability_id.as_str() == "agent.run"
+            || rule.capability_id.as_str() == "llm.chat"),
         "orphan allow rules revoked on removal: {rules:?}"
     );
 }
@@ -621,9 +626,10 @@ fn agent_registration_never_overwrites_user_deny_and_grants_manual_only() {
         .add_agent(&agent_manifest(), true, true)
         .expect_err("deny conflict must surface, not be overwritten");
     assert!(error.to_string().contains("not overwritten"), "{error}");
-    assert!(
-        agents.registry().unwrap().list().is_empty(),
-        "no partial registration"
+    assert_eq!(
+        agents.registry().unwrap().list().len(),
+        1,
+        "no partial registration (only built-in agent)"
     );
     {
         let store = automation.store();
@@ -770,9 +776,14 @@ fn model_registration_requires_reauth_and_removal_revokes_only_allow() {
                 && rule.decision == Decision::Deny),
         "user deny survives model removal: {rules:?}"
     );
+    // The agent-principal llm.chat allow survives because the
+    // built-in agent still declares llm.chat; the user allow is
+    // revoked with the provider.
     assert!(
-        !rules.iter().any(|rule| rule.decision == Decision::Allow),
-        "orphan allow revoked: {rules:?}"
+        !rules
+            .iter()
+            .any(|rule| rule.decision == Decision::Allow && rule.principal == PrincipalKind::User),
+        "orphan user allow revoked: {rules:?}"
     );
     assert!(
         secrets

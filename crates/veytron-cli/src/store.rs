@@ -2375,7 +2375,7 @@ mod tests {
         .unwrap();
 
         let mut store = Store::from_connection(conn, None).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), 13);
         // Pre-existing data survived the migration.
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
@@ -2397,7 +2397,7 @@ mod tests {
         assert_eq!(store.list_local_path_grants().unwrap().len(), 1);
         // Reopening/migrating again is a no-op.
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), 13);
     }
 
     #[test]
@@ -2540,7 +2540,7 @@ mod tests {
         // Opening migrates through v6 to v7; the legacy rule survives with
         // unknown creation/expiry/scope...
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), 13);
         let policy = store.load_policy().unwrap();
         assert_eq!(policy.rules().len(), 1);
         let rule = &policy.rules()[0];

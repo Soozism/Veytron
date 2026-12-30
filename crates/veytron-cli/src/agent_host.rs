@@ -419,16 +419,25 @@ impl AgentService {
         {
             let mut guard = self.lock_store()?;
             let agents = guard.list_agents()?;
-            if !agents
-                .iter()
-                .any(|agent| agent.id == veytron_runtime::BUILTIN_AGENT_ID)
+            let seeded_before = guard.audit_entries().is_ok_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.kind == "builtin_agent_registered")
+            });
+            if !seeded_before
+                && !agents
+                    .iter()
+                    .any(|agent| agent.id == veytron_runtime::BUILTIN_AGENT_ID)
             {
                 // Ship a ready built-in internal agent (#131). It is
                 // registered but never designated automatically:
                 // choosing it (or an external agent) as lead stays
                 // the user's act behind OS re-authentication.
                 let manifest = veytron_runtime::builtin_agent_manifest();
-                let grants = agent_internal_grants(&manifest);
+                // No policy grants at seed time: seeding must not
+                // write allow rules behind the user's back. Grants
+                // are written when the user designates it as lead.
+                let grants: Vec<(CapabilityId, PrincipalKind)> = Vec::new();
                 guard.register_agent_with_grants(
                     &manifest,
                     &grants,
@@ -662,6 +671,19 @@ impl AgentService {
             })?;
         let mut guard = self.lock_store()?;
         guard.save_designation(&designation, &previous)?;
+        if designation.main_agent_id.as_deref() == Some(veytron_runtime::BUILTIN_AGENT_ID)
+            && let Some(manifest) = registry.get(veytron_runtime::BUILTIN_AGENT_ID)
+        {
+            // Designating the built-in agent is the user's grant
+            // for its internal capabilities.
+            let grants = agent_internal_grants(manifest);
+            guard.register_agent_with_grants(
+                manifest,
+                &grants,
+                "builtin_agent_grants",
+                "{\"source\":\"designation\"}",
+            )?;
+        }
         Ok(designation)
     }
 
