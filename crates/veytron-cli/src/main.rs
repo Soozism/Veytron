@@ -824,6 +824,17 @@ enum McpAction {
     },
     /// List registered remote MCP servers.
     RemoteList,
+    /// List ready MCP connector presets for important services.
+    Catalog,
+    /// Connect a catalog preset: registers the remote endpoint or
+    /// local command under confirmation and policy.
+    Connect {
+        /// Preset id from `mcp catalog`, e.g. github.
+        preset: String,
+        /// Confirm connecting this service.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Discover a remote MCP server and run one tool through
     /// policy and approval.
     RemoteRun {
@@ -1902,6 +1913,65 @@ async fn run_mcp(paths: &DaemonPaths, action: McpAction) -> anyhow::Result<()> {
                 "{}",
                 json_pretty(&serde_json::json!({"server": server, "tools": tools}))?
             );
+        }
+        McpAction::Catalog => {
+            let presets: Vec<_> = veytron_runtime::MCP_PRESETS
+                .iter()
+                .map(|preset| {
+                    serde_json::json!({
+                        "id": preset.id,
+                        "name": preset.name,
+                        "kind": if preset.remote_url.is_some() { "remote" } else { "local" },
+                        "endpoint": preset.remote_url.or(preset.local_command),
+                        "description": preset.description,
+                    })
+                })
+                .collect();
+            println!("{}", json_pretty(&presets)?);
+        }
+        McpAction::Connect { preset, confirm } => {
+            if !confirm {
+                anyhow::bail!("connecting a service requires --confirm");
+            }
+            let preset = veytron_runtime::MCP_PRESETS
+                .iter()
+                .find(|candidate| candidate.id == preset)
+                .ok_or_else(|| anyhow::anyhow!("unknown MCP preset {preset}; see mcp catalog"))?;
+            if let Some(url) = preset.remote_url {
+                let mut store = veytron_cli::store::Store::open(&paths.db())?;
+                let record = veytron_cli::store::RemoteMcpRecord {
+                    server_id: preset.id.to_owned(),
+                    url: url.to_owned(),
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                    client_id: None,
+                };
+                store.register_remote_mcp_with_audit(&record, "{\"source\":\"catalog\"}")?;
+                println!(
+                    "connected {} (remote {}); run mcp remote-discover --server-id {}",
+                    preset.name, url, preset.id
+                );
+            } else if let Some(command) = preset.local_command {
+                let record = veytron_cli::store::McpServerRecord {
+                    server_id: preset.id.to_owned(),
+                    argv: command.split_whitespace().map(str::to_owned).collect(),
+                    schemes: Vec::new(),
+                    path_grants: Vec::new(),
+                    secret_env: Vec::new(),
+                    sampling_max_tokens: None,
+                    sampling_local_only: false,
+                    sampling_max_requests: None,
+                    sampling_max_cost_micros: None,
+                };
+                let output = veytron_cli::app::mcp_register(
+                    &paths.db(),
+                    &record,
+                    confirm,
+                    &(std::sync::Arc::new(veytron_cli::reauth::OsReauthenticator::new())
+                        as std::sync::Arc<dyn veytron_runtime::Reauthenticator>),
+                )?;
+                println!("{}", json_pretty(&output)?);
+            }
         }
         McpAction::RemoteRun {
             capability_id,
