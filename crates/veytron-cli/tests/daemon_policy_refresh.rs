@@ -238,8 +238,9 @@ async fn daemon_agent_removal_takes_effect_without_restart() {
             .all(|offer| offer.provider_id.as_str() != "agent-worker"),
         "removed agent offer gone after tick"
     );
-    // The scheduled run fails explicitly: no provider offers
-    // agent.run any more, instead of executing a removed agent.
+    // The scheduled run fails explicitly instead of executing a
+    // removed agent. (The built-in agent still offers agent.run,
+    // so policy asks and the non-interactive schedule is denied.)
     assert_eq!(report.failed.len(), 1, "report: {report:?}");
     assert!(report.error.is_some(), "report: {report:?}");
     let store = automation.store();
@@ -251,7 +252,8 @@ async fn daemon_agent_removal_takes_effect_without_restart() {
         occurrences[0]
             .detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("no provider offers agent.run")),
+            .is_some_and(|detail| detail.contains("approval")
+                || detail.contains("no provider offers agent.run")),
         "detail: {:?}",
         occurrences[0].detail
     );
