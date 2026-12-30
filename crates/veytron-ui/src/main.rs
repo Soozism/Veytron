@@ -21,60 +21,76 @@ use veytron_runtime::{ApprovalRequest, Approver};
 // Semantic theme tokens: raw values live only here; feature code
 // references roles (design-system skill).
 mod theme {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use gpui::{Rgba, rgb};
+
+    static LIGHT: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_light(light: bool) {
+        LIGHT.store(light, Ordering::Relaxed);
+    }
+
+    pub fn is_light() -> bool {
+        LIGHT.load(Ordering::Relaxed)
+    }
+
+    fn pick(dark: u32, light: u32) -> Rgba {
+        rgb(if is_light() { light } else { dark })
+    }
     pub fn canvas() -> Rgba {
-        rgb(0x0a_0a_0b)
+        pick(0x0a_0a_0b, 0xf7_f7_f8)
     }
     pub fn sidebar() -> Rgba {
-        rgb(0x10_10_12)
+        pick(0x10_10_12, 0xef_ef_f1)
     }
     pub fn surface() -> Rgba {
-        rgb(0x12_12_14)
+        pick(0x12_12_14, 0xff_ff_ff)
     }
     pub fn raised() -> Rgba {
-        rgb(0x16_16_18)
+        pick(0x16_16_18, 0xff_ff_ff)
     }
     pub fn selection() -> Rgba {
-        rgb(0x1c_1c_1f)
+        pick(0x1c_1c_1f, 0xe8_e8_ec)
     }
     pub fn hover() -> Rgba {
-        rgb(0x1e_1e_21)
+        pick(0x1e_1e_21, 0xe2_e2_e8)
     }
     pub fn border() -> Rgba {
-        rgb(0x22_22_26)
+        pick(0x22_22_26, 0xdc_dc_e2)
     }
     pub fn border_strong() -> Rgba {
-        rgb(0x2a_2a_2e)
+        pick(0x2a_2a_2e, 0xc9_c9_d2)
     }
     pub fn text() -> Rgba {
-        rgb(0xec_ec_ec)
+        pick(0xec_ec_ec, 0x1c_1c_1f)
     }
     pub fn text_strong() -> Rgba {
-        rgb(0xff_ff_ff)
+        pick(0xff_ff_ff, 0x0a_0a_0b)
     }
     pub fn muted() -> Rgba {
-        rgb(0x8e_8e_93)
+        pick(0x8e_8e_93, 0x6b_6b_72)
     }
     pub fn faint() -> Rgba {
-        rgb(0x6b_6b_72)
+        pick(0x6b_6b_72, 0x9a_9a_a2)
     }
     pub fn secondary() -> Rgba {
-        rgb(0xa1_a1_aa)
+        pick(0xa1_a1_aa, 0x4a_4a_52)
     }
     pub fn body() -> Rgba {
-        rgb(0xd4_d4_d8)
+        pick(0xd4_d4_d8, 0x2c_2c_31)
     }
     pub fn accent() -> Rgba {
-        rgb(0xe8_b3_4b)
+        pick(0xe8_b3_4b, 0xb5_7f_1e)
     }
     pub fn on_accent() -> Rgba {
-        rgb(0x1a_14_05)
+        pick(0x1a_14_05, 0xff_ff_ff)
     }
     pub fn accent_border() -> Rgba {
-        rgb(0x5a_4a_22)
+        pick(0x5a_4a_22, 0xd9_b9_6a)
     }
     pub fn success() -> Rgba {
-        rgb(0x4c_de_80)
+        pick(0x4c_de_80, 0x1e_9e_4f)
     }
 }
 
@@ -105,6 +121,8 @@ struct Snapshot {
     settings: Vec<String>,
     tools: Vec<(String, String, String, String, String)>,
     mcp: Vec<String>,
+    instances: Vec<String>,
+    policy: Vec<String>,
     error: Option<String>,
 }
 
@@ -267,6 +285,34 @@ fn load_snapshot() -> Snapshot {
                 .mcp
                 .push(format!("{} — {} (remote)", server.server_id, server.url));
         }
+    }
+    if let Ok(instances) = store.list_instances() {
+        snapshot.instances = instances
+            .iter()
+            .map(|instance| {
+                format!(
+                    "{} — {} [{}] trigger {:?} runs {} state {}",
+                    instance.instance_id,
+                    instance.workflow_id,
+                    instance.status,
+                    instance.trigger,
+                    instance.run_count,
+                    instance.state
+                )
+            })
+            .collect();
+    }
+    if let Ok(policy) = store.load_policy() {
+        snapshot.policy = policy
+            .rules()
+            .iter()
+            .map(|rule| {
+                format!(
+                    "{} / {:?} = {:?}",
+                    rule.capability_id, rule.principal, rule.decision
+                )
+            })
+            .collect();
     }
     if let Ok(config) = veytron_cli::config::Config::load(&paths.data_dir) {
         snapshot.settings = veytron_cli::config::CONFIG_KEYS
@@ -1607,9 +1653,43 @@ impl Render for VeytronUi {
                     )))
                     .child(table)
                     .child(Self::lines("MCP servers", &self.snapshot.mcp))
+                    .child(Self::lines(
+                        "Connect a service (MCP catalog)",
+                        &veytron_runtime::MCP_PRESETS
+                            .iter()
+                            .map(|preset| {
+                                format!(
+                                    "{} — {} ({})",
+                                    preset.name,
+                                    preset.description,
+                                    if preset.remote_url.is_some() {
+                                        "remote"
+                                    } else {
+                                        "local"
+                                    }
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                    .child(Self::lines(
+                        "Model providers",
+                        &veytron_runtime::PROVIDER_PRESETS
+                            .iter()
+                            .map(|preset| format!("{} — {}", preset.name, preset.base_url))
+                            .collect::<Vec<_>>(),
+                    ))
                     .into_any_element()
             }
-            Page::Workflows => self.workflow_canvas(cx).into_any_element(),
+            Page::Workflows => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.workflow_canvas(cx))
+                .child(Self::lines(
+                    "Live instances (continuous workflows)",
+                    &self.snapshot.instances,
+                ))
+                .into_any_element(),
             Page::Activity => {
                 let mut body = div()
                     .flex()
@@ -1662,6 +1742,7 @@ impl Render for VeytronUi {
                     "Settings (config.toml)",
                     &self.snapshot.settings,
                 ))
+                .child(Self::lines("Policy rules", &self.snapshot.policy))
                 .child(div().flex().child(Self::open_form_button(
                     "set-setting",
                     "Change setting",
@@ -1739,6 +1820,29 @@ impl Render for VeytronUi {
                     .child(div().flex_1())
                     .child(
                         div()
+                            .id("theme-toggle")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::hover()))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                theme::set_light(!theme::is_light());
+                                cx.notify();
+                            }))
+                            .child(div().text_xs().text_color(theme::muted()).child(
+                                if theme::is_light() {
+                                    "Dark theme"
+                                } else {
+                                    "Light theme"
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1808,6 +1912,9 @@ fn screenshot(path: &str) {
 }
 
 fn main() {
+    if std::env::var("VEYTRON_UI_THEME").as_deref() == Ok("light") {
+        theme::set_light(true);
+    }
     let args: Vec<String> = std::env::args().collect();
     if let Some(position) = args.iter().position(|arg| arg == "--screenshot")
         && let Some(path) = args.get(position + 1)
