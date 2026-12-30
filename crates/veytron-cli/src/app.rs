@@ -1709,6 +1709,49 @@ pub async fn remote_mcp_run(
         })
 }
 
+/// Access token for a remote MCP server, refreshed automatically
+/// when a refresh token and token endpoint are registered (#134).
+/// New tokens go back to the OS keychain only.
+pub async fn remote_bearer(record: &crate::store::RemoteMcpRecord) -> Option<String> {
+    let keychain = crate::keychain::KeychainSecretStore;
+    let access = veytron_runtime::SecretStore::get(
+        &keychain,
+        &format!("mcp-remote:{}:access", record.server_id),
+    )
+    .ok()
+    .map(|secret| secret.expose().to_owned());
+    if access.is_some() {
+        return access;
+    }
+    let (Some(token_endpoint), Some(client_id)) = (&record.token_endpoint, &record.client_id)
+    else {
+        return None;
+    };
+    let refresh = veytron_runtime::SecretStore::get(
+        &keychain,
+        &format!("mcp-remote:{}:refresh", record.server_id),
+    )
+    .ok()
+    .map(|secret| secret.expose().to_owned())?;
+    let tokens =
+        crate::remote_mcp::refresh_tokens(token_endpoint, client_id, &refresh, &record.url)
+            .await
+            .ok()?;
+    let _ = veytron_runtime::SecretStore::set(
+        &keychain,
+        &format!("mcp-remote:{}:access", record.server_id),
+        &veytron_runtime::SecretValue::new(tokens.access_token.clone().into_bytes()),
+    );
+    if let Some(refresh_token) = tokens.refresh_token {
+        let _ = veytron_runtime::SecretStore::set(
+            &keychain,
+            &format!("mcp-remote:{}:refresh", record.server_id),
+            &veytron_runtime::SecretValue::new(refresh_token.into_bytes()),
+        );
+    }
+    Some(tokens.access_token)
+}
+
 #[cfg(test)]
 mod sampling_guard_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]

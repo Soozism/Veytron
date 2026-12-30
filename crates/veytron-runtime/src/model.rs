@@ -1018,6 +1018,175 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
 ];
 
+/// One ready MCP connector preset: important services with MCP
+/// support, remote (OAuth) or local (stdio command). Registering a
+/// preset still goes through confirmation, policy and audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpPreset {
+    /// Stable preset id, also the default server id.
+    pub id: &'static str,
+    /// Display name.
+    pub name: &'static str,
+    /// Remote streamable-HTTP endpoint, when the service hosts one.
+    pub remote_url: Option<&'static str>,
+    /// Local stdio command, when the server runs on this machine.
+    pub local_command: Option<&'static str>,
+    /// What it connects.
+    pub description: &'static str,
+}
+
+/// Important MCP services, mirroring the connectors users expect
+/// from a personal assistant.
+pub const MCP_PRESETS: &[McpPreset] = &[
+    McpPreset {
+        id: "github",
+        name: "GitHub",
+        remote_url: Some("https://api.githubcopilot.com/mcp/"),
+        local_command: None,
+        description: "Repositories, issues, pull requests",
+    },
+    McpPreset {
+        id: "notion",
+        name: "Notion",
+        remote_url: Some("https://mcp.notion.com/mcp"),
+        local_command: None,
+        description: "Pages, databases, search",
+    },
+    McpPreset {
+        id: "linear",
+        name: "Linear",
+        remote_url: Some("https://mcp.linear.app/mcp"),
+        local_command: None,
+        description: "Issues and projects",
+    },
+    McpPreset {
+        id: "sentry",
+        name: "Sentry",
+        remote_url: Some("https://mcp.sentry.dev/mcp"),
+        local_command: None,
+        description: "Errors and issues",
+    },
+    McpPreset {
+        id: "stripe",
+        name: "Stripe",
+        remote_url: Some("https://mcp.stripe.com"),
+        local_command: None,
+        description: "Payments, customers, products",
+    },
+    McpPreset {
+        id: "atlassian",
+        name: "Atlassian",
+        remote_url: Some("https://mcp.atlassian.com/v1/mcp"),
+        local_command: None,
+        description: "Jira and Confluence",
+    },
+    McpPreset {
+        id: "cloudflare",
+        name: "Cloudflare",
+        remote_url: Some("https://mcp.cloudflare.com/mcp"),
+        local_command: None,
+        description: "Workers, DNS, analytics",
+    },
+    McpPreset {
+        id: "paypal",
+        name: "PayPal",
+        remote_url: Some("https://mcp.paypal.com/mcp"),
+        local_command: None,
+        description: "Payments and invoices",
+    },
+    McpPreset {
+        id: "intercom",
+        name: "Intercom",
+        remote_url: Some("https://mcp.intercom.com/mcp"),
+        local_command: None,
+        description: "Support conversations",
+    },
+    McpPreset {
+        id: "hubspot",
+        name: "HubSpot",
+        remote_url: Some("https://mcp.hubspot.com"),
+        local_command: None,
+        description: "CRM contacts and deals",
+    },
+    McpPreset {
+        id: "filesystem",
+        name: "Filesystem",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-filesystem"),
+        description: "Local files under approved path grants",
+    },
+    McpPreset {
+        id: "memory",
+        name: "Memory",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-memory"),
+        description: "Knowledge graph memory",
+    },
+    McpPreset {
+        id: "fetch",
+        name: "Fetch",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-fetch"),
+        description: "Fetch web pages as markdown",
+    },
+    McpPreset {
+        id: "sequential-thinking",
+        name: "Sequential Thinking",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-sequential-thinking"),
+        description: "Structured reasoning steps",
+    },
+    McpPreset {
+        id: "time",
+        name: "Time",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-time"),
+        description: "Time and timezone conversion",
+    },
+    McpPreset {
+        id: "git",
+        name: "Git",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-git"),
+        description: "Local git repositories",
+    },
+    McpPreset {
+        id: "sqlite",
+        name: "SQLite",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-sqlite"),
+        description: "SQLite databases",
+    },
+    McpPreset {
+        id: "postgres",
+        name: "PostgreSQL",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-postgres"),
+        description: "PostgreSQL databases",
+    },
+    McpPreset {
+        id: "puppeteer",
+        name: "Puppeteer",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-puppeteer"),
+        description: "Browser automation",
+    },
+    McpPreset {
+        id: "brave-search",
+        name: "Brave Search",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-brave-search"),
+        description: "Web search",
+    },
+    McpPreset {
+        id: "everything",
+        name: "Everything",
+        remote_url: None,
+        local_command: Some("npx -y @modelcontextprotocol/server-everything"),
+        description: "Reference server exercising all MCP features",
+    },
+];
+
 #[cfg(test)]
 mod estimate_tests {
     use super::{ChatMessage, estimate_input_tokens, estimate_text_tokens};

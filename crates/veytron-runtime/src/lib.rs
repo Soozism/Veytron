@@ -79,8 +79,8 @@ pub use agent_loop::{
 };
 pub use model::{
     ChatMessage, ChatRequest, ChatResponse, InMemorySecretStore, LatencyClass, Locality,
-    ModelError, ModelProviderConfig, ModelProviderKind, ModelTrait, ModelUsageRecord,
-    PROVIDER_PRESETS, ProviderPreset, RoutingCandidate, RoutingDecision, SecretStore, SecretValue,
-    TokenUsage, ToolCall, ToolSpec, estimate_input_tokens, estimate_text_tokens, is_loopback_host,
-    route_chat, url_host,
+    MCP_PRESETS, McpPreset, ModelError, ModelProviderConfig, ModelProviderKind, ModelTrait,
+    ModelUsageRecord, PROVIDER_PRESETS, ProviderPreset, RoutingCandidate, RoutingDecision,
+    SecretStore, SecretValue, TokenUsage, ToolCall, ToolSpec, estimate_input_tokens,
+    estimate_text_tokens, is_loopback_host, route_chat, url_host,
 };
