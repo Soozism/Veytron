@@ -39,58 +39,58 @@ mod theme {
         rgb(if is_light() { light } else { dark })
     }
     pub fn canvas() -> Rgba {
-        pick(0x0a_0a_0b, 0xf7f7f8)
+        pick(0x0a_0a_0b, 0xf7_f7_f8)
     }
     pub fn sidebar() -> Rgba {
-        pick(0x10_10_12, 0xefeff1)
+        pick(0x10_10_12, 0xef_ef_f1)
     }
     pub fn surface() -> Rgba {
-        pick(0x12_12_14, 0xffffff)
+        pick(0x12_12_14, 0xff_ff_ff)
     }
     pub fn raised() -> Rgba {
-        pick(0x16_16_18, 0xffffff)
+        pick(0x16_16_18, 0xff_ff_ff)
     }
     pub fn selection() -> Rgba {
-        pick(0x1c_1c_1f, 0xe8e8ec)
+        pick(0x1c_1c_1f, 0xe8_e8_ec)
     }
     pub fn hover() -> Rgba {
-        pick(0x1e_1e_21, 0xe2e2e8)
+        pick(0x1e_1e_21, 0xe2_e2_e8)
     }
     pub fn border() -> Rgba {
-        pick(0x22_22_26, 0xdcdce2)
+        pick(0x22_22_26, 0xdc_dc_e2)
     }
     pub fn border_strong() -> Rgba {
-        pick(0x2a_2a_2e, 0xc9c9d2)
+        pick(0x2a_2a_2e, 0xc9_c9_d2)
     }
     pub fn text() -> Rgba {
-        pick(0xec_ec_ec, 0x1c1c1f)
+        pick(0xec_ec_ec, 0x1c_1c_1f)
     }
     pub fn text_strong() -> Rgba {
-        pick(0xff_ff_ff, 0x0a0a0b)
+        pick(0xff_ff_ff, 0x0a_0a_0b)
     }
     pub fn muted() -> Rgba {
-        pick(0x8e_8e_93, 0x6b6b72)
+        pick(0x8e_8e_93, 0x6b_6b_72)
     }
     pub fn faint() -> Rgba {
-        pick(0x6b_6b_72, 0x9a9aa2)
+        pick(0x6b_6b_72, 0x9a_9a_a2)
     }
     pub fn secondary() -> Rgba {
-        pick(0xa1_a1_aa, 0x4a4a52)
+        pick(0xa1_a1_aa, 0x4a_4a_52)
     }
     pub fn body() -> Rgba {
-        pick(0xd4_d4_d8, 0x2c2c31)
+        pick(0xd4_d4_d8, 0x2c_2c_31)
     }
     pub fn accent() -> Rgba {
-        pick(0xe8_b3_4b, 0xb57f1e)
+        pick(0xe8_b3_4b, 0xb5_7f_1e)
     }
     pub fn on_accent() -> Rgba {
-        pick(0x1a_14_05, 0xffffff)
+        pick(0x1a_14_05, 0xff_ff_ff)
     }
     pub fn accent_border() -> Rgba {
-        pick(0x5a_4a_22, 0xd9b96a)
+        pick(0x5a_4a_22, 0xd9_b9_6a)
     }
     pub fn success() -> Rgba {
-        pick(0x4c_de_80, 0x1e9e4f)
+        pick(0x4c_de_80, 0x1e_9e_4f)
     }
 }
 
