@@ -322,6 +322,50 @@ impl Store {
         Ok(events)
     }
 
+    /// Events on one topic from every publisher, oldest first.
+    /// Used by event-triggered workflow instances (#132).
+    ///
+    /// # Errors
+    /// [`StoreError`] on query failure.
+    pub fn events_for_topic(
+        &self,
+        topic: &str,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, topic, publisher_id, publisher_epoch, publisher_seq,
+                    occurred_at_ms, received_at_ms, correlation_id, payload_json,
+                    payload_hash, owner_id, device_id
+             FROM events WHERE topic = ?1
+             ORDER BY received_at_ms ASC, publisher_seq ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![topic, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| {
+                let payload_json: String = row.get(8)?;
+                Ok(EventRecord {
+                    event_id: row.get(0)?,
+                    topic: row.get(1)?,
+                    publisher_id: row.get(2)?,
+                    publisher_epoch: row.get(3)?,
+                    publisher_seq: row.get(4)?,
+                    occurred_at_ms: row.get(5)?,
+                    received_at_ms: row.get(6)?,
+                    correlation_id: row.get(7)?,
+                    payload: serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null),
+                    payload_hash: row.get(9)?,
+                    owner_id: row.get(10)?,
+                    device_id: row.get(11)?,
+                })
+            },
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
     /// Stored offset for one (subscriber, topic, publisher); 0 when the
     /// subscriber has never acked.
     ///
