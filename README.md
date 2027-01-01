@@ -8,10 +8,12 @@ an independent execution engine. A capability can be invoked by the user, a sche
 an event, a deterministic workflow, or an agent — all through one execution path,
 under one policy, with a full audit journal. No LLM is required for anything to run.
 
-> **Status: design phase.** There is no code yet. This repository currently contains
-> the complete architecture and product documentation (Baseline v3.2), which has been
-> through two rounds of critical review. Implementation starts with a narrow
-> vertical-slice MVP; see the roadmap below.
+> **Status: MVP implemented on `main`.** The vertical-slice MVP is built and merged:
+> a six-crate Rust workspace (core, runtime, SDK, CLI/daemon, desktop UI, adapter),
+> with the full workspace test suite green (338 tests at the `dev` head that was
+> merged). Development continues on `dev`; `main` receives merges when the maintainer
+> judges the state stable. This is early software — see "Known limits" below before
+> relying on it.
 
 ## Why
 
@@ -25,21 +27,27 @@ Veytron inverts that:
 - **Your main agent orchestrates.** You register agents and designate one of them as
   the main agent; it delegates to other agents, models, and tools under scoped grants.
   There is no built-in core agent, and the designation is yours to change anytime.
+  Designation and other sensitive changes require OS re-authentication
+  (Windows Hello on Windows, polkit on Linux) and fail closed without it.
 - **Deterministic first.** Schedules, events, and workflows execute tools directly,
-  with no agent required; agents are optional callers among five.
-- **Models are tools.** `llm.chat`, `llm.vision`, `llm.embed`, and `llm.transcribe`
-  are capabilities with multiple cloud and local providers, routed deterministically
-  by cost, latency, and privacy class.
+  with no agent required; agents are optional callers among five. Removing the main
+  agent does not stop deterministic automation.
+- **Models are tools.** `llm.chat` is a capability with cloud (OpenAI-compatible)
+  and local (Ollama) providers, routed deterministically with privacy classes —
+  sensitive data is never routed to a cloud provider, and local-only pinning is
+  enforced. Further model capabilities are tracked as post-MVP issues.
 - **Local-first.** The daemon, tools, data, and journal live on your machine.
-  The server is optional and never sees plaintext.
 - **Policy before execution.** Every invocation passes an allow / ask / deny policy
   keyed by capability side-effects and caller, with approval bound to the exact
-  request hash and a tamper-evident audit journal.
-- **MCP-native, not MCP-replacing.** Existing MCP servers plug in through an adapter
-  and become providers. A native protocol exists only for long-lived, event-producing
-  tools that MCP cannot express.
+  request hash and a tamper-evident, hash-chained audit journal.
+- **MCP-native, not MCP-replacing.** Existing MCP servers plug in through a stdio
+  adapter and become providers. Server annotations are never trusted as security
+  input; untrusted tools default to the most restrictive classification. A native
+  protocol exists for long-lived, event-producing tools that MCP cannot express.
 - **Polyglot tools, Rust core.** Tools can be written in any language and run
-  out-of-process under per-OS sandboxing; the core is a single Rust daemon.
+  out-of-process under per-OS sandboxing (AppContainer on Windows, Landlock on
+  Linux) with path/network grants and an egress proxy; the core is a single
+  Rust daemon.
 
 ## How it works
 
@@ -63,47 +71,56 @@ Agent ─────┘      ▼           ▼                     built-in tra
   and acknowledgements after durable commit.
 - **Workflows** — deterministic step graphs with idempotency keys, stored step
   outputs, compensation, and definition-level trust approved once at registration.
+  Workflows can be authored in natural language: a model drafts the workflow,
+  Veytron validates it against registered capabilities and policy, you approve it,
+  and from then on it executes deterministically with no model in the loop.
 
-## MVP
+## What is implemented
 
-The first release is a narrow vertical slice, not a platform:
+- Rust daemon + CLI (Windows primary, Linux second) and a GPUI desktop UI
+- Capability registry/catalog, policy engine with hash-bound approval, executor
+  with deadlines and cancellation, write-ahead journal and audit chain on SQLite
+- MCP adapter over stdio with a strict trust model (annotations never trusted,
+  sampling denied by default, elicitation is not approval)
+- Process host with per-OS sandboxing, grants, and an egress proxy
+- Scheduler with timezone/DST handling and missed-run policies; deterministic
+  workflow engine; natural-language workflow authoring with user approval
+- Agent registry with user-designated main agent, built-in agent loop,
+  `llm.chat` with cloud + Ollama providers, delegation with sub-budgets,
+  depth cap, and cycle detection
+- Durable events, activity tracker (app + duration only; window titles opt-in)
+- Linux packaging (tarball/deb), side-by-side update with rollback, MSI definition
 
-- Rust daemon + CLI (Windows primary, Linux second)
-- MCP adapter over stdio (existing servers become providers)
-- One native long-lived event tool (activity tracker: app + duration only)
-- One deterministic workflow (work session → daily report), running unattended
-  inside its approved scope
-- Agent registry with user-designated main agent, `llm.chat` with cloud + Ollama providers,
-  and delegation to a sub-agent in the acceptance scenario
-- Policy, approval, and audit from day one; SQLite only; signed packaging
+## Known limits
 
-Out of scope for the MVP: desktop UI, mobile, remote sync, knowledge graph,
-analytics store, message bus, durable workflow engine.
+Honest list, tracked in open issues:
+
+- The Windows MSI is not code-signed yet; signing needs a certificate, and
+  unsigned builds are labeled as such.
+- No independent security assessment has been done; the current security
+  verification mapping is a self-assessment.
+- Post-MVP work (more model providers and capabilities, remote MCP + OAuth,
+  tool store, presence/camera capabilities, and more) is tracked as feature
+  issues, not yet implemented.
+- Early software: expect rough edges, and keep backups of your data directory.
 
 ## Documentation
 
 The full design set lives in [`docs/`](docs/README.md): overview, architecture,
 domain contracts, runtime semantics, integration (MCP mapping, native protocol,
-SDK, process host), data, security, product, engineering, ten ADRs, and reference
+SDK, process host), data, security, product, engineering, ADRs, and reference
 (error catalog, state machines, acceptance checklist).
 
 The design documents are currently written in Persian, the maintainer's working
 language; public-facing docs, issues, and the README are English. English
 translations of the design set are welcome contributions.
 
-## Roadmap
-
-1. **Week 0** — name and trademark check, repository, license
-2. **Weeks 1–14** — vertical-slice MVP (part-time pace), exit criteria per week
-   in [`docs/07-product/mvp-vertical-slice.md`](docs/07-product/mvp-vertical-slice.md)
-3. **After MVP** — stages gated on measured need, not architecture dependency:
-   desktop UI (GPUI, the same UI library as Veyhost — ADR 0012), HTTP MCP + OAuth, remote devices, knowledge layer
-
 ## Contributing
 
-The project is in the design phase; the most valuable contributions right now are
-design review, MCP ecosystem knowledge, and English translation of the docs.
-Please open an issue before large changes. Code contributions open with the MVP.
+Issues are feature/change deliverables — one deliverable per issue, with context,
+scope, and acceptance criteria. Development happens on feature branches merged
+into `dev` by pull request; `main` only receives merges the maintainer judges
+stable. Please open an issue before large changes.
 
 ## License
 
