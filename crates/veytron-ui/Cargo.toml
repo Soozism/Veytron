@@ -1,0 +1,20 @@
+[package]
+name = "veytron-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veytron desktop UI (GPUI, same library as Veyhost; ADR 0012)"
+
+[dependencies]
+veytron-cli = { path = "../veytron-cli" }
+serde_json.workspace = true
+directories.workspace = true
+tokio.workspace = true
+veytron-runtime = { path = "../veytron-runtime" }
+veytron-core = { path = "../veytron-core" }
+gpui = { version = "0.3", features = ["test-support"] }
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11", "bench-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "veytron-adapter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "External coding-agent adapters (OpenCode, Claude Code, Codex) as controlled Veytron agents"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+veytron-sdk = { path = "../veytron-sdk" }

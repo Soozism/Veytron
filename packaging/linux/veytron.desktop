@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Veytron
+Comment=Veytron local-first agent runtime daemon
+# XDG autostart fallback when no systemd user session is available.
+Exec=%h/.local/lib/veytron/current/veytron daemon run
+Terminal=false
+X-GNOME-Autostart-enabled=true

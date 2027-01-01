@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Veytron Windows installer (WiX Toolset v4/v5).
+
+  Design (Baseline v3.2, docs/07-product/packaging-and-update.md):
+  - MSI, not MSIX: the always-on daemon, named pipe and Job Object
+    lifecycle conflict with the MSIX sandbox model.
+  - Per-user install, no admin: %LocalAppData%\Programs\Veytron.
+  - Side-by-side versioned layout: versions\<ProductVersion>\veytron.exe,
+    matching the update/rollback pointer layout in
+    crates/veytron-cli/src/update.rs. The installer lays down one
+    version directory; updates after that are pointer flips.
+  - User data lives outside the install tree (platform data dir) and
+    is never removed by install, upgrade or uninstall.
+  - Autostart: HKCU Run entry starting the daemon for the current
+    user. Remove the value to disable; the daemon also starts on
+    demand via `veytron daemon start`.
+
+  Build: packaging/windows/build-msi.ps1 (signing is a separate,
+  optional step requiring a code-signing certificate; an unsigned
+  build is explicitly labeled unsigned and must not be published as
+  a signed release).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Veytron"
+           Manufacturer="Veytron contributors"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="7C4E2A10-5B3D-4E8F-9A21-6D0F3B8C5E77"
+           Scope="perUser"
+           Compressed="yes">
+
+    <SummaryInformation Description="Veytron local-first agent runtime" />
+
+    <!-- Refuse downgrades; side-by-side rollback is the update
+         mechanism's job, bounded by its anti-rollback floor. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Veytron is already installed. Use 'veytron update rollback' for a controlled rollback." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Programs">
+        <Directory Id="VeytronFolder" Name="Veytron">
+          <Directory Id="VersionsFolder" Name="versions">
+            <Directory Id="VersionFolder" Name="$(var.ProductVersion)">
+              <Component Id="VeytronExe" Guid="*">
+                <File Id="veytron.exe"
+                      Source="$(var.BinaryPath)"
+                      KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Autostart for the current user; removed on uninstall. -->
+    <Component Id="Autostart" Directory="VeytronFolder" Guid="*">
+      <RegistryValue Root="HKCU"
+                     Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="Veytron"
+                     Type="string"
+                     Value="&quot;[VersionFolder]veytron.exe&quot; daemon run"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="Veytron" Level="1">
+      <ComponentRef Id="VeytronExe" />
+      <ComponentRef Id="Autostart" />
+    </Feature>
+  </Package>
+</Wix>

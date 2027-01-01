@@ -1,6 +1,6 @@
 # UI و CLI
 
-**هدف این سند:** تعریف سطح فرمان CLI در MVP، رفتار Approval و اصول UI دسکتاپ Slint در مرحله بعد.
+**هدف این سند:** تعریف سطح فرمان CLI در MVP، رفتار Approval و اصول UI دسکتاپ GPUI در مرحله بعد.
 **وضعیت:** Baseline v3.2 — 2026-12-25
 
 ## ۱. اصل بنیادی
@@ -10,7 +10,7 @@ CLI و UI هر دو Client هستند و فقط از Runtime API استفاده 
 مسیر اجرا و همان Policy می‌گذرد. به همین دلیل Approval در CLI و UI دقیقاً
 یک معنا دارد و Audit هر دو را یکسان ثبت می‌کند.
 
-در MVP فقط CLI وجود دارد. UI دسکتاپ Slint مرحله ۴ نقشه راه است و تا وقتی
+در MVP فقط CLI وجود دارد. UI دسکتاپ GPUI — همان کتابخانه UI در Veyhost (ADR 0012) — مرحله ۴ نقشه راه است و تا وقتی
 CLI گلوگاه واقعی نشده ساخته نمی‌شود.
 
 ## ۲. فرمان‌های CLI در MVP
@@ -26,8 +26,14 @@ CLI گلوگاه واقعی نشده ساخته نمی‌شود.
 | `veytron schedule list\|add\|remove` | Scheduleها با منطقه زمانی و سیاست اجرای از دست‌رفته |
 | `veytron workflow list\|run <id>` | Workflowهای قطعی و اجرای دستی آن‌ها |
 | `veytron policy list\|set` | مشاهده و تغییر Policy؛ فقط با کنش مستقیم کاربر |
-| `veytron grant list\|revoke` | Grantهای فعال هر Tool و لغو آن‌ها |
-| `veytron audit list [--since] [--capability]` | ژورنال اجرا و تصمیم‌های Policy |
+| `veytron grant list` | Grantهای ماندگار: قاعده‌های Policy و Path Grantها |
+| `veytron grant revoke policy <capability> --principal <kind> --confirm` / `grant revoke path <path> --confirm` | لغو Grant ماندگار؛ فقط TTY تعاملی + تأیید + احراز مجدد سیستم‌عامل، با ثبت Audit و Checkpoint. قاعده `ask`/`deny` Grant نیست و از این مسیر لغو نمی‌شود |
+| `veytron audit list [--since] [--capability] [--kind] [--limit]` | ژورنال اجرا و تصمیم‌های Policy |
+| `veytron audit verify` | راستی‌آزمایی زنجیره Hash و Checkpoint امضاشده؛ دست‌کاری میانی، حذف انتهای زنجیره و حذف Anchor به‌صورت Fail-Closed رد می‌شوند |
+| `veytron audit checkpoint --confirm` | Anchor کردن دستی سر زنجیره؛ فقط TTY تعاملی + تأیید + احراز مجدد، چون سر فعلی را همان‌گونه که هست تأیید می‌کند |
+| `veytron journal list [--capability] [--state] [--since] [--limit]` | رکوردهای ژورنال اجرا (Intent/Outcome)، جدیدترین اول |
+| `veytron events list\|subscribe --subscriber <id> --topic <topic> --publisher <id> [--ack]` | اشتراک رویداد ماندگار با Offset و Ack (At-Least-Once؛ بدون `--ack` رویداد دوباره تحویل داده می‌شود) |
+| `veytron events ack --subscriber <id> --topic <topic> --publisher <id> --seq <n>` / `events offsets` | جلو بردن Offset (فقط رو به جلو) و فهرست Offsetهای مشترک‌ها |
 | `veytron approval list\|approve\|deny` | درخواست‌های در انتظار و پاسخ به آن‌ها |
 | `veytron mcp add\|list\|remove` | مدیریت MCP Serverها؛ افزودن فرمان نیازمند تأیید صریح و Handshake کشف در Sandbox محدود بدون Secret و شبکه است |
 | `veytron doctor` | گزارش وضعیت امنیتی و سلامت: Sandbox تنزل‌یافته، Tool و Agent بدون امضا، کهنگی فهرست ابطال، چرخش کلید در انتظار، Store، Agent اصلی و Provider مدل و بودجه منابع |
@@ -96,7 +102,13 @@ Approval حساس‌ترین سطح تعامل کاربر است و باید ت�
 - اعلان محتوای حساس ندارد؛ فقط می‌گوید چه چیزی منتظر تصمیم کاربر است.
 - ساعت سکوت قابل تنظیم است؛ Approval در ساعت سکوت هم رد پیش‌فرض دارد، نه اجرا.
 
-## ۵. UI دسکتاپ Slint (مرحله ۴)
+## ۵. UI دسکتاپ GPUI (مرحله ۴)
+
+کتابخانه UI دسکتاپ GPUI است؛ همان کتابخانه‌ای که Veyhost با آن ساخته شده
+(ADR 0012). GPUI چارچوب رابط GPUمحور و Rust بومی تیم Zed است و رابط با کد
+Rust و مدل Entity و View ساخته می‌شود؛ زبان نشانه‌گذاری اعلانی جداگانه‌ای
+ندارد. پوسته، توکن‌های طراحی و کامپوننت‌های مشترک تا جای ممکن با Veyhost یکی
+نگه داشته می‌شوند.
 
 صفحه‌های اصلی، به ترتیب اهمیت روزانه:
 
